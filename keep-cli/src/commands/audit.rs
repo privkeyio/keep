@@ -400,6 +400,14 @@ struct AuditStats {
 }
 
 impl AuditStats {
+    /// A failed unlock opened nothing, so it is not counted as an unlock.
+    fn record_entry(&mut self, entry: &AuditEntry) {
+        if entry.event_type == AuditEventType::VaultUnlock && !entry.success {
+            return;
+        }
+        self.record(entry.event_type);
+    }
+
     fn record(&mut self, event_type: AuditEventType) {
         match event_type {
             AuditEventType::KeyGenerate => self.key_gen += 1,
@@ -463,7 +471,7 @@ pub fn cmd_audit_stats(out: &Output, path: &Path, hidden: bool) -> Result<()> {
 
     let mut stats = AuditStats::default();
     for entry in &entries {
-        stats.record(entry.event_type);
+        stats.record_entry(entry);
     }
 
     let first_time = entries
@@ -552,6 +560,16 @@ pub fn cmd_audit_stats(out: &Output, path: &Path, hidden: bool) -> Result<()> {
 #[cfg(test)]
 mod stats_tests {
     use super::*;
+
+    #[test]
+    fn a_failed_unlock_is_not_counted_as_an_unlock() {
+        let mut stats = AuditStats::default();
+        stats.record_entry(&AuditEntry::new(AuditEventType::VaultUnlock, [0; 32]));
+        stats.record_entry(
+            &AuditEntry::new(AuditEventType::VaultUnlock, [0; 32]).with_success(false),
+        );
+        assert_eq!(stats.unlock, 1);
+    }
 
     /// Every `AuditEventType` variant must roll up into exactly one
     /// `AuditStats` counter. The match in `AuditStats::record` is now

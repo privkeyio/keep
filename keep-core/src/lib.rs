@@ -303,9 +303,9 @@ impl Keep {
         let reseeded = self.check_audit_record()?;
 
         // Flush any rate-limit trip events queued by prior failed unlocks
-        // before recording this success, so the audit chain reflects the
-        // chronological order: lock-out events first, then the successful
-        // unlock that observed and cleared them. The drain consumes the trip
+        // before recording this unlock, so the audit chain reflects the
+        // chronological order: lock-out events first, then the unlock that
+        // observed and cleared them. The drain consumes the trip
         // file before the audit writes, so emission is best-effort: a failed
         // audit write loses that event at-most-once with no retry.
         let trips = self.storage.drain_pending_trips();
@@ -329,9 +329,16 @@ impl Keep {
             None => audit_record::RECORD_NOTE.to_string(),
         };
         debug!("loading keys to keyring");
-        self.load_keys_to_keyring()?;
-        self.audit_event(AuditEventType::VaultUnlock, |e| e.with_reason(&reason));
-        Ok(())
+        let loaded = self.load_keys_to_keyring();
+        let reason = if loaded.is_ok() {
+            reason
+        } else {
+            format!("{reason}; the keys could not be loaded")
+        };
+        self.audit_event(AuditEventType::VaultUnlock, |e| {
+            e.with_success(loaded.is_ok()).with_reason(&reason)
+        });
+        loaded
     }
 
     /// Verify a password without changing the unlock state.
@@ -4331,13 +4338,21 @@ mod tests {
     }
 
     #[test]
-    fn an_unlock_that_fails_loading_keys_records_no_unlock() {
-        let unlocks = |keep: &Keep| {
+    fn an_unlock_that_fails_loading_keys_records_a_failed_unlock() {
+        let unlocks = |keep: &Keep, success: bool| {
             keep.read_audit_entries()
                 .unwrap()
                 .iter()
-                .filter(|e| e.event_type == AuditEventType::VaultUnlock)
+                .filter(|e| e.event_type == AuditEventType::VaultUnlock && e.success == success)
                 .count()
+        };
+        let failure_reasons = |keep: &Keep| {
+            keep.read_audit_entries()
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.event_type == AuditEventType::VaultUnlock && !e.success)
+                .filter_map(|e| e.reason)
+                .collect::<Vec<_>>()
         };
         let dir = tempdir().unwrap();
         let path = dir.path().join("keep");
@@ -4348,7 +4363,7 @@ mod tests {
             twin.id = [7u8; 32];
             twin.name = "twin".into();
             keep.storage.store_key(&twin).unwrap();
-            unlocks(&keep)
+            (unlocks(&keep, true), unlocks(&keep, false))
         };
 
         let mut keep = Keep::open(&path).unwrap();
@@ -4360,7 +4375,12 @@ mod tests {
 
         let mut keep = Keep::open(&path).unwrap();
         keep.unlock("testpass").unwrap();
-        assert_eq!(unlocks(&keep), before + 1);
+        assert_eq!(unlocks(&keep, true), before.0 + 1);
+        assert_eq!(unlocks(&keep, false), before.1 + 1);
+        let reasons = failure_reasons(&keep);
+        let reason = reasons.last().unwrap();
+        assert!(reason.contains(audit_record::RECORD_NOTE), "{reason}");
+        assert!(reason.ends_with("the keys could not be loaded"), "{reason}");
     }
 
     #[test]
