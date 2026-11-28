@@ -66,14 +66,19 @@ impl Permission {
         None
     }
 
-    /// Render this bitset as a comma-separated string of snake_case names,
-    /// or `"(none)"` if no bits are set.
-    pub fn to_names(self) -> String {
-        let set: Vec<&str> = Self::NAMES
+    /// The canonical method names set in this bitset, in `NAMES` order.
+    pub fn method_names(self) -> Vec<&'static str> {
+        Self::NAMES
             .iter()
             .filter(|(flag, _)| self.contains(*flag))
             .map(|(_, n)| *n)
-            .collect();
+            .collect()
+    }
+
+    /// Render this bitset as a comma-separated string of snake_case names,
+    /// or `"(none)"` if no bits are set.
+    pub fn to_names(self) -> String {
+        let set = self.method_names();
         if set.is_empty() {
             "(none)".to_string()
         } else {

@@ -29,7 +29,7 @@ pub use client::{
 };
 pub use error::Result;
 pub use frost_signer::{FrostSigner, NetworkFrostSigner};
-pub use handler::SignerHandler;
+pub use handler::{nostrconnect_requested_grant, SignerHandler};
 #[cfg(unix)]
 pub use local_server::{LocalServer, LocalServerConfig};
 pub use permissions::{

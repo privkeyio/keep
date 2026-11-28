@@ -217,6 +217,18 @@ fn parse_permission_string(perms: &str) -> Permission {
     }
 }
 
+/// What a `nostrconnect://` request asks for, and so what it is granted when
+/// approved as asked. A request that names no permission asks for
+/// `connect_grant`, as a `connect` that names none does.
+pub fn nostrconnect_requested_grant(
+    connect_grant: Permission,
+    requested: Option<&str>,
+) -> Permission {
+    requested
+        .filter(|perms| perms.split(',').any(|perm| !perm.trim().is_empty()))
+        .map_or(connect_grant, parse_permission_string)
+}
+
 pub struct SignerHandler {
     keyring: Arc<Mutex<Keyring>>,
     frost_signer: Option<Arc<Mutex<FrostSigner>>>,
@@ -1184,9 +1196,7 @@ impl SignerHandler {
         requested: Option<&str>,
         approved: Option<&str>,
     ) -> Result<()> {
-        let requested = requested
-            .filter(|perms| perms.split(',').any(|perm| !perm.trim().is_empty()))
-            .map_or(self.connect_grant, parse_permission_string);
+        let requested = nostrconnect_requested_grant(self.connect_grant, requested);
         let perms = approved.map_or(requested, |a| parse_permission_string(a) & requested);
         self.register_with(app_pubkey, name, perms).await
     }
@@ -2519,6 +2529,38 @@ mod tests {
         assert!(perms.contains(Permission::GET_PUBLIC_KEY));
         assert!(perms.contains(Permission::SIGN_EVENT));
         assert!(!perms.contains(Permission::NIP44_ENCRYPT));
+    }
+
+    #[test]
+    fn a_nostrconnect_request_grant_names_the_methods_it_grants() {
+        let connect_grant = Permission::GET_PUBLIC_KEY | Permission::SIGN_EVENT;
+        let names =
+            |requested| nostrconnect_requested_grant(connect_grant, requested).method_names();
+        for empty in [None, Some(""), Some("  "), Some(" , ")] {
+            assert_eq!(names(empty), ["get_public_key", "sign_event"], "{empty:?}");
+        }
+        assert_eq!(
+            names(Some("sign_event:1")),
+            ["get_public_key", "sign_event"]
+        );
+        assert_eq!(
+            names(Some("bogus,nip44_encrypt")),
+            ["get_public_key", "nip44_encrypt"]
+        );
+        assert_eq!(names(Some("bogus")), ["get_public_key"]);
+        assert_eq!(
+            Permission::ALL.method_names(),
+            Permission::NAMES
+                .iter()
+                .map(|(_, n)| *n)
+                .collect::<Vec<_>>()
+        );
+        for (flag, name) in Permission::NAMES {
+            assert_eq!(
+                parse_permission_string(name),
+                *flag | Permission::GET_PUBLIC_KEY
+            );
+        }
     }
 
     #[tokio::test]
