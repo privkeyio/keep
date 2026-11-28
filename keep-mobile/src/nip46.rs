@@ -7,8 +7,8 @@ use keep_nip46::types::{
     ApprovalRequest, ApprovalResult, ClientListing, LogEvent, RememberDuration, ServerCallbacks,
 };
 use keep_nip46::{
-    FrostSigner, NetworkFrostSigner, NostrConnectRequest, Permission, PreGrantedApp,
-    RateLimitConfig, Server, ServerConfig, ServerRelays, SignerHandler,
+    nostrconnect_requested_grant, FrostSigner, NetworkFrostSigner, NostrConnectRequest, Permission,
+    PreGrantedApp, RateLimitConfig, Server, ServerConfig, ServerRelays, SignerHandler,
 };
 use nostr_sdk::{Kind, PublicKey};
 use std::collections::{HashMap, HashSet};
@@ -179,7 +179,12 @@ pub struct NostrConnectInfo {
     pub url: Option<String>,
     pub image: Option<String>,
     pub relays: Vec<String>,
+    /// The raw `perms` the URI carried. It is not what the client gets:
+    /// show `granted_methods` instead.
     pub requested_permissions: Option<String>,
+    /// The methods the client is granted when the request is approved as
+    /// asked, as canonical names in a fixed order. This is what to show.
+    pub granted_methods: Vec<String>,
     /// The client is already listed or registered, so an accept is refused
     /// until it is revoked.
     pub already_connected: bool,
@@ -194,6 +199,14 @@ impl NostrConnectInfo {
             image: request.image.clone(),
             relays: request.relays.clone(),
             requested_permissions: request.perms.clone(),
+            granted_methods: nostrconnect_requested_grant(
+                BUNKER_CONNECT_GRANT,
+                request.perms.as_deref(),
+            )
+            .method_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
             already_connected,
         }
     }
@@ -1881,6 +1894,10 @@ impl BunkerHandler {
     }
 }
 
+/// What approving the bunker connection grants a client that names no
+/// permission. See the trust model in `bunker_server_config`.
+const BUNKER_CONNECT_GRANT: Permission = Permission::GET_PUBLIC_KEY.union(Permission::SIGN_EVENT);
+
 fn bunker_server_config(
     mobile: &KeepMobile,
     connect_secret: &str,
@@ -1905,7 +1922,7 @@ fn bunker_server_config(
         // HTTP-auth tokens. The connect secret is still a shared bearer
         // credential for non-NIP-98 signing; a per-app/URL-method
         // allowlist is follow-up work.
-        connect_grant: Permission::GET_PUBLIC_KEY | Permission::SIGN_EVENT,
+        connect_grant: BUNKER_CONNECT_GRANT,
         auto_approve_kinds: bunker_auto_approve_kinds(),
         connect_auto_approve_kinds: bunker_connect_auto_approve_kinds(),
         // Enforce the SPKI pin inside the handshake of the socket that
@@ -5029,6 +5046,71 @@ mod tests {
                 Some(expected),
                 "{requested:?} {approved:?}"
             );
+        }
+        starter.stop_bunker();
+    }
+
+    // The prompt shows what an accept as asked grants: kinds and unknown
+    // methods dropped, get_public_key added, and the connect grant for a
+    // request naming nothing, with or without a running bunker.
+    #[test]
+    fn a_parsed_nostrconnect_request_names_what_an_accept_grants() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let starter = BunkerHandler::new(Arc::clone(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        let parse = |perms| {
+            starter
+                .parse_nostrconnect(nostrconnect_uri(
+                    &client,
+                    &["wss://relay.example.com"],
+                    perms,
+                ))
+                .unwrap()
+        };
+        let info = parse("sign_event:1,bogus");
+        assert_eq!(
+            info.requested_permissions.as_deref(),
+            Some("sign_event:1,bogus")
+        );
+        assert_eq!(info.granted_methods, ["get_public_key", "sign_event"]);
+        let connect_grant: Vec<String> = BUNKER_CONNECT_GRANT
+            .method_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(connect_grant, ["get_public_key", "sign_event"]);
+        assert_eq!(parse("").granted_methods, connect_grant);
+        assert_eq!(parse(" , ").granted_methods, connect_grant);
+    }
+
+    // What a parse said an accept as asked grants is what the accept grants.
+    #[test]
+    fn an_accept_as_asked_grants_what_the_parse_named() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (_bunker_relay, bunker_url) = mock_relay(&mobile);
+        let (_client_relay, client_url) = mock_relay(&mobile);
+        let starter = BunkerHandler::new(Arc::clone(&mobile));
+        serve_for_nostrconnect(&mobile, &starter, &bunker_url, None, &prompts);
+        for perms in ["sign_event:1,bogus", "", "nip44_encrypt,nip04_decrypt"] {
+            let client = nostr_sdk::Keys::generate().public_key();
+            let uri = nostrconnect_uri(&client, &[&client_url], perms);
+            let named = starter
+                .parse_nostrconnect(uri.clone())
+                .unwrap()
+                .granted_methods;
+            starter.accept_nostrconnect(uri, None).unwrap();
+            let engine = starter.live_handler().unwrap();
+            let granted = mobile
+                .runtime
+                .block_on(engine.list_clients())
+                .into_iter()
+                .find(|app| app.pubkey == client)
+                .map(|app| app.permissions)
+                .unwrap();
+            assert_eq!(granted.method_names(), named, "{perms:?}");
         }
         starter.stop_bunker();
     }
