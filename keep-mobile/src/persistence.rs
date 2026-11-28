@@ -1297,6 +1297,41 @@ pub(crate) struct StoredBunkerConfig {
     /// by hex pubkey, written with the listing and dropped with it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) nostrconnect_relays: std::collections::BTreeMap<String, Vec<String>>,
+    /// What each client was listed as, keyed by hex pubkey. Written once,
+    /// when the client is listed, and dropped with the listing. A client
+    /// listed before this existed has no entry.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) client_metadata: std::collections::BTreeMap<String, StoredClientMetadata>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredClientMetadata {
+    pub(crate) name: String,
+    /// Unix seconds.
+    pub(crate) connected_at: u64,
+}
+
+impl StoredBunkerConfig {
+    /// Records `client` as listed now under `name`, unless it already has an
+    /// entry.
+    pub(crate) fn note_listed(
+        &mut self,
+        client: &nostr_sdk::PublicKey,
+        name: impl FnOnce() -> String,
+    ) {
+        self.client_metadata
+            .entry(client.to_hex())
+            .or_insert_with(|| StoredClientMetadata {
+                name: name(),
+                connected_at: nostr_sdk::Timestamp::now().as_secs(),
+            });
+    }
+
+    /// Drops the entries of clients `listed` does not hold.
+    pub(crate) fn retain_metadata(&mut self, listed: impl Fn(&nostr_sdk::PublicKey) -> bool) {
+        self.client_metadata
+            .retain(|client, _| nostr_sdk::PublicKey::from_hex(client).is_ok_and(|pk| listed(&pk)));
+    }
 }
 
 pub(crate) fn load_bunker_config(
