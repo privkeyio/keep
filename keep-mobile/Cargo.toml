@@ -17,7 +17,7 @@ keep-nip46 = { path = "../keep-nip46" }
 keep-approval = { path = "../keep-approval" }
 bitcoin = { version = "0.32", features = ["serde", "base64"] }
 frost-secp256k1-tr = { version = "3.0", default-features = false }
-uniffi = { version = "0.32" }
+uniffi = { version = "0.33" }
 thiserror = "2.0"
 tokio = { version = "1.52", features = ["rt-multi-thread", "sync", "time"] }
 hex = "0.4"
@@ -49,7 +49,7 @@ nostr-relay-builder = "0.44"
 keep-core = { path = "../keep-core", features = ["allow-ws", "allow-internal"] }
 
 [build-dependencies]
-uniffi = { version = "0.32", features = ["build"] }
+uniffi = { version = "0.33", features = ["build"] }
 
 [features]
 # The uniffi CLI (uniffi_bindgen + its askama templates) is only needed by the
