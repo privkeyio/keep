@@ -118,6 +118,12 @@ pub enum KeepMobileError {
     /// A client asked to be authorized is already listed or registered.
     #[error("This client is already connected; revoke it to connect it again")]
     AlreadyAuthorized,
+
+    /// The bunker settings from before per-account state are stored but will
+    /// not load, which holds the bunker back until they load or
+    /// `discard_unreadable_bunker_record` discards them.
+    #[error("The bunker settings from before accounts cannot be read")]
+    BunkerLegacyRecordUnreadable,
 }
 
 impl From<keep_frost_net::FrostNetError> for KeepMobileError {
@@ -187,6 +193,10 @@ mod tests {
         assert_eq!(
             KeepMobileError::AlreadyAuthorized.to_string(),
             "This client is already connected; revoke it to connect it again"
+        );
+        assert_eq!(
+            KeepMobileError::BunkerLegacyRecordUnreadable.to_string(),
+            "The bunker settings from before accounts cannot be read"
         );
     }
 }

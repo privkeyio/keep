@@ -1302,6 +1302,10 @@ pub(crate) struct StoredBunkerConfig {
     /// listed before this existed has no entry.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) client_metadata: std::collections::BTreeMap<String, StoredClientMetadata>,
+    /// Set only on the device-wide record from before bunker state was kept
+    /// per account: the lowercase hex group it is being moved to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) migrated_to: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1340,6 +1344,8 @@ pub(crate) fn load_bunker_config(
 ) -> Result<Option<StoredBunkerConfig>, KeepMobileError> {
     match storage.load_share_by_key(key.into()) {
         Ok(data) => {
+            // The JSON holds the transport and connect secrets in plaintext.
+            let data = Zeroizing::new(data);
             let config: StoredBunkerConfig =
                 serde_json::from_slice(&data).map_err(|e| KeepMobileError::StorageError {
                     msg: format!("failed to deserialize bunker config: {e}"),
@@ -1359,10 +1365,13 @@ pub(crate) fn persist_bunker_config(
     key: &str,
     config: &StoredBunkerConfig,
 ) -> Result<(), KeepMobileError> {
-    let data = serde_json::to_vec(config).map_err(|e| KeepMobileError::StorageError {
-        msg: format!("failed to serialize bunker config: {e}"),
-    })?;
-    storage.store_share_by_key(key.into(), data, storage_metadata("bunker_config"))
+    let data =
+        Zeroizing::new(
+            serde_json::to_vec(config).map_err(|e| KeepMobileError::StorageError {
+                msg: format!("failed to serialize bunker config: {e}"),
+            })?,
+        );
+    storage.store_share_by_key(key.into(), data.to_vec(), storage_metadata("bunker_config"))
 }
 
 pub(crate) fn load_kill_switch(
