@@ -1097,10 +1097,9 @@ pub struct KeepMobile {
     /// the persisted grants before it publishes its engine, and a revoke in
     /// between would be lost.
     pub(crate) bunker_start_lock: std::sync::Mutex<()>,
-    /// The engine of the bunker last started, through any `BunkerHandler`, so
-    /// a revoke reaches it whichever instance the revoke is made through. Weak,
-    /// so it dies with the server.
-    pub(crate) live_bunker: std::sync::Mutex<Option<std::sync::Weak<keep_nip46::SignerHandler>>>,
+    /// The bunker last started, through any `BunkerHandler`, so a revoke
+    /// reaches it and its clients read as live whichever instance is asked.
+    pub(crate) live_bunker: std::sync::Mutex<Option<nip46::LiveBunker>>,
     /// The `nostrconnect://` accept that listed each client in
     /// `authorized_clients` and may still roll that listing back, so a
     /// rollback never removes a listing a later accept made. Written under
@@ -4259,7 +4258,12 @@ impl KeepMobile {
         nostrconnect_relays.retain(|client, _| {
             nostr_sdk::PublicKey::from_hex(client).is_ok_and(|pk| listed.contains(&pk))
         });
-        let stored = persistence::StoredBunkerConfig {
+        let was_listed: std::collections::HashSet<nostr_sdk::PublicKey> = existing
+            .authorized_clients
+            .iter()
+            .filter_map(|c| nostr_sdk::PublicKey::parse(c).ok())
+            .collect();
+        let mut stored = persistence::StoredBunkerConfig {
             enabled: config.enabled,
             authorized_clients: config.authorized_clients,
             client_list_revision: existing.client_list_revision.wrapping_add(1),
@@ -4269,7 +4273,12 @@ impl KeepMobile {
             pending_revoke_all: existing.pending_revoke_all,
             unsettled_nostrconnect: existing.unsettled_nostrconnect,
             nostrconnect_relays,
+            client_metadata: existing.client_metadata,
         };
+        stored.retain_metadata(|client| listed.contains(client));
+        for client in listed.difference(&was_listed) {
+            stored.note_listed(client, || nip46::fallback_client_name(client));
+        }
         persistence::persist_bunker_config(&self.storage, BUNKER_CONFIG_STORAGE_KEY, &stored)
     }
 

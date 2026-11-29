@@ -199,6 +199,8 @@ impl NostrConnectInfo {
             image: request.image.clone(),
             relays: request.relays.clone(),
             requested_permissions: request.perms.clone(),
+            // What the live engine grants only while its connect grant is
+            // this constant, which a test holds.
             granted_methods: nostrconnect_requested_grant(
                 BUNKER_CONNECT_GRANT,
                 request.perms.as_deref(),
@@ -210,6 +212,55 @@ impl NostrConnectInfo {
             already_connected,
         }
     }
+}
+
+/// Where a client stands with the bunker.
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BunkerClientState {
+    /// Registered in the running bunker, with a grant that has not expired.
+    Live,
+    /// Listed, but the bunker is stopped or has not registered it, so its
+    /// requests are refused until it connects again or a start restores it.
+    ListedNotLive,
+    /// Not listed, even if the bunker holds it, listed only by an accept no
+    /// longer in flight that did not settle, or revoked, alone or with every
+    /// client.
+    Unauthorized,
+}
+
+/// A client that is listed or live. `name` is remote-derived, sanitized and
+/// bounded: render it as inert text.
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct BunkerClientRecord {
+    /// Hex.
+    pub pubkey: String,
+    pub name: String,
+    /// The relays a `nostrconnect://` client picked, or none.
+    pub relays: Vec<String>,
+    /// The client is reached over the bunker's own relays.
+    pub uses_bunker_relays: bool,
+    /// Unix seconds it was listed at. `None` for a client listed before this
+    /// was recorded.
+    pub connected_at: Option<u64>,
+    /// Unix seconds of the last activity or grant change the running bunker
+    /// saw for it, `None` when it is not `Live`.
+    pub last_used_at: Option<u64>,
+    /// The methods its grant allows, as canonical names in a fixed order.
+    pub methods: Vec<String>,
+    pub state: BunkerClientState,
+}
+
+/// What the stored config says about the clients, read in one go.
+struct ClientConfigSnapshot {
+    listed: HashSet<PublicKey>,
+    unsettled: HashSet<PublicKey>,
+    pending_revokes: HashSet<PublicKey>,
+    pending_revoke_all: bool,
+    relays: HashMap<PublicKey, Vec<String>>,
+    metadata: HashMap<PublicKey, crate::persistence::StoredClientMetadata>,
+    /// What the grants a start would restore are tagged with, when the
+    /// share and transport key are known.
+    grant_scope: Option<String>,
 }
 
 /// How long accepting a `nostrconnect://` request waits on the client's
@@ -291,7 +342,13 @@ fn nostrconnect_name(request: &NostrConnectRequest) -> String {
         .name
         .clone()
         .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| format!("App {}", &request.client_pubkey.to_hex()[..8]))
+        .unwrap_or_else(|| fallback_client_name(&request.client_pubkey))
+}
+
+/// The name a client that gave none is shown under, as the engine names one
+/// that sends `connect`.
+pub(crate) fn fallback_client_name(client: &PublicKey) -> String {
+    format!("App {}", &client.to_hex()[..8])
 }
 
 /// The server a `nostrconnect://` accept joins a client to, and what tells
@@ -309,6 +366,16 @@ struct LiveRelays {
     serving: Arc<AtomicBool>,
     /// What the server's persisted grants are tagged with.
     grant_scope: String,
+}
+
+/// The bunker last started through any handler, kept on `KeepMobile`.
+pub(crate) struct LiveBunker {
+    /// Weak, so it dies with the server.
+    handler: std::sync::Weak<SignerHandler>,
+    /// Cleared by `stop_bunker` and once the server stops, however it stops.
+    serving: Arc<AtomicBool>,
+    /// The `live_generation` it started under.
+    generation: u64,
 }
 
 /// Where a handler keeps its live server's [`LiveRelays`], which the task
@@ -811,6 +878,7 @@ impl BunkerHandler {
         url: String,
         handler: &Arc<SignerHandler>,
         serving: Arc<AtomicBool>,
+        generation: u64,
         tx: tokio::sync::oneshot::Sender<()>,
     ) -> bool {
         let mut lifecycle = self.lifecycle();
@@ -823,7 +891,11 @@ impl BunkerHandler {
             .mobile
             .live_bunker
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(handler));
+            .unwrap_or_else(|e| e.into_inner()) = Some(LiveBunker {
+            handler: Arc::downgrade(handler),
+            serving: Arc::clone(&serving),
+            generation,
+        });
         *self.serving.lock().unwrap_or_else(|e| e.into_inner()) = serving;
         lifecycle.shutdown_tx = Some(tx);
         true
@@ -886,7 +958,23 @@ impl BunkerHandler {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(|live| live.handler.upgrade())
+    }
+
+    /// The engine of the bunker last started through any handler, while it
+    /// still serves: not stopped, and not replaced by a revoke, rotation or
+    /// teardown. An engine kept alive past its stop does not count.
+    fn serving_engine(&self) -> Option<Arc<SignerHandler>> {
+        self.mobile
+            .live_bunker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|live| {
+                live.serving.load(Ordering::Acquire)
+                    && *self.mobile.live_generation.borrow() == live.generation
+            })
+            .and_then(|live| live.handler.upgrade())
     }
 
     /// The server last started, while it is still the one serving.
@@ -965,6 +1053,94 @@ impl BunkerHandler {
                     .iter()
                     .any(|app| app.pubkey == *client)
             })
+    }
+
+    /// Reads the client list from the stored config, which must be readable.
+    fn client_config_snapshot(&self) -> Result<ClientConfigSnapshot, KeepMobileError> {
+        let group = self.mobile.runtime.block_on(async {
+            self.mobile
+                .node
+                .read()
+                .await
+                .as_ref()
+                .map(|node| node.share_package().metadata.group_pubkey)
+        });
+        let parse_all = |clients: &[String]| -> HashSet<PublicKey> {
+            clients
+                .iter()
+                .filter_map(|c| PublicKey::parse(c).ok())
+                .collect()
+        };
+        self.with_bunker_config(|stored| {
+            let transport = stored
+                .transport_secret
+                .as_deref()
+                .and_then(decode_transport_secret);
+            Ok(ClientConfigSnapshot {
+                listed: parse_all(&stored.authorized_clients),
+                unsettled: parse_all(&stored.unsettled_nostrconnect),
+                pending_revokes: parse_all(&stored.pending_revokes),
+                pending_revoke_all: stored.pending_revoke_all,
+                relays: stored
+                    .nostrconnect_relays
+                    .iter()
+                    .filter_map(|(c, r)| PublicKey::from_hex(c).ok().map(|c| (c, r.clone())))
+                    .collect(),
+                metadata: stored
+                    .client_metadata
+                    .iter()
+                    .filter_map(|(c, m)| PublicKey::from_hex(c).ok().map(|c| (c, m.clone())))
+                    .collect(),
+                grant_scope: transport
+                    .zip(group)
+                    .and_then(|(transport, group)| grant_scope(&transport, &group).ok()),
+            })
+        })
+    }
+
+    /// The clients registered in the serving bunker, whichever handler
+    /// started it.
+    fn serving_engine_clients(&self) -> HashMap<PublicKey, keep_nip46::AppPermission> {
+        self.serving_engine()
+            .map(|engine| {
+                self.mobile
+                    .runtime
+                    .block_on(engine.list_clients())
+                    .into_iter()
+                    .map(|app| (app.pubkey, app))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether `client`'s listing is unsettled with no accept here still in
+    /// flight for it, which a start does not restore, as `grants_to_restore`
+    /// decides.
+    fn abandoned_listing(&self, client: &PublicKey, unsettled: &HashSet<PublicKey>) -> bool {
+        unsettled.contains(client) && !self.accepting(client)
+    }
+
+    /// Live needs the listing as well as the engine: a client the engine
+    /// admitted that the app never listed is not authorized. Every client is
+    /// unauthorized while a revoke of all of them is pending, as a start
+    /// then restores none.
+    fn client_state(
+        &self,
+        config: &ClientConfigSnapshot,
+        engine: Option<&keep_nip46::AppPermission>,
+        client: &PublicKey,
+    ) -> BunkerClientState {
+        if config.pending_revoke_all
+            || config.pending_revokes.contains(client)
+            || self.abandoned_listing(client, &config.unsettled)
+            || !config.listed.contains(client)
+        {
+            BunkerClientState::Unauthorized
+        } else if engine.is_some_and(|app| !app.duration.is_expired(app.connected_at)) {
+            BunkerClientState::Live
+        } else {
+            BunkerClientState::ListedNotLive
+        }
     }
 
     /// Checks the client's relays' pins and joins those that pass, without
@@ -1073,7 +1249,7 @@ impl BunkerHandler {
                 approved_perms,
             ))?;
         live.relays.route(joined, client);
-        match self.list_client(&client, joined.reached()) {
+        match self.list_client(&client, joined.reached(), nostrconnect_name(request)) {
             Ok(listing) => Ok(listing),
             Err(e) => {
                 self.mobile.runtime.block_on(handler.revoke_client(&client));
@@ -1087,7 +1263,12 @@ impl BunkerHandler {
     /// accept's. Callers hold the start lock. The list is checked for room
     /// again under the config lock, since a config save does not take the
     /// start lock.
-    fn list_client(&self, client: &PublicKey, relays: Vec<String>) -> Result<u64, KeepMobileError> {
+    fn list_client(
+        &self,
+        client: &PublicKey,
+        relays: Vec<String>,
+        name: String,
+    ) -> Result<u64, KeepMobileError> {
         self.with_bunker_config(|stored| {
             let max = keep_nip46::PermissionManager::MAX_CONNECTED_APPS;
             if stored.authorized_clients.len() >= max {
@@ -1100,6 +1281,7 @@ impl BunkerHandler {
                 stored.unsettled_nostrconnect.push(hex.clone());
             }
             stored.nostrconnect_relays.insert(hex.clone(), relays);
+            stored.note_listed(client, || name);
             stored.authorized_clients.push(hex);
             stored.client_list_revision = stored.client_list_revision.wrapping_add(1);
             crate::persistence::persist_bunker_config(
@@ -1815,6 +1997,7 @@ impl BunkerHandler {
                 stored
                     .nostrconnect_relays
                     .retain(|c, _| PublicKey::from_hex(c).ok() != Some(pubkey));
+                stored.retain_metadata(|c| *c != pubkey);
                 let hex = pubkey.to_hex();
                 if !stored.pending_revokes.contains(&hex) {
                     stored.pending_revokes.push(hex);
@@ -1844,6 +2027,7 @@ impl BunkerHandler {
                 stored.client_list_revision = stored.client_list_revision.wrapping_add(1);
                 stored.unsettled_nostrconnect.clear();
                 stored.nostrconnect_relays.clear();
+                stored.client_metadata.clear();
                 stored.pending_revoke_all = true;
             },
             None,
@@ -1892,10 +2076,100 @@ impl BunkerHandler {
             _ => BunkerStatus::Stopped,
         }
     }
+
+    /// Every client that is listed or registered in the serving bunker,
+    /// sorted by pubkey. One the engine holds that is not listed is returned
+    /// as `Unauthorized`, so the app can see it. Works with the bunker
+    /// stopped. A config that cannot be read is an error.
+    pub fn list_bunker_clients(&self) -> Result<Vec<BunkerClientRecord>, KeepMobileError> {
+        let config = self.client_config_snapshot()?;
+        let engine = self.serving_engine_clients();
+        let stored_grants: HashMap<PublicKey, keep_core::relay::StoredBunkerPermission> = config
+            .grant_scope
+            .as_deref()
+            .map(|scope| {
+                self.mobile
+                    .load_bunker_permissions(scope)
+                    .into_iter()
+                    .filter_map(|grant| {
+                        PublicKey::from_hex(&grant.pubkey_hex)
+                            .ok()
+                            .map(|pk| (pk, grant))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut clients: Vec<PublicKey> = config
+            .listed
+            .iter()
+            .chain(engine.keys())
+            .copied()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        clients.sort_by_key(PublicKey::to_hex);
+        Ok(clients
+            .into_iter()
+            .map(|client| {
+                let app = engine.get(&client);
+                let stored = stored_grants.get(&client);
+                let metadata = config.metadata.get(&client);
+                let name = metadata
+                    .map(|m| m.name.clone())
+                    .or_else(|| app.map(|app| app.name.clone()))
+                    .or_else(|| stored.map(|grant| grant.name.clone()))
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| fallback_client_name(&client));
+                let methods = app
+                    .map(|app| app.permissions)
+                    .or_else(|| {
+                        stored.map(|grant| Permission::from_bits_truncate(grant.permissions))
+                    })
+                    .map(|perms| {
+                        perms
+                            .method_names()
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let relays = config.relays.get(&client).cloned();
+                let state = self.client_state(&config, app, &client);
+                BunkerClientRecord {
+                    pubkey: client.to_hex(),
+                    name: keep_nip46::handler::sanitize_prompt_field(&name, 64),
+                    uses_bunker_relays: relays.is_none(),
+                    relays: relays.unwrap_or_default(),
+                    connected_at: metadata.map(|m| m.connected_at),
+                    last_used_at: app
+                        .filter(|_| state == BunkerClientState::Live)
+                        .map(|app| app.last_used.as_secs()),
+                    methods,
+                    state,
+                }
+            })
+            .collect())
+    }
+
+    /// Where the client with this hex or npub key stands. Works with the
+    /// bunker stopped. A config that cannot be read is an error.
+    pub fn bunker_client_state(
+        &self,
+        pubkey: String,
+    ) -> Result<BunkerClientState, KeepMobileError> {
+        let client = PublicKey::parse(&pubkey).map_err(|_| KeepMobileError::InvalidInput {
+            msg: "Invalid client pubkey".into(),
+        })?;
+        let config = self.client_config_snapshot()?;
+        let engine = self.serving_engine_clients();
+        Ok(self.client_state(&config, engine.get(&client), &client))
+    }
 }
 
 /// What approving the bunker connection grants a client that names no
-/// permission. See the trust model in `bunker_server_config`.
+/// permission. See the trust model in `bunker_server_config`. It must stay
+/// the server's `connect_grant`: `NostrConnectInfo::granted_methods` is
+/// computed from it, and a live grant that grew would be understated there.
 const BUNKER_CONNECT_GRANT: Permission = Permission::GET_PUBLIC_KEY.union(Permission::SIGN_EVENT);
 
 fn bunker_server_config(
@@ -2023,6 +2297,7 @@ fn roll_back_listing(mobile: &KeepMobile, client: &PublicKey) -> Result<(), Keep
         stored
             .nostrconnect_relays
             .retain(|c, _| PublicKey::from_hex(c).ok() != Some(*client));
+        stored.retain_metadata(|c| c != client);
         if stored.authorized_clients.len() != listed || stored.nostrconnect_relays.len() != relays {
             stored.client_list_revision = stored.client_list_revision.wrapping_add(1);
         }
@@ -2075,7 +2350,7 @@ fn finish_rollback(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .and_then(std::sync::Weak::upgrade)
+        .and_then(|live| live.handler.upgrade())
         .filter(|live| !std::ptr::eq(live.as_ref(), accepted_on));
     if let Some(replacement) = replacement {
         mobile.runtime.block_on(replacement.revoke_client(client));
@@ -2374,6 +2649,7 @@ impl BunkerHandler {
                 server.bunker_url(),
                 &server.handler(),
                 Arc::clone(&serving),
+                generation,
                 shutdown_tx,
             );
             if !published {
@@ -3203,6 +3479,7 @@ mod tests {
             String::new(),
             &engine,
             Arc::new(AtomicBool::new(true)),
+            *mobile.live_generation.borrow(),
             tokio::sync::oneshot::channel().0,
         ));
 
@@ -3226,7 +3503,13 @@ mod tests {
         let serving = Arc::new(AtomicBool::new(true));
         let handler = BunkerHandler::new(Arc::clone(&mobile));
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        assert!(handler.publish_server(String::new(), &engine, Arc::clone(&serving), tx));
+        assert!(handler.publish_server(
+            String::new(),
+            &engine,
+            Arc::clone(&serving),
+            *mobile.live_generation.borrow(),
+            tx
+        ));
         handler.stop_bunker();
         assert!(!serving.load(Ordering::Acquire));
         assert!(rx.try_recv().is_ok(), "the server is signalled to stop");
@@ -3248,6 +3531,7 @@ mod tests {
             "bunker://".into(),
             &engine,
             Arc::new(AtomicBool::new(true)),
+            *mobile.live_generation.borrow(),
             tokio::sync::oneshot::channel().0,
         );
         assert!(!published);
@@ -3259,6 +3543,7 @@ mod tests {
                 "bunker://".into(),
                 &engine,
                 Arc::new(AtomicBool::new(true)),
+                *mobile.live_generation.borrow(),
                 tokio::sync::oneshot::channel().0,
             ),
             "the request stops one start, not the next"
@@ -3275,6 +3560,7 @@ mod tests {
             "bunker://".into(),
             &engine,
             Arc::new(AtomicBool::new(true)),
+            *mobile.live_generation.borrow(),
             tokio::sync::oneshot::channel().0,
         ));
 
@@ -3285,6 +3571,7 @@ mod tests {
                 "bunker://".into(),
                 &engine,
                 Arc::new(AtomicBool::new(true)),
+                *mobile.live_generation.borrow(),
                 tokio::sync::oneshot::channel().0,
             ),
             "a stop with nothing starting leaves no request behind"
@@ -3484,7 +3771,14 @@ mod tests {
         });
         let bunker = server.pubkey();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        assert!(starter.publish_server(String::new(), &server.handler(), Arc::clone(&serving), tx));
+        let generation = *mobile.live_generation.borrow();
+        assert!(starter.publish_server(
+            String::new(),
+            &server.handler(),
+            Arc::clone(&serving),
+            generation,
+            tx
+        ));
         let running = starter.serve(server, rx, invalidated, Arc::clone(&serving));
         std::thread::sleep(Duration::from_millis(500));
         (bunker, serving, running)
@@ -3527,7 +3821,13 @@ mod tests {
         handler.set_status(STATUS_STARTING);
         let serving = Arc::new(AtomicBool::new(true));
         let (tx, rx) = tokio::sync::oneshot::channel();
-        assert!(handler.publish_server(String::new(), &server.handler(), Arc::clone(&serving), tx));
+        assert!(handler.publish_server(
+            String::new(),
+            &server.handler(),
+            Arc::clone(&serving),
+            *mobile.live_generation.borrow(),
+            tx
+        ));
         let running = handler.serve(server, rx, mobile.live_generation.subscribe(), serving);
         assert_eq!(handler.load_status(), STATUS_RUNNING);
 
@@ -4742,7 +5042,13 @@ mod tests {
         let bunker = server.pubkey();
         starter.set_status(STATUS_STARTING);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        assert!(starter.publish_server(String::new(), &server.handler(), Arc::clone(&serving), tx));
+        assert!(starter.publish_server(
+            String::new(),
+            &server.handler(),
+            Arc::clone(&serving),
+            generation,
+            tx
+        ));
         starter.publish_relays(
             &server,
             proxy,
@@ -5644,10 +5950,14 @@ mod tests {
         let client = nostr_sdk::Keys::generate().public_key();
         let (engine, _) = engine_knowing(&client);
 
-        let first = handler.list_client(&client, Vec::new()).unwrap();
+        let first = handler
+            .list_client(&client, Vec::new(), "app".into())
+            .unwrap();
         handler.revoke_client(client.to_hex()).unwrap();
         assert!(!is_listed(&storage, &client));
-        let second = handler.list_client(&client, Vec::new()).unwrap();
+        let second = handler
+            .list_client(&client, Vec::new(), "app".into())
+            .unwrap();
         unauthorize_now(&handler, &engine, &client, first);
         assert!(
             is_listed(&storage, &client),
@@ -6045,7 +6355,9 @@ mod tests {
         let handler = BunkerHandler::new(Arc::clone(&mobile));
         let client = nostr_sdk::Keys::generate().public_key();
         let (accepted_on, _) = engine_knowing(&client);
-        let listing = handler.list_client(&client, Vec::new()).unwrap();
+        let listing = handler
+            .list_client(&client, Vec::new(), "app".into())
+            .unwrap();
         persist_grants(&mobile, &[client]);
 
         let replacement = BunkerHandler::new(Arc::clone(&mobile));
@@ -6078,7 +6390,9 @@ mod tests {
         let before_accept = mobile.get_bunker_config().unwrap();
 
         let client = nostr_sdk::Keys::generate().public_key();
-        let listing = handler.list_client(&client, Vec::new()).unwrap();
+        let listing = handler
+            .list_client(&client, Vec::new(), "app".into())
+            .unwrap();
         let during_accept = mobile.get_bunker_config().unwrap();
         let stale = crate::BunkerConfigInfo {
             enabled: !before_accept.enabled,
@@ -6274,7 +6588,9 @@ mod tests {
         let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
         let handler = BunkerHandler::new(Arc::clone(&mobile));
         let client = nostr_sdk::Keys::generate().public_key();
-        handler.list_client(&client, Vec::new()).unwrap();
+        handler
+            .list_client(&client, Vec::new(), "app".into())
+            .unwrap();
         assert!(handler.accepting(&client));
 
         handler.revoke_client(client.to_hex()).unwrap();
@@ -6312,7 +6628,7 @@ mod tests {
 
         let client = nostr_sdk::Keys::generate().public_key();
         assert!(matches!(
-            handler.list_client(&client, Vec::new()),
+            handler.list_client(&client, Vec::new(), "app".into()),
             Err(KeepMobileError::TooManyAuthorizedClients { max: m }) if m as usize == max
         ));
         let stored = stored_config(&storage);
@@ -6661,7 +6977,9 @@ mod tests {
             .unwrap();
 
         let listed = nostr_sdk::Keys::generate().public_key();
-        handler.list_client(&listed, Vec::new()).unwrap();
+        handler
+            .list_client(&listed, Vec::new(), "app".into())
+            .unwrap();
         mobile.nostrconnect_listings.lock().unwrap().clear();
         let before = mobile.get_bunker_config().unwrap().revision;
         {
@@ -6831,5 +7149,546 @@ mod tests {
         assert!(!restored_clients(&mobile).contains(&client.to_hex()));
         assert!(!engine_lists(&starter, &client));
         stop_and_wait(&starter, &running);
+    }
+
+    fn save_listed(mobile: &KeepMobile, clients: &[PublicKey]) {
+        mobile
+            .save_bunker_config(crate::BunkerConfigInfo {
+                enabled: true,
+                authorized_clients: clients.iter().map(PublicKey::to_hex).collect(),
+                revision: None,
+            })
+            .unwrap();
+    }
+
+    fn stored_connected_at(storage: &Arc<dyn SecureStorage>, client: &PublicKey) -> Option<u64> {
+        stored_config(storage)
+            .client_metadata
+            .get(&client.to_hex())
+            .map(|m| m.connected_at)
+    }
+
+    fn record_of(handler: &BunkerHandler, client: &PublicKey) -> BunkerClientRecord {
+        handler
+            .list_bunker_clients()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.pubkey == client.to_hex())
+            .expect("the client has a record")
+    }
+
+    // A client's connected_at is written once, when it is listed, and is
+    // kept across a re-save, a stop and start and a reconnect, until a
+    // revoke drops it.
+    #[test]
+    fn a_clients_connected_at_is_set_once_until_a_revoke() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (_relay, url) = mock_relay(&mobile);
+        let client = nostr_sdk::Keys::generate().public_key();
+        let (_, secret) = load_or_create_bunker_keys(&mobile).unwrap();
+        let connect = |handler: &BunkerHandler| {
+            let engine = handler.live_handler().expect("bunker running");
+            mobile
+                .runtime
+                .block_on(engine.handle_connect(client, None, Some(secret.to_string()), None))
+                .unwrap();
+        };
+
+        let starter = BunkerHandler::new(Arc::clone(&mobile));
+        let (_, running) = serve_for_nostrconnect(&mobile, &starter, &url, None, &prompts);
+        connect(&starter);
+        let before = nostr_sdk::Timestamp::now().as_secs();
+        save_listed(&mobile, &[client]);
+        let first = stored_connected_at(&storage, &client).expect("listed with a connected_at");
+        assert!(first.abs_diff(before) <= 5, "{first} is not seconds now");
+        with_bunker_config(&mobile, |stored| {
+            stored
+                .client_metadata
+                .get_mut(&client.to_hex())
+                .unwrap()
+                .connected_at = 1_000;
+            persist_bunker_config(&mobile.storage, BUNKER_CONFIG_STORAGE_KEY, stored)
+        })
+        .unwrap();
+
+        save_listed(&mobile, &[client]);
+        assert_eq!(stored_connected_at(&storage, &client), Some(1_000));
+        stop_and_wait(&starter, &running);
+
+        let restarter = BunkerHandler::new(Arc::clone(&mobile));
+        let (_, running) = serve_for_nostrconnect(&mobile, &restarter, &url, None, &prompts);
+        connect(&restarter);
+        save_listed(&mobile, &[client]);
+        assert_eq!(stored_connected_at(&storage, &client), Some(1_000));
+        let record = record_of(&restarter, &client);
+        assert_eq!(record.connected_at, Some(1_000));
+        assert_eq!(record.state, BunkerClientState::Live);
+
+        restarter.revoke_client(client.to_hex()).unwrap();
+        assert_eq!(stored_connected_at(&storage, &client), None);
+        stop_and_wait(&restarter, &running);
+    }
+
+    // A nostrconnect client's record carries the relays it picked, and a
+    // bunker:// client's none, since it is reached over the bunker's own.
+    #[test]
+    fn a_clients_record_says_which_relays_reach_it() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (_bunker_relay, bunker_url) = mock_relay(&mobile);
+        let (_client_relay, client_url) = mock_relay(&mobile);
+        let starter = BunkerHandler::new(Arc::clone(&mobile));
+        let (_, running) = serve_for_nostrconnect(&mobile, &starter, &bunker_url, None, &prompts);
+        let scanned = nostr_sdk::Keys::generate().public_key();
+        starter
+            .accept_nostrconnect(
+                nostrconnect_uri(&scanned, &[&client_url], "sign_event:1"),
+                None,
+            )
+            .unwrap();
+        let pasted = nostr_sdk::Keys::generate().public_key();
+        let registered = nostr_sdk::Keys::generate().public_key();
+        let engine = starter.live_handler().expect("bunker running");
+        mobile
+            .runtime
+            .block_on(engine.register_nostrconnect_client(
+                registered,
+                "Registered App".into(),
+                None,
+                None,
+            ))
+            .unwrap();
+        save_listed(&mobile, &[scanned, pasted, registered]);
+
+        let records = starter.list_bunker_clients().unwrap();
+        let mut sorted: Vec<String> = records.iter().map(|r| r.pubkey.clone()).collect();
+        sorted.sort();
+        assert_eq!(
+            records.iter().map(|r| r.pubkey.clone()).collect::<Vec<_>>(),
+            sorted
+        );
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            record_of(&starter, &registered).name,
+            fallback_client_name(&registered),
+            "a save names a new client by its key, whatever the engine calls it"
+        );
+
+        let scanned_record = record_of(&starter, &scanned);
+        let joined = stored_config(&storage)
+            .nostrconnect_relays
+            .get(&scanned.to_hex())
+            .cloned()
+            .unwrap();
+        assert!(!joined.is_empty());
+        assert_eq!(scanned_record.relays, joined);
+        assert!(!scanned_record.uses_bunker_relays);
+        assert_eq!(scanned_record.name, "Scanned App");
+        assert_eq!(
+            scanned_record.methods,
+            vec!["get_public_key".to_string(), "sign_event".to_string()]
+        );
+        assert!(scanned_record.last_used_at.is_some());
+        assert_eq!(scanned_record.state, BunkerClientState::Live);
+
+        let pasted_record = record_of(&starter, &pasted);
+        assert!(pasted_record.relays.is_empty());
+        assert!(pasted_record.uses_bunker_relays);
+        assert_eq!(pasted_record.name, fallback_client_name(&pasted));
+        assert!(pasted_record.connected_at.is_some());
+        assert!(pasted_record.last_used_at.is_none());
+        assert_eq!(pasted_record.state, BunkerClientState::ListedNotLive);
+        stop_and_wait(&starter, &running);
+    }
+
+    // A stored name is shown without bidi or zero-width characters and
+    // bounded, however it was written.
+    #[test]
+    fn a_clients_name_is_sanitized_when_read() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        save_listed(&mobile, &[client]);
+        let raw = format!("\u{202E}evil\u{200B}{}", "x".repeat(100));
+        with_bunker_config(&mobile, |stored| {
+            stored
+                .client_metadata
+                .get_mut(&client.to_hex())
+                .unwrap()
+                .name = raw.clone();
+            persist_bunker_config(&mobile.storage, BUNKER_CONFIG_STORAGE_KEY, stored)
+        })
+        .unwrap();
+
+        let name = record_of(&handler, &client).name;
+        assert!(!name.contains('\u{202E}') && !name.contains('\u{200B}'));
+        assert!(name.starts_with("evilxxx"));
+        assert_eq!(name.chars().count(), 64 + "...".len());
+    }
+
+    // Live while the bunker serves the client, listed but not live once it
+    // stops, and unauthorized once revoked or never listed.
+    #[test]
+    fn a_clients_state_follows_the_bunker_and_the_list() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (_bunker_relay, bunker_url) = mock_relay(&mobile);
+        let (_client_relay, client_url) = mock_relay(&mobile);
+        let starter = BunkerHandler::new(Arc::clone(&mobile));
+        let (_, running) = serve_for_nostrconnect(&mobile, &starter, &bunker_url, None, &prompts);
+        let client = nostr_sdk::Keys::generate().public_key();
+        starter
+            .accept_nostrconnect(nostrconnect_uri(&client, &[&client_url], ""), None)
+            .unwrap();
+        let npub = nostr_sdk::ToBech32::to_bech32(&client).unwrap();
+
+        assert_eq!(
+            starter.bunker_client_state(client.to_hex()).unwrap(),
+            BunkerClientState::Live
+        );
+        assert_eq!(
+            starter.bunker_client_state(npub.clone()).unwrap(),
+            BunkerClientState::Live
+        );
+        // Held, as a rejoin holds it, so a stopped engine still has clients.
+        let _engine = starter.live_handler().expect("bunker running");
+        stop_and_wait(&starter, &running);
+        assert_eq!(
+            starter.bunker_client_state(npub).unwrap(),
+            BunkerClientState::ListedNotLive
+        );
+        assert_eq!(
+            record_of(&starter, &client).state,
+            BunkerClientState::ListedNotLive
+        );
+
+        starter.revoke_client(client.to_hex()).unwrap();
+        assert_eq!(
+            starter.bunker_client_state(client.to_hex()).unwrap(),
+            BunkerClientState::Unauthorized
+        );
+        assert!(starter.list_bunker_clients().unwrap().is_empty());
+        assert_eq!(
+            starter
+                .bunker_client_state(nostr_sdk::Keys::generate().public_key().to_hex())
+                .unwrap(),
+            BunkerClientState::Unauthorized
+        );
+        assert!(matches!(
+            starter.bunker_client_state("not a key".into()),
+            Err(KeepMobileError::InvalidInput { .. })
+        ));
+    }
+
+    // A listing an accept left unsettled counts while that accept owns it,
+    // and not once nothing does, as after a restart.
+    #[test]
+    fn an_unsettled_listing_no_accept_owns_is_unauthorized() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        handler
+            .list_client(&client, Vec::new(), "app".into())
+            .unwrap();
+        assert_eq!(
+            handler.bunker_client_state(client.to_hex()).unwrap(),
+            BunkerClientState::ListedNotLive
+        );
+
+        let restarted = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let restarter = BunkerHandler::new(Arc::clone(&restarted));
+        assert_eq!(
+            restarter.bunker_client_state(client.to_hex()).unwrap(),
+            BunkerClientState::Unauthorized
+        );
+        assert_eq!(
+            record_of(&restarter, &client).state,
+            BunkerClientState::Unauthorized
+        );
+
+        {
+            let _start_guard = restarted.bunker_start_lock.lock().unwrap();
+            restarter.finish_unsettled(None).unwrap();
+        }
+        assert!(!stored_config(&storage)
+            .client_metadata
+            .contains_key(&client.to_hex()));
+    }
+
+    // A config written before client metadata existed still loads, and its
+    // clients have no connected_at rather than an invented one. One that
+    // cannot be read is an error, never an answer.
+    #[test]
+    fn a_config_from_before_client_metadata_loads() {
+        let mem = Arc::new(MemStorage::default());
+        let storage: Arc<dyn SecureStorage> = mem.clone();
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        mem.data.lock().unwrap().insert(
+            BUNKER_CONFIG_STORAGE_KEY.into(),
+            format!(
+                r#"{{"enabled":true,"authorized_clients":["{}"]}}"#,
+                client.to_hex()
+            )
+            .into_bytes(),
+        );
+
+        let records = handler.list_bunker_clients().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].connected_at, None);
+        assert_eq!(records[0].name, fallback_client_name(&client));
+        assert_eq!(records[0].state, BunkerClientState::ListedNotLive);
+        save_listed(&mobile, &[client]);
+        assert_eq!(stored_connected_at(&storage, &client), None);
+
+        mem.data
+            .lock()
+            .unwrap()
+            .insert(BUNKER_CONFIG_STORAGE_KEY.into(), b"not json".to_vec());
+        assert!(matches!(
+            handler.bunker_client_state(client.to_hex()),
+            Err(KeepMobileError::StorageError { .. })
+        ));
+        assert!(handler.list_bunker_clients().is_err());
+    }
+
+    // Every way a client is unlisted drops its metadata from storage.
+    #[test]
+    fn unlisting_a_client_drops_its_metadata() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let [a, b, c] = [(); 3].map(|()| nostr_sdk::Keys::generate().public_key());
+        save_listed(&mobile, &[a, b, c]);
+        assert_eq!(stored_config(&storage).client_metadata.len(), 3);
+
+        handler.revoke_client(a.to_hex()).unwrap();
+        let stored = stored_config(&storage);
+        assert!(!stored.client_metadata.contains_key(&a.to_hex()));
+        assert!(stored.client_metadata.contains_key(&b.to_hex()));
+
+        save_listed(&mobile, &[c]);
+        let stored = stored_config(&storage);
+        assert!(!stored.client_metadata.contains_key(&b.to_hex()));
+        assert!(stored.client_metadata.contains_key(&c.to_hex()));
+
+        handler.revoke_all_clients().unwrap();
+        assert!(stored_config(&storage).client_metadata.is_empty());
+    }
+
+    // Any handler on the same KeepMobile sees the bunker another one
+    // started as live while it serves, and not once it stops, even with its
+    // engine still held.
+    #[test]
+    fn a_fresh_handler_sees_the_same_live_clients() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (_bunker_relay, bunker_url) = mock_relay(&mobile);
+        let (_client_relay, client_url) = mock_relay(&mobile);
+        let starter = BunkerHandler::new(Arc::clone(&mobile));
+        let (_, running) = serve_for_nostrconnect(&mobile, &starter, &bunker_url, None, &prompts);
+        let client = nostr_sdk::Keys::generate().public_key();
+        starter
+            .accept_nostrconnect(nostrconnect_uri(&client, &[&client_url], ""), None)
+            .unwrap();
+
+        let fresh = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(
+            fresh.bunker_client_state(client.to_hex()).unwrap(),
+            BunkerClientState::Live
+        );
+        assert_eq!(record_of(&fresh, &client).state, BunkerClientState::Live);
+
+        let _engine = starter.live_handler().expect("bunker running");
+        stop_and_wait(&starter, &running);
+        assert_eq!(
+            fresh.bunker_client_state(client.to_hex()).unwrap(),
+            BunkerClientState::ListedNotLive
+        );
+        assert_eq!(
+            BunkerHandler::new(Arc::clone(&mobile))
+                .bunker_client_state(client.to_hex())
+                .unwrap(),
+            BunkerClientState::ListedNotLive
+        );
+    }
+
+    // The prompt for a nostrconnect request names what an accept grants from
+    // BUNKER_CONNECT_GRANT, which holds only while the live server's connect
+    // grant is that same constant.
+    #[test]
+    fn the_servers_connect_grant_is_the_one_prompts_name() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(storage).unwrap();
+        let config = bunker_server_config(&mobile, "secret", Vec::new()).unwrap();
+        assert_eq!(config.connect_grant, BUNKER_CONNECT_GRANT);
+    }
+
+    /// Publishes `engine` through `handler` as a serving bunker, without a
+    /// server behind it, and returns its serving flag.
+    fn publish_engine(
+        mobile: &KeepMobile,
+        handler: &BunkerHandler,
+        engine: &Arc<SignerHandler>,
+    ) -> Arc<AtomicBool> {
+        let serving = Arc::new(AtomicBool::new(true));
+        assert!(handler.publish_server(
+            String::new(),
+            engine,
+            Arc::clone(&serving),
+            *mobile.live_generation.borrow(),
+            tokio::sync::oneshot::channel().0,
+        ));
+        serving
+    }
+
+    fn state_of(handler: &BunkerHandler, client: &PublicKey) -> BunkerClientState {
+        handler.bunker_client_state(client.to_hex()).unwrap()
+    }
+
+    // A client the serving engine admitted that the app never listed, as
+    // after a connect whose save failed, is unauthorized, and is returned
+    // as such so the app can see it.
+    #[test]
+    fn an_engine_only_client_is_unauthorized() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        let (engine, _) = engine_knowing(&client);
+        let _serving = publish_engine(&mobile, &handler, &engine);
+
+        assert_eq!(state_of(&handler, &client), BunkerClientState::Unauthorized);
+        let record = record_of(&handler, &client);
+        assert_eq!(record.state, BunkerClientState::Unauthorized);
+        assert_eq!(record.last_used_at, None);
+    }
+
+    // While a revoke of every client is pending a start restores none of
+    // them, so none reads as authorized.
+    #[test]
+    fn a_pending_revoke_of_every_client_leaves_none_authorized() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        let (engine, _) = engine_knowing(&client);
+        let _serving = publish_engine(&mobile, &handler, &engine);
+        save_listed(&mobile, &[client]);
+        assert_eq!(state_of(&handler, &client), BunkerClientState::Live);
+
+        with_bunker_config(&mobile, |stored| {
+            stored.pending_revoke_all = true;
+            persist_bunker_config(&mobile.storage, BUNKER_CONFIG_STORAGE_KEY, stored)
+        })
+        .unwrap();
+        assert_eq!(state_of(&handler, &client), BunkerClientState::Unauthorized);
+        assert_eq!(
+            record_of(&handler, &client).state,
+            BunkerClientState::Unauthorized
+        );
+    }
+
+    // A listed client whose single revoke is still pending is unauthorized,
+    // even while the engine holds it.
+    #[test]
+    fn a_listed_client_with_a_pending_revoke_is_unauthorized() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        let (engine, _) = engine_knowing(&client);
+        let _serving = publish_engine(&mobile, &handler, &engine);
+        save_listed(&mobile, &[client]);
+        with_bunker_config(&mobile, |stored| {
+            stored.pending_revokes.push(client.to_hex());
+            persist_bunker_config(&mobile.storage, BUNKER_CONFIG_STORAGE_KEY, stored)
+        })
+        .unwrap();
+        assert!(is_listed(&storage, &client));
+        assert_eq!(state_of(&handler, &client), BunkerClientState::Unauthorized);
+    }
+
+    // A listing whose accept failed and is rolling back is not restored by
+    // a start, so it does not count while it waits.
+    #[test]
+    fn a_listing_rolling_back_is_unauthorized() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        handler
+            .list_client(&client, Vec::new(), "app".into())
+            .unwrap();
+        assert_eq!(
+            state_of(&handler, &client),
+            BunkerClientState::ListedNotLive
+        );
+
+        handler
+            .nostrconnect_listings()
+            .get_mut(&client)
+            .unwrap()
+            .state = ListingState::RollingBack;
+        assert_eq!(state_of(&handler, &client), BunkerClientState::Unauthorized);
+    }
+
+    // A grant that expired in the serving engine is not live: a listed
+    // client reads as listed, with no last use, and an unlisted one as
+    // unauthorized.
+    #[test]
+    fn an_expired_grant_is_not_live() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let [listed, unlisted] = [(); 2].map(|()| nostr_sdk::Keys::generate().public_key());
+        let (engine, permissions) = engine_knowing(&listed);
+        {
+            let mut pm = mobile.runtime.block_on(permissions.lock());
+            assert!(pm.connect(unlisted, "other".into()));
+            for client in [listed, unlisted] {
+                pm.set_duration(&client, keep_nip46::PermissionDuration::Seconds(0));
+            }
+        }
+        let _serving = publish_engine(&mobile, &handler, &engine);
+        save_listed(&mobile, &[listed]);
+        std::thread::sleep(Duration::from_millis(1_100));
+
+        let record = record_of(&handler, &listed);
+        assert_eq!(record.state, BunkerClientState::ListedNotLive);
+        assert_eq!(record.last_used_at, None);
+        assert_eq!(
+            state_of(&handler, &unlisted),
+            BunkerClientState::Unauthorized
+        );
+    }
+
+    // A teardown moves the generation before the server's task clears its
+    // serving flag, and from then on its clients are not live.
+    #[test]
+    fn a_generation_bump_ends_live_before_the_flag_clears() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        let (engine, _) = engine_knowing(&client);
+        let serving = publish_engine(&mobile, &handler, &engine);
+        save_listed(&mobile, &[client]);
+        assert_eq!(state_of(&handler, &client), BunkerClientState::Live);
+
+        mobile.invalidate_live_node();
+        assert!(serving.load(Ordering::Acquire));
+        assert_eq!(
+            state_of(&handler, &client),
+            BunkerClientState::ListedNotLive
+        );
     }
 }
