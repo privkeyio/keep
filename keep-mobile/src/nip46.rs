@@ -915,8 +915,10 @@ impl BunkerHandler {
 
     /// Publish a started server, making its engine the one revokes reach and
     /// its `serving` flag the one `stop_bunker` clears, unless a stop came while
-    /// it was starting. Returns whether it was published; when it was not, the
-    /// caller stops the server.
+    /// it was starting, or `account` is given and no longer the active one,
+    /// which is refused with `BunkerConfigChanged`. When it is not published,
+    /// the caller stops the server.
+    #[allow(clippy::too_many_arguments)]
     fn publish_server(
         &self,
         url: String,
@@ -925,11 +927,19 @@ impl BunkerHandler {
         generation: u64,
         group: &str,
         tx: tokio::sync::oneshot::Sender<()>,
-    ) -> bool {
+        account: Option<&str>,
+    ) -> Result<(), KeepMobileError> {
         let mut lifecycle = self.lifecycle();
         lifecycle.starting = false;
         if std::mem::take(&mut lifecycle.stop_requested) {
-            return false;
+            return Err(KeepMobileError::InitializationFailed {
+                msg: "The bunker was stopped while it was starting".into(),
+            });
+        }
+        if let Some(account) = account {
+            if self.mobile.active_bunker_group()?.as_deref() != Some(account) {
+                return Err(KeepMobileError::BunkerConfigChanged);
+            }
         }
         *self.bunker_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(PublishedUrl {
             url,
@@ -949,7 +959,7 @@ impl BunkerHandler {
         });
         *self.serving.lock().unwrap_or_else(|e| e.into_inner()) = serving;
         lifecycle.shutdown_tx = Some(tx);
-        true
+        Ok(())
     }
 
     /// Run a published server. RUNNING is stored before its task is spawned,
@@ -2508,7 +2518,9 @@ fn listed_clients(mobile: &KeepMobile, group: &str) -> Result<HashSet<PublicKey>
 /// Rolls back an unsettled listing of `client`: drops its stored grants and
 /// unlists it, and clears its mark and lets go of its listing only once both
 /// are written. The unlist is written even if the grants could not be
-/// dropped. Callers hold the start lock and own the listing.
+/// dropped. With no record stored, as once its account is deleted, nothing
+/// is written and only the listing goes. Callers hold the start lock and own
+/// the listing.
 fn roll_back_listing(
     mobile: &KeepMobile,
     group: &str,
@@ -2516,6 +2528,14 @@ fn roll_back_listing(
 ) -> Result<(), KeepMobileError> {
     let forgot = mobile.forget_bunker_permissions(group, Some(client));
     with_bunker_config(mobile, group, |stored| {
+        match mobile
+            .storage
+            .load_share_by_key(crate::bunker_config_key(group))
+        {
+            Ok(data) => drop(Zeroizing::new(data)),
+            Err(KeepMobileError::StorageNotFound) => return Ok(()),
+            Err(e) => return Err(e),
+        }
         let (listed, relays) = (
             stored.authorized_clients.len(),
             stored.nostrconnect_relays.len(),
@@ -2737,16 +2757,60 @@ impl BunkerHandler {
         if node_group != expected {
             return Err(KeepMobileError::BunkerConfigChanged);
         }
-        let config = self.mobile.get_bunker_config()?;
-        if config.account.as_deref() != Some(expected) {
+        if self.mobile.active_bunker_group()?.as_deref() != Some(expected) {
             return Err(KeepMobileError::BunkerConfigChanged);
         }
-        if !config.enabled {
+        if !self.stored_bunker_enabled(expected)? {
             return Err(KeepMobileError::InitializationFailed {
                 msg: "The bunker is turned off for this account".into(),
             });
         }
         Ok(())
+    }
+
+    /// Whether `group`'s stored bunker config is turned on, read without
+    /// moving the device-wide record from before per-account state. While
+    /// that record is there and may be `group`'s, its own setting answers,
+    /// and one that cannot be read lets the start through to the move it
+    /// makes on the way.
+    fn stored_bunker_enabled(&self, group: &str) -> Result<bool, KeepMobileError> {
+        let storage = &self.mobile.storage;
+        let _bunker = self
+            .mobile
+            .bunker_config_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(mut stored) =
+            crate::persistence::load_bunker_config(storage, &crate::bunker_config_key(group))?
+        {
+            for secret in [
+                stored.transport_secret.as_mut(),
+                stored.connect_secret.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                secret.zeroize();
+            }
+            return Ok(stored.enabled);
+        }
+        match crate::persistence::load_bunker_config(storage, crate::BUNKER_CONFIG_STORAGE_KEY) {
+            Ok(Some(mut old)) => {
+                let mine = old
+                    .migrated_to
+                    .as_deref()
+                    .is_none_or(|owner| owner.eq_ignore_ascii_case(group));
+                for secret in [old.transport_secret.as_mut(), old.connect_secret.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    secret.zeroize();
+                }
+                Ok(mine && old.enabled)
+            }
+            Ok(None) => Ok(false),
+            Err(_) => Ok(true),
+        }
     }
 
     fn do_start_bunker(
@@ -2917,19 +2981,17 @@ impl BunkerHandler {
             };
 
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-            let published = self.publish_server(
+            if let Err(e) = self.publish_server(
                 server.bunker_url(),
                 &server.handler(),
                 Arc::clone(&serving),
                 generation,
                 &group,
                 shutdown_tx,
-            );
-            if !published {
+                account.as_deref(),
+            ) {
                 server.stop().await;
-                return Err(KeepMobileError::InitializationFailed {
-                    msg: "The bunker was stopped while it was starting".into(),
-                });
+                return Err(e);
             }
             self.publish_relays(
                 &server,
@@ -3950,14 +4012,17 @@ mod tests {
         let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
         let client = nostr_sdk::Keys::generate().public_key();
         let (engine, permissions) = engine_knowing(&client);
-        assert!(BunkerHandler::new(Arc::clone(&mobile)).publish_server(
-            String::new(),
-            &engine,
-            Arc::new(AtomicBool::new(true)),
-            *mobile.live_generation.borrow(),
-            &group(),
-            tokio::sync::oneshot::channel().0,
-        ));
+        assert!(BunkerHandler::new(Arc::clone(&mobile))
+            .publish_server(
+                String::new(),
+                &engine,
+                Arc::new(AtomicBool::new(true)),
+                *mobile.live_generation.borrow(),
+                &group(),
+                tokio::sync::oneshot::channel().0,
+                None
+            )
+            .is_ok());
 
         BunkerHandler::new(Arc::clone(&mobile))
             .revoke_client(client.to_hex(), None)
@@ -3979,14 +4044,17 @@ mod tests {
         let serving = Arc::new(AtomicBool::new(true));
         let handler = BunkerHandler::new(Arc::clone(&mobile));
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        assert!(handler.publish_server(
-            String::new(),
-            &engine,
-            Arc::clone(&serving),
-            *mobile.live_generation.borrow(),
-            &group(),
-            tx
-        ));
+        assert!(handler
+            .publish_server(
+                String::new(),
+                &engine,
+                Arc::clone(&serving),
+                *mobile.live_generation.borrow(),
+                &group(),
+                tx,
+                None
+            )
+            .is_ok());
         handler.stop_bunker();
         assert!(!serving.load(Ordering::Acquire));
         assert!(rx.try_recv().is_ok(), "the server is signalled to stop");
@@ -4004,27 +4072,33 @@ mod tests {
 
         handler.lifecycle().starting = true;
         handler.stop_bunker();
-        let published = handler.publish_server(
-            "bunker://".into(),
-            &engine,
-            Arc::new(AtomicBool::new(true)),
-            *mobile.live_generation.borrow(),
-            &group(),
-            tokio::sync::oneshot::channel().0,
-        );
-        assert!(!published);
-        assert!(handler.live_handler(&group()).is_none());
-        assert!(handler.get_bunker_url().is_none());
-
-        assert!(
-            handler.publish_server(
+        let published = handler
+            .publish_server(
                 "bunker://".into(),
                 &engine,
                 Arc::new(AtomicBool::new(true)),
                 *mobile.live_generation.borrow(),
                 &group(),
                 tokio::sync::oneshot::channel().0,
-            ),
+                None,
+            )
+            .is_ok();
+        assert!(!published);
+        assert!(handler.live_handler(&group()).is_none());
+        assert!(handler.get_bunker_url().is_none());
+
+        assert!(
+            handler
+                .publish_server(
+                    "bunker://".into(),
+                    &engine,
+                    Arc::new(AtomicBool::new(true)),
+                    *mobile.live_generation.borrow(),
+                    &group(),
+                    tokio::sync::oneshot::channel().0,
+                    None
+                )
+                .is_ok(),
             "the request stops one start, not the next"
         );
 
@@ -4035,14 +4109,17 @@ mod tests {
         restarted.lifecycle().shutdown_tx = Some(dead);
         restarted.lifecycle().starting = true;
         restarted.stop_bunker();
-        assert!(!restarted.publish_server(
-            "bunker://".into(),
-            &engine,
-            Arc::new(AtomicBool::new(true)),
-            *mobile.live_generation.borrow(),
-            &group(),
-            tokio::sync::oneshot::channel().0,
-        ));
+        assert!(restarted
+            .publish_server(
+                "bunker://".into(),
+                &engine,
+                Arc::new(AtomicBool::new(true)),
+                *mobile.live_generation.borrow(),
+                &group(),
+                tokio::sync::oneshot::channel().0,
+                None
+            )
+            .is_err());
 
         let idle = BunkerHandler::new(Arc::clone(&mobile));
         idle.stop_bunker();
@@ -4054,7 +4131,9 @@ mod tests {
                 *mobile.live_generation.borrow(),
                 &group(),
                 tokio::sync::oneshot::channel().0,
-            ),
+                None
+            )
+            .is_ok(),
             "a stop with nothing starting leaves no request behind"
         );
     }
@@ -4256,14 +4335,17 @@ mod tests {
         let bunker = server.pubkey();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let generation = *mobile.live_generation.borrow();
-        assert!(starter.publish_server(
-            String::new(),
-            &server.handler(),
-            Arc::clone(&serving),
-            generation,
-            &group(),
-            tx
-        ));
+        assert!(starter
+            .publish_server(
+                String::new(),
+                &server.handler(),
+                Arc::clone(&serving),
+                generation,
+                &group(),
+                tx,
+                None
+            )
+            .is_ok());
         let running = starter.serve(server, rx, invalidated, Arc::clone(&serving));
         std::thread::sleep(Duration::from_millis(500));
         (bunker, serving, running)
@@ -4306,14 +4388,17 @@ mod tests {
         handler.set_status(STATUS_STARTING);
         let serving = Arc::new(AtomicBool::new(true));
         let (tx, rx) = tokio::sync::oneshot::channel();
-        assert!(handler.publish_server(
-            String::new(),
-            &server.handler(),
-            Arc::clone(&serving),
-            *mobile.live_generation.borrow(),
-            &group(),
-            tx
-        ));
+        assert!(handler
+            .publish_server(
+                String::new(),
+                &server.handler(),
+                Arc::clone(&serving),
+                *mobile.live_generation.borrow(),
+                &group(),
+                tx,
+                None
+            )
+            .is_ok());
         let running = handler.serve(server, rx, mobile.live_generation.subscribe(), serving);
         assert_eq!(handler.load_status(), STATUS_RUNNING);
 
@@ -5536,14 +5621,17 @@ mod tests {
         let bunker = server.pubkey();
         starter.set_status(STATUS_STARTING);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        assert!(starter.publish_server(
-            String::new(),
-            &server.handler(),
-            Arc::clone(&serving),
-            generation,
-            &group(),
-            tx
-        ));
+        assert!(starter
+            .publish_server(
+                String::new(),
+                &server.handler(),
+                Arc::clone(&serving),
+                generation,
+                &group(),
+                tx,
+                None
+            )
+            .is_ok());
         starter.publish_relays(
             &server,
             proxy,
@@ -8120,14 +8208,17 @@ mod tests {
         engine: &Arc<SignerHandler>,
     ) -> Arc<AtomicBool> {
         let serving = Arc::new(AtomicBool::new(true));
-        assert!(handler.publish_server(
-            String::new(),
-            engine,
-            Arc::clone(&serving),
-            *mobile.live_generation.borrow(),
-            &group(),
-            tokio::sync::oneshot::channel().0,
-        ));
+        assert!(handler
+            .publish_server(
+                String::new(),
+                engine,
+                Arc::clone(&serving),
+                *mobile.live_generation.borrow(),
+                &group(),
+                tokio::sync::oneshot::channel().0,
+                None
+            )
+            .is_ok());
         serving
     }
 
@@ -9778,6 +9869,104 @@ mod tests {
             start(node_group.clone()),
             Err(KeepMobileError::InitializationFailed { msg }) if msg.contains("turned off")
         ));
+    }
+
+    // An old record not moved yet answers for the account a start names, and
+    // a start it refuses moves and writes nothing.
+    #[test]
+    fn a_start_refused_by_an_unmoved_old_record_moves_nothing() {
+        let mem = Arc::new(MemStorage::default());
+        let storage: Arc<dyn SecureStorage> = mem.clone();
+        let mut legacy = write_legacy(&storage, &nostr_sdk::Keys::generate().public_key(), None);
+        legacy.enabled = false;
+        persist_bunker_config(&storage, crate::BUNKER_CONFIG_STORAGE_KEY, &legacy).unwrap();
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let node_group = install_node(&mobile);
+        mem.hold(&[&node_group]);
+        mem.set_active_share_key(Some(node_group.clone())).unwrap();
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let data = mem.data.lock().unwrap().clone();
+        let result = handler.start_bunker(
+            vec!["wss://relay.example".into()],
+            Arc::new(RecordsConnects(Mutex::new(Vec::new()))),
+            Some(node_group.clone()),
+        );
+        assert!(
+            matches!(&result, Err(KeepMobileError::InitializationFailed { msg }) if msg.contains("turned off")),
+            "{result:?}"
+        );
+        assert_eq!(*mem.data.lock().unwrap(), data, "a refused start writes");
+        assert!(matches!(handler.get_bunker_status(), BunkerStatus::Stopped));
+    }
+
+    // A delete whose first read of the old record's account fails, and whose
+    // own read of the global relay config then succeeds, binds the record
+    // to the account its scope names rather than the one deleted.
+    #[test]
+    fn a_delete_binds_the_old_record_to_the_account_its_scope_names() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        let client = nostr_sdk::Keys::generate().public_key();
+        let legacy = write_legacy(&storage, &client, Some(GROUP_B));
+        mem.registry_reads_before_fault.store(1, Ordering::Release);
+        mem.registry_faults.store(1, Ordering::Release);
+
+        mobile.delete_share_by_key(group()).unwrap();
+        assert_eq!(mem.registry_faults.load(Ordering::Acquire), 0);
+        assert!(config_of(&storage, &group()).is_none());
+        mem.set_active_share_key(Some(group_b())).unwrap();
+        mobile.get_bunker_config().unwrap();
+        assert_inherited(&storage, &group_b(), &legacy, &client);
+    }
+
+    // A rollback for an account whose bunker record is gone, as after a
+    // delete, writes no record back and still lets go of the listing.
+    #[test]
+    fn a_rollback_for_a_deleted_account_writes_no_record() {
+        let (_mem, storage, mobile) = mem_mobile();
+        let client = nostr_sdk::Keys::generate().public_key();
+        mobile.nostrconnect_listings.lock().unwrap().insert(
+            (group(), client),
+            NostrconnectListing {
+                id: 1,
+                state: ListingState::RollingBack,
+            },
+        );
+        super::roll_back_listing(&mobile, &group(), &client).unwrap();
+        assert!(config_of(&storage, &group()).is_none());
+        assert!(mobile.nostrconnect_listings.lock().unwrap().is_empty());
+    }
+
+    // A server started for an account no longer active by the time it is
+    // published is refused rather than published.
+    #[test]
+    fn a_start_for_an_account_switched_away_before_publishing_is_refused() {
+        let (mem, _storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        let client = nostr_sdk::Keys::generate().public_key();
+        let (engine, _) = engine_knowing(&client);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let publish = |account: &str| {
+            handler.publish_server(
+                "bunker://".into(),
+                &engine,
+                Arc::new(AtomicBool::new(true)),
+                *mobile.live_generation.borrow(),
+                &group(),
+                tokio::sync::oneshot::channel().0,
+                Some(account),
+            )
+        };
+        mem.set_active_share_key(Some(group_b())).unwrap();
+        assert!(matches!(
+            publish(&group()),
+            Err(KeepMobileError::BunkerConfigChanged)
+        ));
+        assert!(handler.live_handler(&group()).is_none());
+        assert!(handler.bunker_url.lock().unwrap().is_none());
+        mem.set_active_share_key(Some(group())).unwrap();
+        publish(&group()).unwrap();
+        assert!(handler.live_handler(&group()).is_some());
     }
 
     // A revoke or rotation that resolved an account switched away from

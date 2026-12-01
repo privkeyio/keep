@@ -4973,6 +4973,24 @@ impl KeepMobile {
             self.erase_pending_before_import(group_hex)?;
         }
 
+        // Before the shares, so a relay config that cannot be read or written
+        // fails the restore while a retry is still accepted, and no node or
+        // bunker on a restored share runs without the backup's peer policies.
+        // Under the relay config lock, keeping the grants already stored and
+        // never writing the backup's.
+        for (group_hex, mut stored_relay) in prepared_relays {
+            let key = relay_config_key(Some(&group_hex));
+            let _relays = self
+                .relay_config_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = persistence::load_relay_config(&self.storage, &key)? {
+                stored_relay.bunker_permissions = existing.bunker_permissions;
+                stored_relay.bunker_permissions_scope = existing.bunker_permissions_scope;
+            }
+            persistence::persist_relay_config(&self.storage, &key, &stored_relay)?;
+        }
+
         for (group_hex, serialized, metadata) in prepared_shares {
             self.storage
                 .store_share_by_key(group_hex, serialized, metadata)?;
@@ -4983,33 +5001,6 @@ impl KeepMobile {
                 .store_share_by_key(group_hex, serialized, metadata_info)?;
         }
         drop(write);
-
-        for (group_hex, mut stored_relay) in prepared_relays {
-            let key = relay_config_key(Some(&group_hex));
-            // Under the relay config lock and keeping the grants already
-            // stored: a bunker started on the restored share before this
-            // write may have persisted a grant.
-            let _relays = self
-                .relay_config_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match persistence::load_relay_config(&self.storage, &key) {
-                Ok(Some(existing)) => {
-                    stored_relay.bunker_permissions = existing.bunker_permissions;
-                    stored_relay.bunker_permissions_scope = existing.bunker_permissions_scope;
-                }
-                Ok(None) => {}
-                // Writing would replace grants that could not be read with
-                // the backup's, so the stored record is kept. The restore
-                // goes on, as the shares are already written and a retry
-                // would be refused as a duplicate.
-                Err(e) => {
-                    tracing::warn!("relay config unreadable; restore keeps it as it is: {e}");
-                    continue;
-                }
-            }
-            persistence::persist_relay_config(&self.storage, &key, &stored_relay)?;
-        }
 
         for health_info in prepared_health {
             persistence::persist_health_status(&self.storage, &health_info)?;
@@ -6094,20 +6085,30 @@ impl KeepMobile {
             Ok(Some(mut old)) => {
                 let bound = if old.migrated_to.is_some() {
                     Ok(())
-                } else if let Err(e) =
-                    persistence::load_relay_config(&self.storage, &relay_config_key(None))
-                {
-                    // The grant scope it would hold may name another
-                    // account than the pointer.
-                    tracing::warn!(error = %e, "refusing a share delete: the account the bunker config from before accounts belongs to cannot be read");
-                    Err(KeepMobileError::BunkerLegacyRecordUnreadable)
                 } else {
-                    old.migrated_to = Some(group.to_ascii_lowercase());
-                    persistence::persist_bunker_config(
-                        &self.storage,
-                        BUNKER_CONFIG_STORAGE_KEY,
-                        &old,
-                    )
+                    match persistence::load_relay_config(&self.storage, &relay_config_key(None)) {
+                        // The grant scope it would hold may name another
+                        // account than the pointer.
+                        Err(e) => {
+                            tracing::warn!(error = %e, "refusing a share delete: the account the bunker config from before accounts belongs to cannot be read");
+                            Err(KeepMobileError::BunkerLegacyRecordUnreadable)
+                        }
+                        // A scope names the account it was made for, which
+                        // wins over the pointer.
+                        Ok(global) => {
+                            let owner = global
+                                .as_ref()
+                                .and_then(|g| g.bunker_permissions_scope.as_deref())
+                                .and_then(scope_group)
+                                .unwrap_or_else(|| group.to_ascii_lowercase());
+                            old.migrated_to = Some(owner);
+                            persistence::persist_bunker_config(
+                                &self.storage,
+                                BUNKER_CONFIG_STORAGE_KEY,
+                                &old,
+                            )
+                        }
+                    }
                 };
                 for secret in [old.transport_secret.as_mut(), old.connect_secret.as_mut()]
                     .into_iter()
@@ -10629,19 +10630,25 @@ mod restore_backup_metadata_tests {
         assert_eq!(restored.bunker_permissions_scope.as_deref(), Some("scope"));
     }
 
-    // A relay config for a restored group that cannot be read is kept as it
-    // is rather than replaced with the backup's empty grants, and the restore
-    // still lands its share.
+    // A relay config for a restored group that cannot be read fails the
+    // restore before its share is written, leaving the record as it is, so
+    // a retry once it reads lands the backup's peer policies and keeps the
+    // grants stored.
     #[test]
-    fn a_restore_keeps_a_relay_config_it_cannot_read() {
+    fn a_restore_fails_on_a_relay_config_it_cannot_read() {
         let pass = "correct horse battery staple";
         let group = hex::encode([7u8; 32]);
+        let blocking = keep_core::relay::PeerPolicyEntry {
+            share_index: 2,
+            allow_send: false,
+            allow_receive: false,
+        };
         let relays = keep_core::relay::RelayConfig {
             group_pubkey: [7u8; 32],
             frost_relays: vec!["wss://relay.example.com/".into()],
             profile_relays: vec![],
             bunker_relays: vec![],
-            peer_policies: vec![],
+            peer_policies: vec![blocking],
             kfp_v1_peer_policies: vec![],
             bunker_permissions: vec![],
             auto_approve_kinds: vec![],
@@ -10668,11 +10675,26 @@ mod restore_backup_metadata_tests {
             .lock()
             .unwrap()
             .insert(key.clone(), b"unreadable".to_vec());
-        mobile.restore_backup(bytes, pass.into()).unwrap();
+        assert!(mobile.restore_backup(bytes.clone(), pass.into()).is_err());
         assert_eq!(
             storage.data.lock().unwrap().get(&key).map(Vec::as_slice),
             Some(&b"unreadable"[..])
         );
+        assert!(!storage.data.lock().unwrap().contains_key(&group));
+
+        storage.data.lock().unwrap().remove(&key);
+        let client = "ab".repeat(32);
+        mobile
+            .persist_bunker_permissions(&group, vec![a_grant(&client)], "scope", || true)
+            .unwrap();
+        mobile.restore_backup(bytes, pass.into()).unwrap();
+        let restored = persistence::load_relay_config(&mobile.storage, &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.peer_policies.len(), 1);
+        assert!(!restored.peer_policies[0].allow_send);
+        assert_eq!(restored.bunker_permissions.len(), 1);
+        assert_eq!(restored.bunker_permissions_scope.as_deref(), Some("scope"));
         assert!(storage.data.lock().unwrap().contains_key(&group));
     }
 
