@@ -1968,15 +1968,22 @@ impl BunkerHandler {
         )
     }
 
+    #[uniffi::method(default(account = None))]
     pub fn start_bunker_with_proxy(
         &self,
         relays: Vec<String>,
         callbacks: Arc<dyn BunkerCallbacks>,
         proxy_host: String,
         proxy_port: u16,
+        account: Option<String>,
     ) -> Result<(), KeepMobileError> {
         let proxy = crate::network::parse_loopback_proxy(&proxy_host, proxy_port)?;
-        self.do_start_bunker(relays, callbacks, crate::ProxyChoice::Given(proxy), None)
+        self.do_start_bunker(
+            relays,
+            callbacks,
+            crate::ProxyChoice::Given(proxy),
+            account.as_deref(),
+        )
     }
 
     pub fn stop_bunker(&self) {
@@ -9736,6 +9743,21 @@ mod tests {
             matches!(start(group_b()), Err(KeepMobileError::BunkerConfigChanged)),
             "the node is on another account"
         );
+        let data = mem.data.lock().unwrap().clone();
+        assert!(
+            matches!(
+                handler.start_bunker_with_proxy(
+                    vec!["wss://relay.example".into()],
+                    Arc::new(RecordsConnects(Mutex::new(Vec::new()))),
+                    "127.0.0.1".into(),
+                    9050,
+                    Some(group_b()),
+                ),
+                Err(KeepMobileError::BunkerConfigChanged)
+            ),
+            "a start through a proxy is checked too"
+        );
+        assert_eq!(*mem.data.lock().unwrap(), data, "a refused start writes");
         assert!(
             matches!(
                 start(node_group.to_uppercase()),

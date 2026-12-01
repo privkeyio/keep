@@ -18565,6 +18565,7 @@ mod stored_proxy_tests {
                     Arc::new(NoCallbacks),
                     "127.0.0.1".into(),
                     port,
+                    None,
                 )
                 .unwrap_err(),
         );
