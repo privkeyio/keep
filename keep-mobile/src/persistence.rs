@@ -1375,13 +1375,20 @@ pub(crate) fn persist_bunker_config(
 }
 
 /// A list of lowercase group hex under `key`, empty when none is stored, and
-/// `None` when the record loads but does not parse.
+/// `None` when the record loads but does not parse or names anything other
+/// than a group.
 pub(crate) fn load_group_set(
     storage: &Arc<dyn SecureStorage>,
     key: &str,
 ) -> Result<Option<Vec<String>>, KeepMobileError> {
     match storage.load_share_by_key(key.into()) {
-        Ok(data) => Ok(serde_json::from_slice(&data).ok()),
+        Ok(data) => Ok(serde_json::from_slice::<Vec<String>>(&data)
+            .ok()
+            .filter(|groups| {
+                groups.iter().all(|g| {
+                    g.len() == 64 && g.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+            })),
         Err(KeepMobileError::StorageNotFound) => Ok(Some(Vec::new())),
         Err(e) => Err(e),
     }

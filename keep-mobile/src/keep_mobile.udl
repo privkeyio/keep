@@ -43,6 +43,7 @@ interface KeepMobileError {
     BunkerConfigChanged();
     AlreadyAuthorized();
     BunkerLegacyRecordUnreadable();
+    BunkerLegacyOwnerUnreadable();
 };
 
 dictionary ShareMetadataInfo {

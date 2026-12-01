@@ -1820,6 +1820,7 @@ impl KeepMobile {
             .map(|meta| hex::encode(&meta.group_pubkey));
         if let Some(group) = group.as_deref() {
             self.settle_old_bunker_record_for(group, false)?;
+            self.mark_erase_pending_before_delete(group)?;
         }
         let result = self.storage.delete_share();
         self.invalidate_live_node();
@@ -1971,6 +1972,10 @@ impl KeepMobile {
         // load-then-set in `set_active_share`.
         let _active = self
             .active_share_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _write = self
+            .share_write_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.is_quarantined(&group_pubkey)? {
@@ -4988,9 +4993,20 @@ impl KeepMobile {
                 .relay_config_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Ok(Some(existing)) = persistence::load_relay_config(&self.storage, &key) {
-                stored_relay.bunker_permissions = existing.bunker_permissions;
-                stored_relay.bunker_permissions_scope = existing.bunker_permissions_scope;
+            match persistence::load_relay_config(&self.storage, &key) {
+                Ok(Some(existing)) => {
+                    stored_relay.bunker_permissions = existing.bunker_permissions;
+                    stored_relay.bunker_permissions_scope = existing.bunker_permissions_scope;
+                }
+                Ok(None) => {}
+                // Writing would replace grants that could not be read with
+                // the backup's, so the stored record is kept. The restore
+                // goes on, as the shares are already written and a retry
+                // would be refused as a duplicate.
+                Err(e) => {
+                    tracing::warn!("relay config unreadable; restore keeps it as it is: {e}");
+                    continue;
+                }
             }
             persistence::persist_relay_config(&self.storage, &key, &stored_relay)?;
         }
@@ -5929,28 +5945,22 @@ impl KeepMobile {
     }
 
     /// The account the bunker record from before per-account state moved
-    /// to, or is recorded to move to while the move is blocked, until
-    /// `clear_legacy_bunker_owner` or that account's bunker state is
-    /// erased. The blocking error while the record is there and its account
-    /// is not known yet. `None` when there was no such record, or it went to
-    /// no account.
+    /// to, until `clear_legacy_bunker_owner` or that account's bunker state
+    /// is erased. The blocking error while the record is there and not
+    /// moved yet, even when its account is known, since a clear could not
+    /// stop that account being reported again once the move completes.
+    /// `None` when there was no such record, or it went to no account.
     pub(crate) fn legacy_bunker_owner(&self) -> Result<Option<String>, KeepMobileError> {
         let _bunker = self
             .bunker_config_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Err(blocked) = self.run_bunker_migration() {
-            return match blocked.owner {
-                Some(owner) => Ok(Some(owner)),
-                None => Err(blocked.error),
-            };
+            return Err(blocked.error);
         }
         match persistence::load_group_set(&self.storage, BUNKER_LEGACY_OWNER_KEY)? {
             Some(groups) => Ok(groups.into_iter().next()),
-            None => Err(KeepMobileError::StorageError {
-                msg: "The account the bunker settings from before accounts moved to cannot be read"
-                    .into(),
-            }),
+            None => Err(KeepMobileError::BunkerLegacyOwnerUnreadable),
         }
     }
 
@@ -6082,22 +6092,30 @@ impl KeepMobile {
             .unwrap_or_else(|e| e.into_inner());
         match persistence::load_bunker_config(&self.storage, BUNKER_CONFIG_STORAGE_KEY) {
             Ok(Some(mut old)) => {
-                if old.migrated_to.is_none() {
+                let bound = if old.migrated_to.is_some() {
+                    Ok(())
+                } else if let Err(e) =
+                    persistence::load_relay_config(&self.storage, &relay_config_key(None))
+                {
+                    // The grant scope it would hold may name another
+                    // account than the pointer.
+                    tracing::warn!(error = %e, "refusing a share delete: the account the bunker config from before accounts belongs to cannot be read");
+                    Err(KeepMobileError::BunkerLegacyRecordUnreadable)
+                } else {
                     old.migrated_to = Some(group.to_ascii_lowercase());
-                    if let Err(e) = persistence::persist_bunker_config(
+                    persistence::persist_bunker_config(
                         &self.storage,
                         BUNKER_CONFIG_STORAGE_KEY,
                         &old,
-                    ) {
-                        tracing::warn!(error = %e, "the bunker config from before accounts is left in place");
-                    }
-                }
+                    )
+                };
                 for secret in [old.transport_secret.as_mut(), old.connect_secret.as_mut()]
                     .into_iter()
                     .flatten()
                 {
                     secret.zeroize();
                 }
+                bound?;
             }
             Ok(None) => {}
             Err(e) if lost => {
@@ -6118,11 +6136,22 @@ impl KeepMobile {
         Ok(())
     }
 
-    /// `erase_bunker_state` once `group`'s share is gone: no longer held,
-    /// as the legacy slot or under its key, and not set aside. Kept when
-    /// that cannot be read.
-    /// When that cannot be read, `group` is recorded to be erased by a later
-    /// bunker access, delete, or import of the group.
+    /// Records `group` to be erased before its share is deleted, so a delete
+    /// cut short still leaves the erase to a later bunker access, delete, or
+    /// import of the group.
+    fn mark_erase_pending_before_delete(&self, group: &str) -> Result<(), KeepMobileError> {
+        let _bunker = self
+            .bunker_config_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.mark_erase_pending(&group.to_ascii_lowercase())
+    }
+
+    /// After a delete marked by `mark_erase_pending_before_delete`,
+    /// `erase_bunker_state` once `group`'s share is gone: no longer held, as
+    /// the legacy slot or under its key, and not set aside. A share still
+    /// held keeps its state. `finish_pending_erases_locked` then lets go of
+    /// the mark, which stays while that cannot be read.
     fn erase_bunker_state_if_gone(&self, group: &str) -> Result<(), KeepMobileError> {
         let group = group.to_ascii_lowercase();
         let _bunker = self
@@ -6130,12 +6159,10 @@ impl KeepMobile {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let result = match self.share_gone(&group) {
-            Some(true) => self.erase_bunker_state_locked(&group).inspect_err(|_| {
-                if let Err(e) = self.mark_erase_pending(&group) {
-                    tracing::warn!(error = %e, "the bunker state of a deleted share could not be queued to erase");
-                }
-            }),
+            Some(true) => self.erase_bunker_state_locked(&group),
             Some(false) => Ok(()),
+            // Marked again, as an access since the mark before the delete
+            // may have let it go while the share was still held.
             None => {
                 tracing::warn!("the bunker state of a deleted share is left to erase: the shares held cannot be read");
                 self.mark_erase_pending(&group)
@@ -6160,15 +6187,24 @@ impl KeepMobile {
         self.bunker_erase_pending_none
             .store(false, std::sync::atomic::Ordering::Release);
         // A list that does not parse is never written over, as the groups it
-        // names would be lost. While it stays so, every import erases its
-        // own group's state, which covers `group` too.
-        let Some(mut pending) =
-            persistence::load_group_set(&self.storage, BUNKER_ERASE_PENDING_KEY)?
-        else {
-            tracing::warn!(
-                "the list of bunker states left to erase cannot be parsed; it is left as it is"
-            );
-            return Ok(());
+        // names would be lost, and one that cannot be read is not written
+        // either. While it stays so, every import erases its own group's
+        // state, which covers `group` too, so neither refuses a delete. A
+        // write that fails on a list that read is returned: it is a passing
+        // fault a retry clears.
+        let mut pending = match persistence::load_group_set(&self.storage, BUNKER_ERASE_PENDING_KEY)
+        {
+            Ok(Some(pending)) => pending,
+            Ok(None) => {
+                tracing::warn!(
+                    "the list of bunker states left to erase cannot be parsed; it is left as it is"
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the list of bunker states left to erase cannot be read; it is left as it is");
+                return Ok(());
+            }
         };
         if !pending.iter().any(|g| g == group) {
             pending.push(group.to_owned());
@@ -7583,6 +7619,7 @@ impl KeepMobile {
     fn take_share_out(&self, group_pubkey: String, lost: bool) -> Result<bool, KeepMobileError> {
         let is_active = self.names_active_share(&group_pubkey)?;
         self.settle_old_bunker_record_for(&group_pubkey, lost)?;
+        self.mark_erase_pending_before_delete(&group_pubkey)?;
 
         if is_active {
             self.storage.set_active_share_key(None)?;
@@ -10590,6 +10627,53 @@ mod restore_backup_metadata_tests {
         );
         assert_eq!(restored.bunker_permissions.len(), 1);
         assert_eq!(restored.bunker_permissions_scope.as_deref(), Some("scope"));
+    }
+
+    // A relay config for a restored group that cannot be read is kept as it
+    // is rather than replaced with the backup's empty grants, and the restore
+    // still lands its share.
+    #[test]
+    fn a_restore_keeps_a_relay_config_it_cannot_read() {
+        let pass = "correct horse battery staple";
+        let group = hex::encode([7u8; 32]);
+        let relays = keep_core::relay::RelayConfig {
+            group_pubkey: [7u8; 32],
+            frost_relays: vec!["wss://relay.example.com/".into()],
+            profile_relays: vec![],
+            bunker_relays: vec![],
+            peer_policies: vec![],
+            kfp_v1_peer_policies: vec![],
+            bunker_permissions: vec![],
+            auto_approve_kinds: vec![],
+        };
+        let bytes = keep_core::backup::create_backup_from_data(
+            vec![],
+            vec![backup_share(true)],
+            vec![],
+            vec![relays],
+            vec![],
+            keep_core::backup::BackupConfig {
+                kill_switch: false,
+                proxy: None,
+            },
+            vec![],
+            pass,
+        )
+        .expect("backup should build");
+        let storage = Arc::new(RecordingStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage) as Arc<dyn SecureStorage>).unwrap();
+        let key = relay_config_key(Some(&group));
+        storage
+            .data
+            .lock()
+            .unwrap()
+            .insert(key.clone(), b"unreadable".to_vec());
+        mobile.restore_backup(bytes, pass.into()).unwrap();
+        assert_eq!(
+            storage.data.lock().unwrap().get(&key).map(Vec::as_slice),
+            Some(&b"unreadable"[..])
+        );
+        assert!(storage.data.lock().unwrap().contains_key(&group));
     }
 
     #[test]
@@ -18415,7 +18499,7 @@ mod stored_proxy_tests {
         let mobile = mobile_with_share();
         let seen = proxied(&mobile);
         let handler = BunkerHandler::new(Arc::clone(&mobile));
-        let _ = handler.start_bunker(vec![RELAY.into()], Arc::new(NoCallbacks));
+        let _ = handler.start_bunker(vec![RELAY.into()], Arc::new(NoCallbacks), None);
         assert_through_proxy(&seen);
         handler.stop_bunker();
     }
@@ -18435,7 +18519,7 @@ mod stored_proxy_tests {
 
         let handler = BunkerHandler::new(Arc::clone(&mobile));
         let err = handler
-            .start_bunker(vec![RELAY.into()], Arc::new(NoCallbacks))
+            .start_bunker(vec![RELAY.into()], Arc::new(NoCallbacks), None)
             .unwrap_err();
         assert!(
             matches!(&err, KeepMobileError::StorageError { msg } if msg.contains("proxy config")),
@@ -18463,7 +18547,7 @@ mod stored_proxy_tests {
         let handler = BunkerHandler::new(Arc::clone(&mobile));
         refused(
             handler
-                .start_bunker(vec![RELAY.into()], Arc::new(NoCallbacks))
+                .start_bunker(vec![RELAY.into()], Arc::new(NoCallbacks), None)
                 .unwrap_err(),
         );
         assert!(matches!(handler.get_bunker_status(), BunkerStatus::Stopped));

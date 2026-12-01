@@ -751,7 +751,10 @@ impl BunkerHandler {
 
     /// Persist a fresh connect secret, and a fresh transport secret too when
     /// `transport`, with `change` applied to the rest of the record. Callers
-    /// hold the start lock and have stopped the bunker.
+    /// hold the start lock and have stopped the bunker. Refused with
+    /// `BunkerConfigChanged`, writing nothing, once `group` is no longer the
+    /// active account, checked under the config lock a share delete erases
+    /// under.
     fn rewrite_bunker_config(
         &self,
         group: &str,
@@ -759,6 +762,9 @@ impl BunkerHandler {
         change: impl FnOnce(&mut crate::persistence::StoredBunkerConfig),
     ) -> Result<(), KeepMobileError> {
         self.with_bunker_config(group, |stored| {
+            if self.mobile.active_bunker_group()?.as_deref() != Some(group) {
+                return Err(KeepMobileError::BunkerConfigChanged);
+            }
             if transport {
                 let secret = Zeroizing::new(keep_core::crypto::try_random_bytes::<32>()?);
                 stored.transport_secret = Some(hex::encode(&secret[..]));
@@ -884,6 +890,9 @@ impl BunkerHandler {
         forget: Option<&PublicKey>,
     ) -> Result<(), KeepMobileError> {
         if let Err(e) = self.rewrite_bunker_config(group, false, change) {
+            if matches!(e, KeepMobileError::BunkerConfigChanged) {
+                return Err(e);
+            }
             if let Err(forget_err) = self.mobile.forget_bunker_permissions(group, forget) {
                 tracing::warn!(error = %forget_err, "could not drop revoked grants either");
             }
@@ -1938,12 +1947,25 @@ impl BunkerHandler {
     /// Starts the bunker through the stored loopback proxy when it is
     /// enabled. A proxy config that cannot be read is an error, never a
     /// direct start.
+    ///
+    /// `account`, the group hex `get_bunker_config` named, refuses the start
+    /// with `BunkerConfigChanged` when the node is built on another account
+    /// or another account is active, and with `InitializationFailed` when
+    /// that account's bunker is turned off. A refused start stops nothing
+    /// and writes nothing.
+    #[uniffi::method(default(account = None))]
     pub fn start_bunker(
         &self,
         relays: Vec<String>,
         callbacks: Arc<dyn BunkerCallbacks>,
+        account: Option<String>,
     ) -> Result<(), KeepMobileError> {
-        self.do_start_bunker(relays, callbacks, crate::ProxyChoice::Stored)
+        self.do_start_bunker(
+            relays,
+            callbacks,
+            crate::ProxyChoice::Stored,
+            account.as_deref(),
+        )
     }
 
     pub fn start_bunker_with_proxy(
@@ -1954,7 +1976,7 @@ impl BunkerHandler {
         proxy_port: u16,
     ) -> Result<(), KeepMobileError> {
         let proxy = crate::network::parse_loopback_proxy(&proxy_host, proxy_port)?;
-        self.do_start_bunker(relays, callbacks, crate::ProxyChoice::Given(proxy))
+        self.do_start_bunker(relays, callbacks, crate::ProxyChoice::Given(proxy), None)
     }
 
     pub fn stop_bunker(&self) {
@@ -2095,6 +2117,7 @@ impl BunkerHandler {
         // A start between reading the persisted grants and publishing its
         // handler would restore what this removes, unseen by either step.
         let _start_guard = self.start_guard();
+        self.mobile.require_bunker_group(Some(&group))?;
         // Stopped first, so no error below leaves the old secret serving.
         self.stop_serving();
         if let Some(handler) = self.live_handler(&group) {
@@ -2137,6 +2160,7 @@ impl BunkerHandler {
     pub fn revoke_all_clients(&self, account: Option<String>) -> Result<(), KeepMobileError> {
         let group = self.mobile.require_bunker_group(account.as_deref())?;
         let _start_guard = self.start_guard();
+        self.mobile.require_bunker_group(Some(&group))?;
         self.stop_serving();
         if let Some(handler) = self.live_handler(&group) {
             self.mobile
@@ -2214,6 +2238,7 @@ impl BunkerHandler {
         // the stop below signals it) or is waiting here, and the stop below
         // cancels one started through this handler.
         let _start_guard = self.start_guard();
+        self.mobile.require_bunker_group(Some(&group))?;
 
         // Signal the running bunker to stop so its old keys/URL and grants tear
         // down; server shutdown completes asynchronously in its own task.
@@ -2691,12 +2716,40 @@ fn load_or_create_bunker_keys(
 }
 
 impl BunkerHandler {
+    /// Refuses a start for `expected` unless the node is built on it, it is
+    /// the active account, and its bunker is turned on.
+    async fn check_start_account(&self, expected: &str) -> Result<(), KeepMobileError> {
+        let node_group = self
+            .mobile
+            .node
+            .read()
+            .await
+            .as_ref()
+            .map(|node| hex::encode(node.share_package().metadata.group_pubkey))
+            .ok_or(KeepMobileError::NotInitialized)?;
+        if node_group != expected {
+            return Err(KeepMobileError::BunkerConfigChanged);
+        }
+        let config = self.mobile.get_bunker_config()?;
+        if config.account.as_deref() != Some(expected) {
+            return Err(KeepMobileError::BunkerConfigChanged);
+        }
+        if !config.enabled {
+            return Err(KeepMobileError::InitializationFailed {
+                msg: "The bunker is turned off for this account".into(),
+            });
+        }
+        Ok(())
+    }
+
     fn do_start_bunker(
         &self,
         relays: Vec<String>,
         callbacks: Arc<dyn BunkerCallbacks>,
         proxy: crate::ProxyChoice,
+        account: Option<&str>,
     ) -> Result<(), KeepMobileError> {
+        let account = account.map(str::to_ascii_lowercase);
         if relays.is_empty() {
             return Err(KeepMobileError::InvalidRelayUrl {
                 msg: "At least one relay required".into(),
@@ -2751,6 +2804,10 @@ impl BunkerHandler {
         let generation = *invalidated.borrow_and_update();
         let stored_proxy = matches!(proxy, crate::ProxyChoice::Stored);
         let result = self.mobile.runtime.block_on(async {
+            // Before the relays are pinned, so a refused start writes nothing.
+            if let Some(expected) = account.as_deref() {
+                self.check_start_account(expected).await?;
+            }
             // Read after the generation above, which a proxy change bumps, so
             // this start either sees the change or is stopped by it.
             let proxy = proxy.resolve(&self.mobile)?;
@@ -2781,6 +2838,9 @@ impl BunkerHandler {
             // Captured once: every write this server or an accept on it
             // makes goes to this group, whatever is active later.
             let group = hex::encode(group_pubkey_bytes);
+            if account.as_deref().is_some_and(|expected| expected != group) {
+                return Err(KeepMobileError::BunkerConfigChanged);
+            }
             let local_complete = {
                 let meta = &node.share_package().metadata;
                 meta.threshold == 1 && meta.total_shares == 1
@@ -2959,6 +3019,25 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    /// A hook run once, on the first call for its key.
+    type KeyHook = Mutex<Option<(String, Box<dyn FnOnce() + Send>)>>;
+
+    fn run_hook(hook: &KeyHook, key: &str) {
+        let hook = {
+            let mut slot = hook.lock().unwrap();
+            match slot.take() {
+                Some((hooked, hook)) if hooked == key => Some(hook),
+                other => {
+                    *slot = other;
+                    None
+                }
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     #[derive(Default)]
     struct MemStorage {
         data: Mutex<HashMap<String, Vec<u8>>>,
@@ -2997,6 +3076,14 @@ mod tests {
         fail_deletes_before: Mutex<Option<String>>,
         /// The group of the legacy single share, when one is stored.
         legacy: Mutex<Option<String>>,
+        /// Run once, on the first load of its key.
+        on_load: KeyHook,
+        /// Run once, on the first delete of its key, before anything goes.
+        before_delete: KeyHook,
+        /// Run once, on the first delete of its key, after the record goes.
+        on_delete: KeyHook,
+        /// Run once, on the first listing of the shares set aside.
+        on_quarantine_list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl MemStorage {
@@ -3058,6 +3145,10 @@ mod tests {
             Ok(())
         }
         fn list_quarantined_share_keys(&self) -> Result<Vec<String>, KeepMobileError> {
+            let hook = self.on_quarantine_list.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
             Ok(self.quarantined.lock().unwrap().clone())
         }
         fn probe_share_by_key(
@@ -3121,6 +3212,7 @@ mod tests {
             Ok(())
         }
         fn load_share_by_key(&self, key: String) -> Result<Vec<u8>, KeepMobileError> {
+            run_hook(&self.on_load, &key);
             if self.unreadable.lock().unwrap().as_deref() == Some(key.as_str()) {
                 return Err(KeepMobileError::StorageError {
                     msg: "the record will not decrypt".into(),
@@ -3164,6 +3256,7 @@ mod tests {
             }
         }
         fn delete_share_by_key(&self, key: String) -> Result<(), KeepMobileError> {
+            run_hook(&self.before_delete, &key);
             if self.fail_deletes_before.lock().unwrap().as_deref() == Some(key.as_str()) {
                 return Err(KeepMobileError::StorageError {
                     msg: "delete failed".into(),
@@ -3174,6 +3267,7 @@ mod tests {
             let mut held = self.held();
             held.retain(|g| *g != key);
             *self.held.lock().unwrap() = Some(held);
+            run_hook(&self.on_delete, &key);
             if self.fail_deletes_to.lock().unwrap().as_deref() == Some(key.as_str()) {
                 return Err(KeepMobileError::StorageError {
                     msg: "delete failed after the record went".into(),
@@ -9529,29 +9623,359 @@ mod tests {
     fn a_save_for_an_account_deleted_meanwhile_writes_nothing() {
         let (mem, storage, mobile) = mem_mobile();
         mem.hold(&[&group(), &group_b()]);
-        let lock = Arc::clone(&mobile.bunker_config_lock);
-        let held = lock.lock().unwrap();
-        let saving = {
-            let mobile = Arc::clone(&mobile);
-            std::thread::spawn(move || {
-                mobile.save_bunker_config(crate::BunkerConfigInfo {
-                    enabled: true,
-                    authorized_clients: vec!["ab".repeat(32)],
-                    revision: None,
-                    account: None,
-                })
-            })
-        };
-        std::thread::sleep(Duration::from_millis(300));
-        mem.hold(&[&group_b()]);
-        mem.set_active_share_key(Some(group_b())).unwrap();
-        drop(held);
+        // The first read under the config lock, after the save resolved
+        // `group()`.
+        let deleting = Arc::clone(&mem);
+        *mem.on_load.lock().unwrap() = Some((
+            bunker_key(),
+            Box::new(move || {
+                deleting.hold(&[&group_b()]);
+                deleting.set_active_share_key(Some(group_b())).unwrap();
+            }),
+        ));
         assert!(matches!(
-            saving.join().unwrap(),
+            mobile.save_bunker_config(crate::BunkerConfigInfo {
+                enabled: true,
+                authorized_clients: vec!["ab".repeat(32)],
+                revision: None,
+                account: None,
+            }),
             Err(KeepMobileError::BunkerConfigChanged)
         ));
+        assert!(mem.on_load.lock().unwrap().is_none());
         assert!(config_of(&storage, &group()).is_none());
         assert!(config_of(&storage, &group_b()).is_none());
+    }
+
+    // A group list naming anything other than a lowercase group reads as
+    // corrupt, and an absent one as empty.
+    #[test]
+    fn a_group_list_with_an_entry_that_is_no_group_reads_as_corrupt() {
+        let (mem, storage, mobile) = mem_mobile();
+        let key = crate::BUNKER_LEGACY_OWNER_KEY;
+        assert_eq!(
+            crate::persistence::load_group_set(&storage, key).unwrap(),
+            Some(vec![])
+        );
+        for entries in [
+            vec!["not a group".to_string()],
+            vec![group(), "AB".repeat(32)],
+            vec![group()[..62].to_string()],
+        ] {
+            mem.data
+                .lock()
+                .unwrap()
+                .insert(key.into(), serde_json::to_vec(&entries).unwrap());
+            assert_eq!(
+                crate::persistence::load_group_set(&storage, key).unwrap(),
+                None,
+                "{entries:?}"
+            );
+            assert!(matches!(
+                BunkerHandler::new(Arc::clone(&mobile)).legacy_bunker_owner(),
+                Err(KeepMobileError::BunkerLegacyOwnerUnreadable)
+            ));
+        }
+        crate::persistence::persist_group_set(&storage, key, &[group_b()]).unwrap();
+        assert_eq!(
+            crate::persistence::load_group_set(&storage, key).unwrap(),
+            Some(vec![group_b()])
+        );
+    }
+
+    /// Puts a node on share 1 of a new 2-of-2 group live in `mobile`, as
+    /// `initialize` leaves it, and returns the group.
+    fn install_node(mobile: &KeepMobile) -> String {
+        use keep_core::frost::{ThresholdConfig, TrustedDealer};
+        let (mut shares, _) = TrustedDealer::new(ThresholdConfig::new(2, 2).unwrap())
+            .generate("start account")
+            .unwrap();
+        let share = shares.remove(0);
+        let group = hex::encode(share.group_pubkey());
+        let bus = keep_frost_net::test_support::MemoryBus::new();
+        let node = keep_frost_net::KfpNode::with_transport(
+            share,
+            bus.transport() as Arc<dyn keep_frost_net::CosignTransport>,
+            None,
+            None,
+        )
+        .unwrap();
+        mobile
+            .runtime
+            .block_on(async { *mobile.node.write().await = Some(Arc::new(node)) });
+        group
+    }
+
+    // A start naming an account refuses, stopping and writing nothing, when
+    // the node is on another account, another account is active, or the
+    // named account's bunker is turned off.
+    #[test]
+    fn a_start_for_an_account_it_would_not_serve_is_refused() {
+        let (mem, _storage, mobile) = mem_mobile();
+        let node_group = install_node(&mobile);
+        mem.hold(&[&node_group, &group_b()]);
+        mem.set_active_share_key(Some(node_group.clone())).unwrap();
+        save_listed(&mobile, &[]);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let start = |account: String| {
+            let data = mem.data.lock().unwrap().clone();
+            let generation = *mobile.live_generation.borrow();
+            let result = handler.start_bunker(
+                vec!["wss://relay.example".into()],
+                Arc::new(RecordsConnects(Mutex::new(Vec::new()))),
+                Some(account),
+            );
+            assert_eq!(*mem.data.lock().unwrap(), data, "a refused start writes");
+            assert_eq!(*mobile.live_generation.borrow(), generation);
+            assert!(matches!(handler.get_bunker_status(), BunkerStatus::Stopped));
+            result
+        };
+
+        mem.set_active_share_key(Some(group_b())).unwrap();
+        assert!(
+            matches!(start(group_b()), Err(KeepMobileError::BunkerConfigChanged)),
+            "the node is on another account"
+        );
+        assert!(
+            matches!(
+                start(node_group.to_uppercase()),
+                Err(KeepMobileError::BunkerConfigChanged)
+            ),
+            "another account is active"
+        );
+        mem.set_active_share_key(Some(node_group.clone())).unwrap();
+        mobile
+            .save_bunker_config(crate::BunkerConfigInfo {
+                enabled: false,
+                authorized_clients: vec![],
+                revision: None,
+                account: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            start(node_group.clone()),
+            Err(KeepMobileError::InitializationFailed { msg }) if msg.contains("turned off")
+        ));
+    }
+
+    // A revoke or rotation that resolved an account switched away from
+    // while it waited on the start lock stops nothing and writes nothing.
+    #[test]
+    fn a_revoke_for_an_account_switched_away_meanwhile_touches_nothing() {
+        for call in ["revoke", "revoke all", "rotate"] {
+            let (mem, storage, mobile) = mem_mobile();
+            mem.hold(&[&group(), &group_b()]);
+            let client = nostr_sdk::Keys::generate().public_key();
+            let transport = seed_account(&mobile, GROUP, &client);
+            let before = config_of(&storage, &group()).unwrap();
+            let generation = *mobile.live_generation.borrow();
+            let handler = BunkerHandler::new(Arc::clone(&mobile));
+            // After the account is first resolved, before the start lock.
+            let switching = Arc::clone(&mem);
+            *mem.on_quarantine_list.lock().unwrap() = Some(Box::new(move || {
+                switching.set_active_share_key(Some(group_b())).unwrap();
+            }));
+            let result = match call {
+                "revoke" => handler.revoke_client(client.to_hex(), None),
+                "revoke all" => handler.revoke_all_clients(None),
+                _ => handler.rotate_bunker_credentials(None),
+            };
+            assert!(
+                matches!(result, Err(KeepMobileError::BunkerConfigChanged)),
+                "{call}"
+            );
+            assert_eq!(*mobile.live_generation.borrow(), generation, "{call}");
+            let after = config_of(&storage, &group()).unwrap();
+            assert_eq!(after.connect_secret, before.connect_secret, "{call}");
+            assert_eq!(after.transport_secret, Some(hex::encode(transport)));
+            assert_eq!(grants_of(&storage, Some(&group())), vec![client.to_hex()]);
+        }
+    }
+
+    // A revoke or rotation whose account a delete took away between the start
+    // lock and its write writes nothing back for it, and drops no grant.
+    #[test]
+    fn a_revoke_for_an_account_deleted_before_its_write_writes_nothing() {
+        for call in ["revoke", "revoke all", "rotate"] {
+            let (mem, storage, mobile) = mem_mobile();
+            mem.hold(&[&group(), &group_b()]);
+            let client = nostr_sdk::Keys::generate().public_key();
+            seed_account(&mobile, GROUP, &client);
+            let handler = BunkerHandler::new(Arc::clone(&mobile));
+            let deleting = Arc::clone(&mem);
+            let erasing = Arc::clone(&storage);
+            *mem.on_load.lock().unwrap() = Some((
+                bunker_key(),
+                Box::new(move || {
+                    deleting.hold(&[&group_b()]);
+                    deleting.set_active_share_key(Some(group_b())).unwrap();
+                    erasing.delete_share_by_key(bunker_key()).unwrap();
+                }),
+            ));
+            let result = match call {
+                "revoke" => handler.revoke_client(client.to_hex(), None),
+                "revoke all" => handler.revoke_all_clients(None),
+                _ => handler.rotate_bunker_credentials(None),
+            };
+            assert!(
+                matches!(result, Err(KeepMobileError::BunkerConfigChanged)),
+                "{call}"
+            );
+            assert!(mem.on_load.lock().unwrap().is_none(), "{call}");
+            assert!(config_of(&storage, &group()).is_none(), "{call}");
+            assert_eq!(
+                grants_of(&storage, Some(&group())),
+                vec![client.to_hex()],
+                "{call}"
+            );
+        }
+    }
+
+    // A revoke and a rotation for the account still active work.
+    #[test]
+    fn a_revoke_for_the_active_account_still_works() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        let client = nostr_sdk::Keys::generate().public_key();
+        let transport = seed_account(&mobile, GROUP, &client);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let before = config_of(&storage, &group()).unwrap();
+        handler
+            .revoke_client(client.to_hex(), Some(group()))
+            .unwrap();
+        let revoked = config_of(&storage, &group()).unwrap();
+        assert!(revoked.authorized_clients.is_empty());
+        assert_ne!(revoked.connect_secret, before.connect_secret);
+        assert!(grants_of(&storage, Some(&group())).is_empty());
+        handler.revoke_all_clients(None).unwrap();
+        handler.rotate_bunker_credentials(None).unwrap();
+        assert_ne!(
+            config_of(&storage, &group()).unwrap().transport_secret,
+            Some(hex::encode(transport))
+        );
+    }
+
+    // A delete that cannot read the global relay config, whose grant scope
+    // may name another account than the pointer, does not bind the old
+    // record to the share deleted, and refuses with the record's error.
+    #[test]
+    fn a_delete_does_not_bind_the_old_record_while_its_scope_cannot_be_read() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        write_legacy(&storage, &nostr_sdk::Keys::generate().public_key(), None);
+        mem.corrupt(&crate::relay_config_key(None));
+
+        assert!(matches!(
+            mobile.delete_share_by_key(group()),
+            Err(KeepMobileError::BunkerLegacyRecordUnreadable)
+        ));
+        assert!(mem.held().contains(&group()));
+        let old = load_bunker_config(&storage, crate::BUNKER_CONFIG_STORAGE_KEY)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.migrated_to, None);
+    }
+
+    // A delete whose write binding the old record to the share fails is
+    // refused before anything is removed.
+    #[test]
+    fn a_delete_whose_binding_write_fails_removes_nothing() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        let client = nostr_sdk::Keys::generate().public_key();
+        write_legacy(&storage, &client, None);
+        *mem.fail_writes_to.lock().unwrap() = Some(crate::BUNKER_CONFIG_STORAGE_KEY.into());
+
+        assert!(mobile.delete_share_by_key(group()).is_err());
+        assert!(mem.held().contains(&group()));
+        assert!(matches!(
+            mem.read_active_share_key(),
+            crate::signing_policy::StorageRead::Found { value } if value == group()
+        ));
+        assert!(!erase_pending(&mem));
+        let old = load_bunker_config(&storage, crate::BUNKER_CONFIG_STORAGE_KEY)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.migrated_to, None);
+        assert!(holds_secret(&mem, "c0ffee"));
+    }
+
+    // A delete records the erase before the share goes, so one cut short
+    // once the share is removed still leaves an import after a restart to
+    // start fresh. Once it finishes the mark goes, whether the share went or
+    // stayed.
+    #[test]
+    fn a_delete_records_its_erase_before_the_share_goes() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        mem.set_active_share_key(Some(group_b())).unwrap();
+        let client = nostr_sdk::Keys::generate().public_key();
+        seed_account(&mobile, GROUP, &client);
+        *mem.on_delete.lock().unwrap() = Some((group(), Box::new(|| panic!("the process exits"))));
+        let cut_short = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mobile.delete_share_by_key(group())
+        }));
+        assert!(cut_short.is_err());
+        assert!(!mem.held().contains(&group()));
+        assert!(config_of(&storage, &group()).is_some());
+        let restarted = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        restarted.erase_pending_before_import(&group()).unwrap();
+        assert!(config_of(&storage, &group()).is_none());
+        assert!(grants_of(&storage, Some(&group())).is_empty());
+        assert!(!erase_pending(&mem));
+
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        mem.set_active_share_key(Some(group_b())).unwrap();
+        seed_account(&mobile, GROUP, &client);
+        mobile.delete_share_by_key(group()).unwrap();
+        assert!(config_of(&storage, &group()).is_none());
+        assert!(!erase_pending(&mem), "unmarked once erased");
+
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        mem.set_active_share_key(Some(group_b())).unwrap();
+        seed_account(&mobile, GROUP, &client);
+        *mem.fail_deletes_before.lock().unwrap() = Some(group());
+        assert!(mobile.delete_share_by_key(group()).is_err());
+        assert!(config_of(&storage, &group()).is_some());
+        assert!(!erase_pending(&mem), "unmarked while still held");
+    }
+
+    // A keyed delete holds the share write lock an import checks and writes
+    // under, so an import of the group cannot land between its check and
+    // the removal.
+    #[test]
+    fn a_keyed_delete_holds_the_share_write_lock() {
+        let (mem, _storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        let write = Arc::clone(&mobile.share_write_lock);
+        let held = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&held);
+        *mem.on_quarantine_list.lock().unwrap() = Some(Box::new(move || {
+            seen.store(write.try_lock().is_err(), Ordering::Release);
+        }));
+        mobile.delete_share_by_key(group()).unwrap();
+        assert!(mem.on_quarantine_list.lock().unwrap().is_none());
+        assert!(held.load(Ordering::Acquire));
+    }
+
+    // A delete whose erase mark cannot be written is refused, removing
+    // nothing.
+    #[test]
+    fn a_delete_whose_erase_mark_fails_removes_nothing() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        let client = nostr_sdk::Keys::generate().public_key();
+        seed_account(&mobile, GROUP, &client);
+        *mem.fail_writes_to.lock().unwrap() = Some(crate::BUNKER_ERASE_PENDING_KEY.into());
+        assert!(mobile.delete_share_by_key(group()).is_err());
+        assert!(mem.held().contains(&group()));
+        assert!(matches!(
+            mem.read_active_share_key(),
+            crate::signing_policy::StorageRead::Found { value } if value == group()
+        ));
+        assert!(config_of(&storage, &group()).is_some());
     }
 
     // A recorded account confirmed gone takes the old record with it, and
@@ -9814,6 +10238,79 @@ mod tests {
         assert_eq!(erase_list_bytes(&mem), Some(b"not json".to_vec()));
     }
 
+    // An erase list that cannot be read blocks no delete: the gone share's
+    // state is still erased with it, and an import of the group after
+    // starts fresh.
+    #[test]
+    fn an_unreadable_erase_list_blocks_no_delete() {
+        let (mem, storage, mobile) = mem_mobile();
+        let keys = nostr_sdk::Keys::generate();
+        let imported = keys.public_key().to_hex();
+        let imported_group: [u8; 32] = hex::decode(&imported).unwrap().try_into().unwrap();
+        mem.hold(&[&imported, &group(), &group_b()]);
+        mem.set_active_share_key(Some(group_b())).unwrap();
+        let client = nostr_sdk::Keys::generate().public_key();
+        let old_transport = seed_account(&mobile, imported_group, &client);
+        seed_account(&mobile, GROUP, &client);
+        mem.corrupt(crate::BUNKER_ERASE_PENDING_KEY);
+
+        mobile.delete_share_by_key(imported.clone()).unwrap();
+        assert!(!mem.held().contains(&imported));
+        assert!(config_of(&storage, &imported).is_none());
+        assert!(grants_of(&storage, Some(&imported)).is_empty());
+
+        mem.quarantine_share_by_key(group()).unwrap();
+        assert!(matches!(
+            mobile.discard_lost_share(group()).unwrap(),
+            crate::QuarantineDiscard::Discarded { .. }
+        ));
+        assert!(config_of(&storage, &group()).is_none());
+        assert!(grants_of(&storage, Some(&group())).is_empty());
+
+        use nostr_sdk::ToBech32;
+        let nsec = keys.secret_key().to_bech32().unwrap();
+        mobile
+            .import_nsec(nsec.into_bytes(), "imported".into())
+            .unwrap();
+        assert!(config_of(&storage, &imported).is_none());
+        let (transport, _) = load_or_create_bunker_keys(&mobile, &imported).unwrap();
+        assert_ne!(*transport, old_transport);
+    }
+
+    // A bunker access between a delete's mark and its storage delete lets
+    // the mark go while the share is still held. When the shares held cannot
+    // be read after the delete, the group is marked again, so an import of
+    // it later starts fresh.
+    #[test]
+    fn an_access_during_a_delete_does_not_lose_its_erase() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        mem.set_active_share_key(Some(group_b())).unwrap();
+        let client = nostr_sdk::Keys::generate().public_key();
+        seed_account(&mobile, GROUP, &client);
+        let accessing = Arc::clone(&mobile);
+        let faulting = Arc::clone(&mem);
+        *mem.before_delete.lock().unwrap() = Some((
+            group(),
+            Box::new(move || {
+                accessing.get_bunker_config().unwrap();
+                assert!(!erase_pending(&faulting), "the access let the mark go");
+                faulting.registry_faults.store(100, Ordering::Release);
+            }),
+        ));
+        mobile.delete_share_by_key(group()).unwrap();
+        mem.registry_faults.store(0, Ordering::Release);
+        assert!(mem.before_delete.lock().unwrap().is_none());
+        assert!(!mem.held().contains(&group()));
+        assert!(erase_pending(&mem), "marked again");
+        assert!(config_of(&storage, &group()).is_some());
+
+        mobile.erase_pending_before_import(&group()).unwrap();
+        assert!(config_of(&storage, &group()).is_none());
+        assert!(grants_of(&storage, Some(&group())).is_empty());
+        assert!(!erase_pending(&mem));
+    }
+
     // A delete that cannot read the shares held afterwards does not write
     // over a list that does not parse.
     #[test]
@@ -9848,11 +10345,14 @@ mod tests {
         let handler = BunkerHandler::new(Arc::clone(&mobile));
         assert!(matches!(
             handler.legacy_bunker_owner(),
-            Err(KeepMobileError::StorageError { .. })
+            Err(KeepMobileError::BunkerLegacyOwnerUnreadable)
         ));
         mobile.delete_share_by_key(group_b()).unwrap();
         assert!(
-            handler.legacy_bunker_owner().is_err(),
+            matches!(
+                handler.legacy_bunker_owner(),
+                Err(KeepMobileError::BunkerLegacyOwnerUnreadable)
+            ),
             "the erase leaves the key"
         );
         handler.clear_legacy_bunker_owner().unwrap();
@@ -9950,9 +10450,9 @@ mod tests {
         ));
     }
 
-    // The account the old bunker record went to, or is recorded to go to,
-    // is reported until it is cleared or its state erased. An owner not yet
-    // known is an error, never `None`.
+    // The account the old bunker record went to is reported until it is
+    // cleared or its state erased. A record not moved yet is an error, never
+    // `None`, even when its account is recorded.
     #[test]
     fn the_legacy_owner_is_reported_until_cleared_or_erased() {
         let unreadable = || {
@@ -9980,10 +10480,20 @@ mod tests {
         persist_bunker_config(&storage, crate::BUNKER_CONFIG_STORAGE_KEY, &legacy).unwrap();
         mem.corrupt(&crate::bunker_config_key(&group_b()));
         let handler = BunkerHandler::new(Arc::new(KeepMobile::new(storage).unwrap()));
+        assert!(
+            matches!(
+                handler.legacy_bunker_owner(),
+                Err(e) if !matches!(e, KeepMobileError::BunkerLegacyOwnerUnreadable)
+            ),
+            "blocked with its account known"
+        );
+        *mem.unreadable.lock().unwrap() = None;
+        assert_eq!(handler.legacy_bunker_owner().unwrap(), Some(group_b()));
+        handler.clear_legacy_bunker_owner().unwrap();
         assert_eq!(
             handler.legacy_bunker_owner().unwrap(),
-            Some(group_b()),
-            "blocked"
+            None,
+            "a completed move is not reported again"
         );
 
         for ending in ["clear", "delete"] {

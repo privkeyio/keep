@@ -124,6 +124,12 @@ pub enum KeepMobileError {
     /// `discard_unreadable_bunker_record` discards them.
     #[error("The bunker settings from before accounts cannot be read")]
     BunkerLegacyRecordUnreadable,
+
+    /// The bunker settings from before per-account state moved, but the
+    /// record of the account they moved to will not parse.
+    /// `clear_legacy_bunker_owner` removes it.
+    #[error("The account the bunker settings from before accounts moved to cannot be read")]
+    BunkerLegacyOwnerUnreadable,
 }
 
 impl From<keep_frost_net::FrostNetError> for KeepMobileError {
@@ -197,6 +203,10 @@ mod tests {
         assert_eq!(
             KeepMobileError::BunkerLegacyRecordUnreadable.to_string(),
             "The bunker settings from before accounts cannot be read"
+        );
+        assert_eq!(
+            KeepMobileError::BunkerLegacyOwnerUnreadable.to_string(),
+            "The account the bunker settings from before accounts moved to cannot be read"
         );
     }
 }
