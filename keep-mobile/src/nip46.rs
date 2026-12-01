@@ -2743,36 +2743,57 @@ fn load_or_create_bunker_keys(
 }
 
 impl BunkerHandler {
-    /// Refuses a start for `expected` unless the node is built on it, it is
-    /// the active account, and its bunker is turned on.
-    async fn check_start_account(&self, expected: &str) -> Result<(), KeepMobileError> {
+    /// The group of the node a start would serve, `None` with no node and
+    /// no account named, refused unless its bunker is turned on. With `expected`, refused too unless the node is built
+    /// on it and it is the active account, all read without moving the
+    /// device-wide record from before per-account state, so that refusal
+    /// writes nothing. Then, once that record is moved as any access moves
+    /// it, the account's own setting decides, whatever the start named.
+    async fn check_start_account(
+        &self,
+        expected: Option<&str>,
+    ) -> Result<Option<String>, KeepMobileError> {
+        let turned_off = || KeepMobileError::InitializationFailed {
+            msg: "The bunker is turned off for this account".into(),
+        };
         let node_group = self
             .mobile
             .node
             .read()
             .await
             .as_ref()
-            .map(|node| hex::encode(node.share_package().metadata.group_pubkey))
-            .ok_or(KeepMobileError::NotInitialized)?;
-        if node_group != expected {
-            return Err(KeepMobileError::BunkerConfigChanged);
+            .map(|node| hex::encode(node.share_package().metadata.group_pubkey));
+        let Some(node_group) = node_group else {
+            // Left to the start's own read of the node, after the proxy and
+            // relay checks a start with no node reports first.
+            return match expected {
+                Some(_) => Err(KeepMobileError::NotInitialized),
+                None => Ok(None),
+            };
+        };
+        if let Some(expected) = expected {
+            if node_group != expected {
+                return Err(KeepMobileError::BunkerConfigChanged);
+            }
+            if self.mobile.active_bunker_group()?.as_deref() != Some(expected) {
+                return Err(KeepMobileError::BunkerConfigChanged);
+            }
+            if !self.stored_bunker_enabled(expected)? {
+                return Err(turned_off());
+            }
         }
-        if self.mobile.active_bunker_group()?.as_deref() != Some(expected) {
-            return Err(KeepMobileError::BunkerConfigChanged);
+        if !with_bunker_config(&self.mobile, &node_group, |stored| Ok(stored.enabled))? {
+            return Err(turned_off());
         }
-        if !self.stored_bunker_enabled(expected)? {
-            return Err(KeepMobileError::InitializationFailed {
-                msg: "The bunker is turned off for this account".into(),
-            });
-        }
-        Ok(())
+        Ok(Some(node_group))
     }
 
     /// Whether `group`'s stored bunker config is turned on, read without
     /// moving the device-wide record from before per-account state. While
-    /// that record is there and may be `group`'s, its own setting answers,
-    /// and one that cannot be read lets the start through to the move it
-    /// makes on the way.
+    /// that record is there, it answers only when the move's owner rule
+    /// names `group`, and one whose owner cannot be told is never reported
+    /// turned on: a scope that cannot be read is the
+    /// `BunkerLegacyRecordUnreadable` the move would raise.
     fn stored_bunker_enabled(&self, group: &str) -> Result<bool, KeepMobileError> {
         let storage = &self.mobile.storage;
         let _bunker = self
@@ -2794,23 +2815,29 @@ impl BunkerHandler {
             }
             return Ok(stored.enabled);
         }
-        match crate::persistence::load_bunker_config(storage, crate::BUNKER_CONFIG_STORAGE_KEY) {
-            Ok(Some(mut old)) => {
-                let mine = old
-                    .migrated_to
-                    .as_deref()
-                    .is_none_or(|owner| owner.eq_ignore_ascii_case(group));
-                for secret in [old.transport_secret.as_mut(), old.connect_secret.as_mut()]
-                    .into_iter()
-                    .flatten()
-                {
-                    secret.zeroize();
-                }
-                Ok(mine && old.enabled)
-            }
-            Ok(None) => Ok(false),
-            Err(_) => Ok(true),
+        let Some(mut old) =
+            crate::persistence::load_bunker_config(storage, crate::BUNKER_CONFIG_STORAGE_KEY)?
+        else {
+            return Ok(false);
+        };
+        for secret in [old.transport_secret.as_mut(), old.connect_secret.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            secret.zeroize();
         }
+        let owner = match old.migrated_to.as_deref() {
+            Some(owner) => Some(owner.to_ascii_lowercase()),
+            None => {
+                let global =
+                    crate::persistence::load_relay_config(storage, &crate::relay_config_key(None))
+                        .map_err(|_| KeepMobileError::BunkerLegacyRecordUnreadable)?;
+                self.mobile
+                    .old_bunker_config_owner(global.as_ref())
+                    .unwrap_or_default()
+            }
+        };
+        Ok(old.enabled && owner.as_deref() == Some(group))
     }
 
     fn do_start_bunker(
@@ -2875,10 +2902,8 @@ impl BunkerHandler {
         let generation = *invalidated.borrow_and_update();
         let stored_proxy = matches!(proxy, crate::ProxyChoice::Stored);
         let result = self.mobile.runtime.block_on(async {
-            // Before the relays are pinned, so a refused start writes nothing.
-            if let Some(expected) = account.as_deref() {
-                self.check_start_account(expected).await?;
-            }
+            // Before the relays are pinned, so a refused start pins nothing.
+            let checked = self.check_start_account(account.as_deref()).await?;
             // Read after the generation above, which a proxy change bumps, so
             // this start either sees the change or is stopped by it.
             let proxy = proxy.resolve(&self.mobile)?;
@@ -2909,8 +2934,19 @@ impl BunkerHandler {
             // Captured once: every write this server or an accept on it
             // makes goes to this group, whatever is active later.
             let group = hex::encode(group_pubkey_bytes);
-            if account.as_deref().is_some_and(|expected| expected != group) {
-                return Err(KeepMobileError::BunkerConfigChanged);
+            match checked.as_deref() {
+                Some(checked) if checked != group => {
+                    return Err(KeepMobileError::BunkerConfigChanged)
+                }
+                Some(_) => {}
+                // A node installed since the check, checked here instead.
+                None => {
+                    if !with_bunker_config(&self.mobile, &group, |stored| Ok(stored.enabled))? {
+                        return Err(KeepMobileError::InitializationFailed {
+                            msg: "The bunker is turned off for this account".into(),
+                        });
+                    }
+                }
             }
             let local_complete = {
                 let meta = &node.share_package().metadata;
@@ -3332,6 +3368,12 @@ mod tests {
                 });
             }
             self.data.lock().unwrap().remove(&key);
+            // A record that would not load is gone once deleted.
+            let mut unreadable = self.unreadable.lock().unwrap();
+            if unreadable.as_deref() == Some(key.as_str()) {
+                *unreadable = None;
+            }
+            drop(unreadable);
             self.quarantined.lock().unwrap().retain(|g| *g != key);
             let mut held = self.held();
             held.retain(|g| *g != key);
@@ -9869,6 +9911,132 @@ mod tests {
             start(node_group.clone()),
             Err(KeepMobileError::InitializationFailed { msg }) if msg.contains("turned off")
         ));
+    }
+
+    // The only share, set aside and confirmed lost, cannot be discarded
+    // while the old record's account cannot be told for an unreadable global
+    // relay config. Deleting that config, which needs no account, lets the
+    // discard through, and the old record and the account's state go with it.
+    #[test]
+    fn a_last_lost_share_held_back_by_an_unreadable_global_config_can_be_discarded() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        let client = nostr_sdk::Keys::generate().public_key();
+        seed_account(&mobile, GROUP, &client);
+        write_legacy(&storage, &client, None);
+        mem.corrupt(&crate::relay_config_key(None));
+        mem.quarantine_share_by_key(group()).unwrap();
+        // As after a restart, with the old record not read yet.
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+
+        let refused = mobile.discard_lost_share(group());
+        assert!(
+            matches!(refused, Err(KeepMobileError::BunkerLegacyRecordUnreadable)),
+            "{refused:?}"
+        );
+        assert!(old_record_bytes(&mem).is_some());
+
+        mobile.delete_relay_config(None).unwrap();
+        assert!(matches!(
+            mobile.discard_lost_share(group()).unwrap(),
+            crate::QuarantineDiscard::Discarded { .. }
+        ));
+        assert!(old_record_bytes(&mem).is_none());
+        assert!(!holds_secret(&mem, "c0ffee"));
+        assert!(config_of(&storage, &group()).is_none());
+        assert!(grants_of(&storage, Some(&group())).is_empty());
+        assert!(mobile.list_quarantined_shares().unwrap().is_empty());
+    }
+
+    // An account with no record of its own is not started on an old record
+    // whose scope gives it to another account, nor while that scope cannot
+    // be read: the start is refused, and nothing is written, keys included.
+    #[test]
+    fn a_start_on_an_old_record_scoped_to_another_account_is_refused() {
+        for scope_unreadable in [false, true] {
+            let mem = Arc::new(MemStorage::default());
+            let storage: Arc<dyn SecureStorage> = mem.clone();
+            write_legacy(
+                &storage,
+                &nostr_sdk::Keys::generate().public_key(),
+                Some(GROUP_B),
+            );
+            if scope_unreadable {
+                mem.corrupt(&crate::relay_config_key(None));
+            }
+            let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+            let node_group = install_node(&mobile);
+            mem.hold(&[&node_group, &group_b()]);
+            mem.set_active_share_key(Some(node_group.clone())).unwrap();
+            let handler = BunkerHandler::new(Arc::clone(&mobile));
+            let read_only = handler.stored_bunker_enabled(&node_group);
+            if scope_unreadable {
+                assert!(
+                    matches!(
+                        read_only,
+                        Err(KeepMobileError::BunkerLegacyRecordUnreadable)
+                    ),
+                    "{read_only:?}"
+                );
+            } else {
+                assert!(!read_only.unwrap(), "the old record is another account's");
+            }
+            let data = mem.data.lock().unwrap().clone();
+            let result = handler.start_bunker(
+                vec!["wss://relay.example".into()],
+                Arc::new(RecordsConnects(Mutex::new(Vec::new()))),
+                Some(node_group.clone()),
+            );
+            if scope_unreadable {
+                assert!(
+                    matches!(result, Err(KeepMobileError::BunkerLegacyRecordUnreadable)),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&result, Err(KeepMobileError::InitializationFailed { msg }) if msg.contains("turned off")),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(
+                *mem.data.lock().unwrap(),
+                data,
+                "a refused start writes, scope unreadable {scope_unreadable}"
+            );
+            assert!(config_of(&storage, &node_group).is_none());
+            assert!(matches!(handler.get_bunker_status(), BunkerStatus::Stopped));
+        }
+    }
+
+    // A start naming no account still refuses to serve one whose bunker is
+    // turned off, once its record is settled.
+    #[test]
+    fn a_start_naming_no_account_refuses_a_turned_off_bunker() {
+        let (mem, _storage, mobile) = mem_mobile();
+        let node_group = install_node(&mobile);
+        mem.hold(&[&node_group]);
+        mem.set_active_share_key(Some(node_group.clone())).unwrap();
+        mobile
+            .save_bunker_config(crate::BunkerConfigInfo {
+                enabled: false,
+                authorized_clients: vec![],
+                revision: None,
+                account: None,
+            })
+            .unwrap();
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let result = handler.start_bunker(
+            vec!["wss://relay.example".into()],
+            Arc::new(RecordsConnects(Mutex::new(Vec::new()))),
+            None,
+        );
+        assert!(
+            matches!(&result, Err(KeepMobileError::InitializationFailed { msg }) if msg.contains("turned off")),
+            "{result:?}"
+        );
+        assert!(matches!(handler.get_bunker_status(), BunkerStatus::Stopped));
+        assert!(handler.live_handler(&node_group).is_none());
+        assert!(handler.get_bunker_url().is_none());
     }
 
     // An old record not moved yet answers for the account a start names, and
