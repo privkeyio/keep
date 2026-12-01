@@ -110,9 +110,9 @@ pub enum KeepMobileError {
     #[error("The bunker is not running; start it first")]
     BunkerNotRunning,
 
-    /// A bunker config save read the authorized client list before it last
-    /// changed.
-    #[error("The authorized client list changed since it was read; read it again and retry")]
+    /// A bunker call was made for settings read before they last changed, or
+    /// for an account that is no longer the active one.
+    #[error("The bunker settings changed or another account is active; refresh and try again")]
     BunkerConfigChanged,
 
     /// A client asked to be authorized is already listed or registered.
@@ -188,7 +188,7 @@ mod tests {
         );
         assert_eq!(
             KeepMobileError::BunkerConfigChanged.to_string(),
-            "The authorized client list changed since it was read; read it again and retry"
+            "The bunker settings changed or another account is active; refresh and try again"
         );
         assert_eq!(
             KeepMobileError::AlreadyAuthorized.to_string(),

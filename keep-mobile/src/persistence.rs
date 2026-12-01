@@ -1374,6 +1374,37 @@ pub(crate) fn persist_bunker_config(
     storage.store_share_by_key(key.into(), data.to_vec(), storage_metadata("bunker_config"))
 }
 
+/// A list of lowercase group hex under `key`, empty when none is stored, and
+/// `None` when the record loads but does not parse.
+pub(crate) fn load_group_set(
+    storage: &Arc<dyn SecureStorage>,
+    key: &str,
+) -> Result<Option<Vec<String>>, KeepMobileError> {
+    match storage.load_share_by_key(key.into()) {
+        Ok(data) => Ok(serde_json::from_slice(&data).ok()),
+        Err(KeepMobileError::StorageNotFound) => Ok(Some(Vec::new())),
+        Err(e) => Err(e),
+    }
+}
+
+/// Stores `groups` under `key`, deleting the record when there are none.
+pub(crate) fn persist_group_set(
+    storage: &Arc<dyn SecureStorage>,
+    key: &str,
+    groups: &[String],
+) -> Result<(), KeepMobileError> {
+    if groups.is_empty() {
+        return match storage.delete_share_by_key(key.into()) {
+            Ok(()) | Err(KeepMobileError::StorageNotFound) => Ok(()),
+            Err(e) => Err(e),
+        };
+    }
+    let data = serde_json::to_vec(groups).map_err(|e| KeepMobileError::StorageError {
+        msg: format!("failed to serialize group list: {e}"),
+    })?;
+    storage.store_share_by_key(key.into(), data, storage_metadata("group_list"))
+}
+
 pub(crate) fn load_kill_switch(
     storage: &Arc<dyn SecureStorage>,
     key: &str,
