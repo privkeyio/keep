@@ -670,6 +670,14 @@ impl SigningHooks for ServeHooks {
         Box::pin(async move { approve })
     }
     fn approve_key_path_spend(&self, session: &SessionInfo) -> bool {
+        self.approved_key_path_spend(session).is_some()
+    }
+}
+
+impl ServeHooks {
+    /// [`SigningHooks::approve_key_path_spend`], returning what an approved
+    /// spend moves so a caller can show the operator where the money went.
+    pub fn approved_key_path_spend(&self, session: &SessionInfo) -> Option<crate::Approved> {
         match self
             .key_path_spend
             .approve(session.structured_payload.as_deref())
@@ -693,17 +701,17 @@ impl SigningHooks for ServeHooks {
                 // alternative is over-counting rather than exactness.
                 if !self
                     .spend_window
-                    .check_and_record(approved.txid, approved.consumed)
+                    .check_and_record(approved.txid, approved.leaving)
                 {
                     warn!(
                         session_id = %hex::encode(session.session_id),
                         requester = session.requester,
-                        consumed_sats = approved.consumed.to_sat(),
+                        leaving_sats = approved.leaving.to_sat(),
                         recorded_sats = self.spend_window.recorded().to_sat(),
                         txid = %approved.txid,
                         "Refusing to co-sign a key-path spend: it does not fit the rolling window"
                     );
-                    return false;
+                    return None;
                 }
                 // An unattended node logs what it co-signed, not only what it
                 // refused: the operator has no other record of where the
@@ -715,11 +723,13 @@ impl SigningHooks for ServeHooks {
                     session_id = %hex::encode(session.session_id),
                     requester = session.requester,
                     consumed_sats = approved.consumed.to_sat(),
+                    leaving_sats = approved.leaving.to_sat(),
                     paid_sats = approved.paid.to_sat(),
+                    change_sats = approved.change.to_sat(),
                     fee_sats = approved.fee.to_sat(),
                     "Co-signing a key-path spend within policy"
                 );
-                true
+                Some(approved)
             }
             Err(reason) => {
                 // Logged here rather than returned: the requester is told only
@@ -731,7 +741,7 @@ impl SigningHooks for ServeHooks {
                     reason,
                     "Refusing to co-sign a key-path spend"
                 );
-                false
+                None
             }
         }
     }

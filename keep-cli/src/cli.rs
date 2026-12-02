@@ -1170,6 +1170,15 @@ pub(crate) enum FrostNetworkCommands {
         /// until the window rolls.
         #[arg(long, value_name = "SATS")]
         key_spend_max_daily_sats: Option<u64>,
+        /// The group wallet's external descriptor (`tr(.../0/*)`, as `keep
+        /// wallet show` prints it), refused unless it is key-only with this
+        /// group's key. An output paying one of the first 1000 addresses of its
+        /// change branch counts as the group's change, so a wallet that takes a
+        /// fresh change address for every spend needs none listed, and the caps
+        /// and the daily total count only what leaves the group. Needs the four
+        /// flags above.
+        #[arg(long, value_name = "DESCRIPTOR")]
+        key_spend_change_descriptor: Option<String>,
         /// TOML file pinning each peer's TPM attestation key and the reference
         /// PCRs they must quote. The node verifies a peer's measured-boot state
         /// against this before answering its OPRF evaluation requests. Required

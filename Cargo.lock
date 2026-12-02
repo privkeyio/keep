@@ -4930,6 +4930,7 @@ name = "keep-web"
 version = "0.14.1"
 dependencies = [
  "axum",
+ "bitcoin",
  "hex",
  "keep-core",
  "keep-frost-net",
