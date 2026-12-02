@@ -1384,14 +1384,65 @@ pub(crate) fn load_group_set(
     match storage.load_share_by_key(key.into()) {
         Ok(data) => Ok(serde_json::from_slice::<Vec<String>>(&data)
             .ok()
-            .filter(|groups| {
-                groups.iter().all(|g| {
-                    g.len() == 64 && g.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                })
-            })),
+            .filter(|groups| groups.iter().all(|g| is_group_hex(g)))),
         Err(KeepMobileError::StorageNotFound) => Ok(Some(Vec::new())),
         Err(e) => Err(e),
     }
+}
+
+fn is_group_hex(group: &str) -> bool {
+    group.len() == 64
+        && group
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The marks from before bunker state was per account still to apply, and
+/// the accounts, as lowercase group hex, still to apply them to.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredLegacyMarks {
+    pub(crate) revoke_all: bool,
+    pub(crate) rotate: bool,
+    pub(crate) groups: Vec<String>,
+}
+
+/// The plan under `key`, `None` when none is stored. A record that will not
+/// load, does not parse or names anything other than a group is an error,
+/// so it is never written over.
+pub(crate) fn load_legacy_marks(
+    storage: &Arc<dyn SecureStorage>,
+    key: &str,
+) -> Result<Option<StoredLegacyMarks>, KeepMobileError> {
+    let data = match storage.load_share_by_key(key.into()) {
+        Ok(data) => data,
+        Err(KeepMobileError::StorageNotFound) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    serde_json::from_slice::<StoredLegacyMarks>(&data)
+        .ok()
+        .filter(|plan| plan.groups.iter().all(|g| is_group_hex(g)))
+        .map(Some)
+        .ok_or_else(|| KeepMobileError::StorageError {
+            msg: "The bunker marks from before accounts still to apply cannot be read".into(),
+        })
+}
+
+/// Stores `plan` under `key`, deleting the record once no group is left.
+pub(crate) fn persist_legacy_marks(
+    storage: &Arc<dyn SecureStorage>,
+    key: &str,
+    plan: &StoredLegacyMarks,
+) -> Result<(), KeepMobileError> {
+    if plan.groups.is_empty() {
+        return match storage.delete_share_by_key(key.into()) {
+            Ok(()) | Err(KeepMobileError::StorageNotFound) => Ok(()),
+            Err(e) => Err(e),
+        };
+    }
+    let data = serde_json::to_vec(plan).map_err(|e| KeepMobileError::StorageError {
+        msg: format!("failed to serialize the bunker marks to apply: {e}"),
+    })?;
+    storage.store_share_by_key(key.into(), data, storage_metadata("legacy_marks"))
 }
 
 /// Stores `groups` under `key`, deleting the record when there are none.
