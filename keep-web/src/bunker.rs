@@ -150,6 +150,30 @@ fn short_id(id: &[u8; 32]) -> String {
 struct CoSignerPolicy {
     events: broadcast::Sender<Event>,
     enabled: Arc<AtomicBool>,
+    /// Decides key-path spends with the operator's policy and daily total, as
+    /// `keep frost network serve` does. Only its key-spend approval is used.
+    key_spend: keep_frost_net::ServeHooks,
+}
+
+impl CoSignerPolicy {
+    fn new(
+        events: broadcast::Sender<Event>,
+        enabled: Arc<AtomicBool>,
+        key_path_spend: keep_frost_net::KeySpendPolicy,
+        spend_window: keep_frost_net::KeySpendWindow,
+    ) -> Self {
+        Self {
+            events,
+            enabled,
+            key_spend: keep_frost_net::ServeHooks {
+                refuse_raw_sign: false,
+                require_structured_payload: false,
+                auto_approve_oprf_eval: false,
+                key_path_spend,
+                spend_window,
+            },
+        }
+    }
 }
 
 impl SigningHooks for CoSignerPolicy {
@@ -188,6 +212,38 @@ impl SigningHooks for CoSignerPolicy {
             success: true,
             detail: Some(format!("session {}", short_id(&session.session_id))),
         });
+    }
+
+    fn approve_key_path_spend(&self, session: &SessionInfo) -> bool {
+        // Checked first so a spend the kill switch refuses never counts
+        // toward the daily total.
+        let approved = if self.enabled.load(Ordering::SeqCst) {
+            self.key_spend.approved_key_path_spend(session)
+        } else {
+            None
+        };
+        let session_id = short_id(&session.session_id);
+        let (action, detail) = match &approved {
+            Some(a) => (
+                "approved key-path spend within policy",
+                format!(
+                    "session {session_id} · tx {} · {} sats out ({} to destinations, {} fee) · {} sats change",
+                    a.txid,
+                    a.leaving.to_sat(),
+                    a.paid.to_sat(),
+                    a.fee.to_sat(),
+                    a.change.to_sat(),
+                ),
+            ),
+            None => ("refused key-path spend", format!("session {session_id}")),
+        };
+        let _ = self.events.send(Event::Log {
+            app: "frost".into(),
+            action: action.into(),
+            success: approved.is_some(),
+            detail: Some(detail),
+        });
+        approved.is_some()
     }
 
     fn approve_ecdh(&self, _requester: &nostr_sdk::PublicKey) -> keep_frost_net::Result<()> {
@@ -273,6 +329,11 @@ pub struct NetworkConfig {
     pub pin_dir: std::path::PathBuf,
     /// Refuse a relay that has no recorded pin, and refuse a non-`wss` relay.
     pub require_pinned: bool,
+    /// Where and how much this node co-signs key-path spends for. The default
+    /// refuses every one.
+    pub key_spend: keep_frost_net::KeySpendPolicy,
+    /// Rolling 24-hour total across the spends `key_spend` approves.
+    pub key_spend_window: keep_frost_net::KeySpendWindow,
 }
 
 /// What `spawn_network_frost` reports back once the co-signer is up.
@@ -454,10 +515,18 @@ pub fn spawn_network_frost(
                     .log_relay_pin_rejection(host, keep_frost_net::PinRejection::Mismatch);
             }
 
-            node.set_hooks(Arc::new(CoSignerPolicy {
-                events: events.clone(),
-                enabled: cfg.enabled.clone(),
-            }));
+            if !cfg.key_spend.refuses_everything() {
+                tracing::warn!(
+                    "co-signing key-path spends of the group's taproot outputs unattended, \
+                     within the KEEP_FROST_KEY_SPEND_* policy"
+                );
+            }
+            node.set_hooks(Arc::new(CoSignerPolicy::new(
+                events.clone(),
+                cfg.enabled.clone(),
+                cfg.key_spend,
+                cfg.key_spend_window,
+            )));
 
             // Mirror node lifecycle events (peer presence) into the web activity
             // feed so the UI reflects who is online, not just signing rounds.
@@ -837,14 +906,90 @@ mod tests {
         }
     }
 
+    fn co_signer(
+        events: broadcast::Sender<Event>,
+        enabled: Arc<AtomicBool>,
+        key_path_spend: keep_frost_net::KeySpendPolicy,
+        spend_window: keep_frost_net::KeySpendWindow,
+    ) -> CoSignerPolicy {
+        CoSignerPolicy::new(events, enabled, key_path_spend, spend_window)
+    }
+
+    fn refusing(events: broadcast::Sender<Event>, enabled: Arc<AtomicBool>) -> CoSignerPolicy {
+        co_signer(
+            events,
+            enabled,
+            keep_frost_net::KeySpendPolicy::default(),
+            keep_frost_net::KeySpendWindow::daily(0),
+        )
+    }
+
+    /// A session asking to co-sign a key-path spend that pays `to` 99 000 of the
+    /// 100 000 sats it consumes, from output `vout` of the funding transaction.
+    fn spend_session(to: &bitcoin::ScriptBuf, vout: u32) -> SessionInfo {
+        let spent = bitcoin::ScriptBuf::new_p2tr_tweaked(
+            bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(
+                bitcoin::XOnlyPublicKey::from_slice(&[2u8; 32]).unwrap(),
+            ),
+        );
+        let pays = bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(99_000),
+            script_pubkey: to.clone(),
+        };
+        let (sighash, payload) =
+            keep_frost_net::test_support::key_spend_payload_paying(&spent, 0, vout, pays);
+        SessionInfo {
+            message: sighash.to_vec(),
+            message_type: "bitcoin_sighash".into(),
+            structured_payload: Some(payload),
+            ..session()
+        }
+    }
+
+    #[test]
+    fn approve_key_path_spend_follows_policy_window_and_kill_switch() {
+        let to = "bcrt1pastjh95xrvkyrtwhhpnhpgnlul99um0dc3phhx06fucd8v5k63rqlc09pr";
+        let script = to
+            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+            .unwrap()
+            .assume_checked()
+            .script_pubkey();
+        let other = bitcoin::ScriptBuf::new_op_return([1u8; 4]);
+        let (tx, mut rx) = broadcast::channel(16);
+        let enabled = Arc::new(AtomicBool::new(true));
+        let policy = co_signer(
+            tx,
+            enabled.clone(),
+            keep_frost_net::KeySpendPolicy::from_addresses(&[to.into()], 100_000, 1_000).unwrap(),
+            keep_frost_net::KeySpendWindow::daily(150_000),
+        );
+
+        assert!(!policy.approve_key_path_spend(&spend_session(&other, 0)));
+        enabled.store(false, Ordering::SeqCst);
+        assert!(!policy.approve_key_path_spend(&spend_session(&script, 0)));
+        enabled.store(true, Ordering::SeqCst);
+        // The kill switch refused before the window was charged, so this fits.
+        assert!(policy.approve_key_path_spend(&spend_session(&script, 0)));
+        // A second transaction would take the day past 150 000 sats.
+        assert!(!policy.approve_key_path_spend(&spend_session(&script, 1)));
+
+        let decisions: Vec<bool> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| match e {
+                Event::Log { success, .. } => success,
+                _ => panic!("unexpected event"),
+            })
+            .collect();
+        assert_eq!(decisions, [false, false, true, false]);
+
+        let refusing = refusing(broadcast::channel(1).0, enabled);
+        assert!(!refusing.approve_key_path_spend(&spend_session(&script, 0)));
+    }
+
     #[test]
     fn pre_sign_respects_kill_switch() {
         let (tx, mut rx) = broadcast::channel(8);
         let enabled = Arc::new(AtomicBool::new(true));
-        let policy = CoSignerPolicy {
-            events: tx,
-            enabled: enabled.clone(),
-        };
+        let policy = refusing(tx, enabled.clone());
 
         assert!(policy.pre_sign(&session()).is_ok());
         enabled.store(false, Ordering::SeqCst);
@@ -859,10 +1004,7 @@ mod tests {
     fn approve_ecdh_respects_kill_switch() {
         let (tx, _rx) = broadcast::channel(8);
         let enabled = Arc::new(AtomicBool::new(true));
-        let policy = CoSignerPolicy {
-            events: tx,
-            enabled: enabled.clone(),
-        };
+        let policy = refusing(tx, enabled.clone());
         let peer = nostr_sdk::Keys::generate().public_key();
         assert!(policy.approve_ecdh(&peer).is_ok());
         enabled.store(false, Ordering::SeqCst);

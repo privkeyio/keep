@@ -73,6 +73,7 @@ pub fn cmd_frost_network_serve(
     key_spend_max_sats: Option<u64>,
     key_spend_max_fee_sats: Option<u64>,
     key_spend_max_daily_sats: Option<u64>,
+    key_spend_change_descriptor: Option<&str>,
     attestation_config: Option<&Path>,
     insecure_no_attestation: bool,
     oprf_share_file: Option<&Path>,
@@ -111,40 +112,32 @@ pub fn cmd_frost_network_serve(
     // The window is built here beside the policy rather than 200 lines below, so
     // the meaning of a zero total is established once, in the same place as the
     // zero caps it sits with.
-    let (key_path_spend, key_spend_window) = match (
-        key_spend_to.is_empty(),
+    let (key_path_spend, key_spend_window) = keep_frost_net::KeySpendPolicy::from_config(
+        key_spend_to,
         key_spend_max_sats,
         key_spend_max_fee_sats,
         key_spend_max_daily_sats,
-    ) {
-        (true, None, None, None) => (
-            keep_frost_net::KeySpendPolicy::default(),
-            keep_frost_net::KeySpendWindow::daily(0),
-        ),
-        (false, Some(0), _, _) | (false, _, Some(0), _) | (false, _, _, Some(0)) => {
-            return Err(KeepError::Frost(
-                "a zero --key-spend-max-sats, --key-spend-max-fee-sats or \
-                 --key-spend-max-daily-sats refuses every key-path spend; drop all four \
-                 flags to serve the default refusal, or give bounds this node may spend \
-                 within"
-                    .into(),
-            ))
-        }
-        (false, Some(max), Some(max_fee), Some(max_daily)) => (
-            keep_frost_net::KeySpendPolicy::from_addresses(key_spend_to, max, max_fee)
-                .map_err(|e| KeepError::Frost(format!("--key-spend-to: {e}")))?,
-            keep_frost_net::KeySpendWindow::daily(max_daily),
-        ),
-        _ => {
-            return Err(KeepError::Frost(
-                "--key-spend-to, --key-spend-max-sats, --key-spend-max-fee-sats and \
-                 --key-spend-max-daily-sats go together; with any one missing this node \
-                 refuses every key-path spend, so serve none of them to mean that \
-                 deliberately"
-                    .into(),
-            ))
-        }
-    };
+        key_spend_change_descriptor,
+        &keep_core::keys::npub_to_bytes(group_npub)?,
+    )
+    .map_err(|e| {
+        use keep_frost_net::KeySpendConfigError as E;
+        KeepError::Frost(match e {
+            E::Zero => "a zero --key-spend-max-sats, --key-spend-max-fee-sats or \
+                        --key-spend-max-daily-sats refuses every key-path spend; drop all \
+                        the --key-spend flags to serve the default refusal, or give bounds \
+                        this node may spend within"
+                .into(),
+            E::Partial => "--key-spend-to, --key-spend-max-sats, --key-spend-max-fee-sats and \
+                           --key-spend-max-daily-sats go together, and \
+                           --key-spend-change-descriptor needs them; with any one missing \
+                           this node refuses every key-path spend, so serve none of them to \
+                           mean that deliberately"
+                .into(),
+            E::Destination(e) => format!("--key-spend-to: {e}"),
+            E::ChangeDescriptor(e) => format!("--key-spend-change-descriptor: {e}"),
+        })
+    })?;
 
     // Producer side: when this node attests via a TPM, attach a quote to every
     // announce so peers can verify it (and a holder can pin it via
@@ -2420,6 +2413,7 @@ mod tests {
                 false,
                 false,
                 &[],
+                None,
                 None,
                 None,
                 None,

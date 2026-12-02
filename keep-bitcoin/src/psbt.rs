@@ -81,7 +81,7 @@ pub struct PsbtSigner {
 /// of account 0. An output to any other wallet key still belongs to the wallet but is
 /// treated as a spend, so it cannot hide funds from that wallet behind the change
 /// exemption.
-pub(crate) const CHANGE_INDEX_LIMIT: u32 = 1000;
+pub const CHANGE_INDEX_LIMIT: u32 = 1000;
 
 #[cfg(test)]
 thread_local! {

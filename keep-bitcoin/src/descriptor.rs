@@ -342,6 +342,33 @@ pub fn key_path_fingerprint(descriptor: &str) -> Result<Fingerprint> {
     }
 }
 
+/// The x-only key of a key-only taproot `tr(xpub/0/*)` descriptor, for a caller
+/// to check whose wallet it is. Refused for any other shape, a script tree in
+/// particular, since a leaf can hand its outputs to another key.
+pub fn key_only_taproot_xpub_key(descriptor: &str) -> Result<[u8; 33]> {
+    let Descriptor::Tr(tr) = parse_descriptor_body(descriptor)? else {
+        return Err(BitcoinError::Descriptor("not a taproot descriptor".into()));
+    };
+    if tr.tap_tree().is_some() {
+        return Err(BitcoinError::Descriptor(
+            "the descriptor has a script tree; only a key-only tr() descriptor is accepted".into(),
+        ));
+    }
+    let DescriptorPublicKey::XPub(x) = tr.internal_key() else {
+        return Err(BitcoinError::Descriptor(
+            "the descriptor's key is not a single extended key".into(),
+        ));
+    };
+    if x.derivation_path.as_ref() != [ChildNumber::from_normal_idx(0).expect("0 is normal")]
+        || x.wildcard != miniscript::descriptor::Wildcard::Unhardened
+    {
+        return Err(BitcoinError::Descriptor(
+            "the descriptor must end in /0/*, the receive branch".into(),
+        ));
+    }
+    Ok(x.xkey.public_key.serialize())
+}
+
 fn canonicalize_descriptor(body: &str) -> Result<(String, String)> {
     let parsed = parse_descriptor_body(body)?;
     let canonical = parsed.to_string();

@@ -46,6 +46,11 @@ the given file path instead (use this for secrets).
 | `KEEP_FROST_GROUP` | (none) | npub of the FROST group to co-sign for |
 | `KEEP_FROST_RELAY` | (none) | Relay(s) for FROST coordination |
 | `KEEP_FROST_AUTO_APPROVE` | `false` | Auto-approve co-signing requests when `true` |
+| `KEEP_FROST_KEY_SPEND_TO` | (none) | Comma-separated addresses a key-path spend of the group's Bitcoin may pay, unattended. Set with the three caps below, or none of them to refuse every such spend. Ignored on a replication standby, which refuses them |
+| `KEEP_FROST_KEY_SPEND_MAX_SATS` | (none) | Most a single spend may send out of the group, the outputs to destinations plus the fee |
+| `KEEP_FROST_KEY_SPEND_MAX_FEE_SATS` | (none) | Most a single spend may leave in fees. Within one spend this is the only bound on what a compromised member can burn, so size it as a real network fee |
+| `KEEP_FROST_KEY_SPEND_MAX_DAILY_SATS` | (none) | Most the spends this node co-signs may send out over any rolling 24 hours. Kept in memory, so it starts empty after a restart, and any share holder can fill it with a sham request |
+| `KEEP_FROST_KEY_SPEND_CHANGE_DESCRIPTOR` | (none) | The group wallet's external descriptor (`tr(.../0/*)`), refused unless it is key-only with the group's key. An output paying one of the first 1000 addresses of its change branch counts as change, needs no listed address and is not capped. Without it, change must be listed in `KEEP_FROST_KEY_SPEND_TO` |
 | `KEEP_ALLOW_SINGLE_KEY` | `false` | Allow serving a non-threshold single key |
 | `KEEP_SINGLE_KEY_ACK` | (none) | Must be `i-understand` to actually enable single-key serving |
 

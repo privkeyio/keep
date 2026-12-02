@@ -25,6 +25,8 @@ hex = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+bitcoin = { workspace = true }
+keep-frost-net = { path = "../keep-frost-net", features = ["testing"] }
 tower = { version = "0.5", features = ["util"] }
 tempfile = { workspace = true }
 nostr-relay-builder = "0.44"
