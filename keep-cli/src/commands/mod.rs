@@ -14,6 +14,7 @@ pub mod migrate;
 pub mod nip46;
 pub mod secret;
 pub mod serve;
+pub mod signer;
 pub mod vault;
 pub mod wallet;
 

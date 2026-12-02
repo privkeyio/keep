@@ -4667,6 +4667,7 @@ dependencies = [
  "keep-enclave-host",
  "keep-frost-net",
  "keep-nip46",
+ "libc",
  "nostr-relay-builder",
  "nostr-sdk",
  "p256",

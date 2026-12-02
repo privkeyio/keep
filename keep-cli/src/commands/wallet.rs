@@ -62,21 +62,63 @@ pub fn cmd_wallet_sign(
     any_network: bool,
     yes: bool,
 ) -> Result<()> {
-    use crate::commands::bitcoin::{
-        confirm_sign, print_analysis, read_psbt_file, write_signed_psbt,
-    };
-    use keep_bitcoin::frost_psbt::{self, FrostWallet};
-    use keep_core::frost::taproot::KeyPathSpendRequest;
+    use crate::commands::bitcoin::{read_psbt_file, write_signed_psbt};
 
     let group_pubkey = parse_group_id(group)?;
-    let mut psbt = read_psbt_file(psbt_path)?;
+    let psbt = read_psbt_file(psbt_path)?;
+    let keep = open_unlocked(out, path, || get_password("Enter password"))?;
+    let (psbt, signed) = sign_group_psbt(
+        out,
+        path,
+        keep,
+        group_pubkey,
+        psbt,
+        local,
+        share_index,
+        relay,
+        timeout_secs,
+        any_network,
+        yes,
+    )?;
+    write_signed_psbt(out, &psbt, output_path, signed)
+}
 
+/// The vault at `path`, unlocked with the password `password` supplies once the
+/// vault is open.
+pub(crate) fn open_unlocked(
+    out: &Output,
+    path: &Path,
+    password: impl FnOnce() -> Result<secrecy::SecretString>,
+) -> Result<Keep> {
     let mut keep = Keep::open(path)?;
-    let password = get_password("Enter password")?;
+    let password = password()?;
     let spinner = out.spinner("Unlocking vault...");
     keep.unlock(password.expose_secret())?;
     drop(password);
     spinner.finish();
+    Ok(keep)
+}
+
+/// What [`cmd_wallet_sign`] does between reading the PSBT and writing it, with
+/// the unlocked vault: returns the PSBT with the group's key-path signatures
+/// and how many inputs they sign.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_group_psbt(
+    out: &Output,
+    path: &Path,
+    mut keep: Keep,
+    group_pubkey: [u8; 32],
+    mut psbt: keep_bitcoin::bitcoin::Psbt,
+    local: bool,
+    share_index: Option<u16>,
+    relay: &str,
+    timeout_secs: u64,
+    any_network: bool,
+    yes: bool,
+) -> Result<(keep_bitcoin::bitcoin::Psbt, usize)> {
+    use crate::commands::bitcoin::{confirm_sign, print_analysis};
+    use keep_bitcoin::frost_psbt::{self, FrostWallet};
+    use keep_core::frost::taproot::KeyPathSpendRequest;
 
     // The latest version decides change; older ones still hold coins the group
     // can spend, so their outputs are signable but paying them is not change.
@@ -178,7 +220,7 @@ pub fn cmd_wallet_sign(
 
     frost_psbt::apply_signatures(&mut psbt, &spends, &sighashes, &signatures)
         .map_err(|e| KeepError::Runtime(e.to_string()))?;
-    write_signed_psbt(out, &psbt, output_path, spends.len())
+    Ok((psbt, spends.len()))
 }
 
 pub fn cmd_wallet_list(out: &Output, path: &Path) -> Result<()> {
@@ -984,7 +1026,7 @@ fn parse_recovery_policy(
     })
 }
 
-fn parse_group_id(group: &str) -> Result<[u8; 32]> {
+pub(crate) fn parse_group_id(group: &str) -> Result<[u8; 32]> {
     if group.starts_with("npub") {
         keep_core::keys::npub_to_bytes(group)
     } else {
