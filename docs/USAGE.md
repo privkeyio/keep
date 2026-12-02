@@ -23,7 +23,7 @@
 
 ## Installation
 
-**Prebuilt releases.** Each [GitHub release](https://github.com/privkeyio/keep/releases) carries the `keep` CLI and the `keep-desktop` app for Linux x86_64, macOS and Windows, the `keep-web` co-signer for Linux x86_64, Debian packages for `keep` and `keep-web` (Debian 12 and Ubuntu 22.04 or later), and a `SHA256SUMS` manifest. Check your downloads against it before running or installing them, with `sha256sum --ignore-missing -c SHA256SUMS`. See [`contrib/README.md`](https://github.com/privkeyio/keep/blob/main/contrib/README.md) for installing and configuring the Debian packages.
+**Prebuilt releases.** Each [GitHub release](https://github.com/privkeyio/keep/releases) carries the `keep` CLI and the `keep-desktop` app for Linux x86_64, macOS and Windows, the `keep-web` co-signer for Linux x86_64, Debian packages for `keep` and `keep-web` (Debian 12 and Ubuntu 22.04 or later), and a `SHA256SUMS` manifest. Check your downloads against it before running or installing them, with `sha256sum --ignore-missing -c SHA256SUMS`. That command skips any file the manifest does not list, so confirm `SHA256SUMS` names every file you downloaded. On Windows, run `Get-FileHash -Algorithm SHA256 .\keep-windows-x86_64.exe` in PowerShell and compare the hash with that file's line in `SHA256SUMS`, ignoring case, since `Get-FileHash` prints uppercase hex. See [`contrib/README.md`](https://github.com/privkeyio/keep/blob/main/contrib/README.md) for installing and configuring the Debian packages.
 
 **From source.** Requires Rust 1.89+ (MSRV). System dependencies (for the hardware-signer serial support) vary by platform. Linux needs `pkg-config` and `libudev` (`build-essential`/`libudev-dev`), macOS needs the Xcode Command Line Tools, and Windows needs nothing extra. See [`BUILD.md`](https://github.com/privkeyio/keep/blob/main/BUILD.md) for the full list.
 
@@ -406,13 +406,18 @@ A holder can be given a duress credential. Typing it at the vault password promp
 #    npub and a salt. The credential itself is never stored.
 keep frost network duress-provision
 
-# 2. Start once without the trigger so the node records the members it will warn.
+# 2. Start without the trigger, with every other member online, so the node records
+#    each member it will warn (see below).
 keep frost network serve --group npub1... \
+  --attestation-config keep-attestation.toml \
+  --oprf-share-file holder.share --oprf-dealer 1 \
   --duress-recipients-file /var/lib/keep/duress-recipients \
   --duress-state-file /var/lib/keep/duress-state
 
 # 3. Then serve with the trigger, and pin the other holders' beacon npubs.
 keep frost network serve --group npub1... \
+  --attestation-config keep-attestation.toml \
+  --oprf-share-file holder.share --oprf-dealer 1 \
   --duress-beacon-pubkey npub1... --duress-beacon-salt <hex> \
   --duress-recipients-file /var/lib/keep/duress-recipients \
   --duress-beacon-pin npub1... --duress-beacon-pin npub1... \
@@ -423,7 +428,9 @@ keep frost network duress-clear initiate --state-file /var/lib/keep/duress-state
 keep frost network duress-clear execute --state-file /var/lib/keep/duress-state
 ```
 
-`--duress-state-file` makes a freeze survive a restart, but only if it is passed on every start. Keep it in a root-owned directory the operator cannot write, since anyone who can delete the file lifts the freeze. A running node stays frozen until restarted, even after `execute`.
+The beacon goes only to the members recorded in the recipients file, which a genuine start adds to as each member's announce is discovered. Step 3 refuses an empty file but accepts a partial one, so before you enable the trigger bring every intended recipient online and check that the file (JSON, keyed by share index) lists every other member's index. The attestation and OPRF options are the holder's usual ones from [Threshold-OPRF Vault Unlock](#threshold-oprf-vault-unlock-advanced). `serve` refuses to start unless it is given `--attestation-config` or `--insecure-no-attestation`, and the second belongs only in test setups.
+
+`--duress-state-file` makes a freeze survive a restart, but only if it is passed on every start. The user that runs `serve` must be able to write the state file's directory, since `serve` writes a `.probe` file there at startup and refuses to start if it cannot. The operator must not be able to delete the file, since deleting it lifts the freeze. A dedicated service account that owns the directory and runs the node, with the operator unable to act as that account, meets both. A running node stays frozen until restarted, even after `execute`.
 
 ### Policy Enforcement (Warden)
 
