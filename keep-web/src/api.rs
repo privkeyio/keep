@@ -33,8 +33,9 @@ fn parse_group(npub: &str) -> Result<[u8; 32], (StatusCode, &'static str)> {
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid group npub"))
 }
 
-/// Liveness for StartOS/Docker. Unhealthy when a share is loaded but the
-/// co-signer failed to start, so a boot-time fault is not shown as running.
+/// Health status for StartOS/Docker (report-only: a supervisor should not
+/// restart on it). Unhealthy when a share is loaded but the co-signer failed
+/// to start, so a boot-time fault is not shown as running.
 pub async fn health(State(state): State<AppState>) -> (StatusCode, &'static str) {
     health_status(&state.bunker)
 }

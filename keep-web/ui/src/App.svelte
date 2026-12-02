@@ -852,6 +852,9 @@
             <button class={signingEnabled ? 'no' : 'ok'} onclick={toggleKillswitch}>
               {signingEnabled ? 'Disable signing' : 'Enable signing'}
             </button>
+            {#if bunker.mode === 'co-signer-failed'}
+              <span class="muted">applies after restart</span>
+            {/if}
           {/if}
         </div>
       {/if}
