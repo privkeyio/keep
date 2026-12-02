@@ -504,8 +504,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         handle.info
                     }
                     // Serve the admin UI anyway: exiting here crash-loops the
-                    // service and hides the reason from the operator. Nothing
-                    // signs without the node, so this stays fail-closed.
+                    // service and hides the reason from the operator. A startup
+                    // thread that outlives the timeout is cancelled and cannot
+                    // hand over a node, so nothing signs and this stays
+                    // fail-closed; /api/health reports the failure.
                     Err(e) => {
                         tracing::error!(error = %e, "failed to start co-signer; serving the admin UI without it");
                         BunkerInfo::cosigner_failed(group_npub, e)

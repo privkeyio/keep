@@ -699,8 +699,9 @@
         This node will <strong>not sign</strong> until it does.
         <p class="muted">{bunker.error}</p>
         <p>
-          If a relay's certificate no longer matches its pin, check that the relay
-          renewed its certificate, update the relay's entry in
+          If a relay's certificate no longer matches its pin, confirm the relay's
+          new key out of band (compare the SPKI hash from another network, or with
+          the relay operator) before updating its pin in
           <span class="token">cert-pins.json</span> in the vault directory, then
           <strong>restart the service</strong>.
         </p>
