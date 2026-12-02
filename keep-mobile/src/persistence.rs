@@ -1302,6 +1302,10 @@ pub(crate) struct StoredBunkerConfig {
     /// listed before this existed has no entry.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) client_metadata: std::collections::BTreeMap<String, StoredClientMetadata>,
+    /// Set only on the device-wide record from before bunker state was kept
+    /// per account: the lowercase hex group it is being moved to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) migrated_to: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1340,6 +1344,8 @@ pub(crate) fn load_bunker_config(
 ) -> Result<Option<StoredBunkerConfig>, KeepMobileError> {
     match storage.load_share_by_key(key.into()) {
         Ok(data) => {
+            // The JSON holds the transport and connect secrets in plaintext.
+            let data = Zeroizing::new(data);
             let config: StoredBunkerConfig =
                 serde_json::from_slice(&data).map_err(|e| KeepMobileError::StorageError {
                     msg: format!("failed to deserialize bunker config: {e}"),
@@ -1359,10 +1365,51 @@ pub(crate) fn persist_bunker_config(
     key: &str,
     config: &StoredBunkerConfig,
 ) -> Result<(), KeepMobileError> {
-    let data = serde_json::to_vec(config).map_err(|e| KeepMobileError::StorageError {
-        msg: format!("failed to serialize bunker config: {e}"),
+    let data =
+        Zeroizing::new(
+            serde_json::to_vec(config).map_err(|e| KeepMobileError::StorageError {
+                msg: format!("failed to serialize bunker config: {e}"),
+            })?,
+        );
+    storage.store_share_by_key(key.into(), data.to_vec(), storage_metadata("bunker_config"))
+}
+
+/// A list of lowercase group hex under `key`, empty when none is stored, and
+/// `None` when the record loads but does not parse or names anything other
+/// than a group.
+pub(crate) fn load_group_set(
+    storage: &Arc<dyn SecureStorage>,
+    key: &str,
+) -> Result<Option<Vec<String>>, KeepMobileError> {
+    match storage.load_share_by_key(key.into()) {
+        Ok(data) => Ok(serde_json::from_slice::<Vec<String>>(&data)
+            .ok()
+            .filter(|groups| {
+                groups.iter().all(|g| {
+                    g.len() == 64 && g.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+            })),
+        Err(KeepMobileError::StorageNotFound) => Ok(Some(Vec::new())),
+        Err(e) => Err(e),
+    }
+}
+
+/// Stores `groups` under `key`, deleting the record when there are none.
+pub(crate) fn persist_group_set(
+    storage: &Arc<dyn SecureStorage>,
+    key: &str,
+    groups: &[String],
+) -> Result<(), KeepMobileError> {
+    if groups.is_empty() {
+        return match storage.delete_share_by_key(key.into()) {
+            Ok(()) | Err(KeepMobileError::StorageNotFound) => Ok(()),
+            Err(e) => Err(e),
+        };
+    }
+    let data = serde_json::to_vec(groups).map_err(|e| KeepMobileError::StorageError {
+        msg: format!("failed to serialize group list: {e}"),
     })?;
-    storage.store_share_by_key(key.into(), data, storage_metadata("bunker_config"))
+    storage.store_share_by_key(key.into(), data, storage_metadata("group_list"))
 }
 
 pub(crate) fn load_kill_switch(
