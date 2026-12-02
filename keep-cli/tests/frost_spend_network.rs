@@ -10,7 +10,7 @@
 mod common;
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
 use common::{frost_wallet_psbt, npub_in, read_psbt, signed_key_path_inputs, write_psbt};
@@ -104,58 +104,68 @@ impl Drop for CoSigner {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn wallet_sign_spends_with_a_co_signer_that_opts_in() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
-    let relay = common::start_mock_relay().await;
-    let relay_url = relay.url().await.to_string();
-    let dir = TempDir::new().unwrap();
-    let (requester, cosigner) = (dir.path().join("requester"), dir.path().join("cosigner"));
+/// A 2-of-3 group with a regtest wallet descriptor: share 1 in `requester`,
+/// share 2 imported into `cosigner`.
+struct Group {
+    requester: PathBuf,
+    cosigner: PathBuf,
+    npub: String,
+    group: [u8; 32],
+}
 
-    run(keep(&requester).arg("init"));
-    let generated = run(keep(&requester).args([
-        "frost",
-        "generate",
-        "--threshold",
-        "2",
-        "--shares",
-        "3",
-        "--name",
-        "g",
-    ]));
-    let npub = npub_in(&generated);
-    let group = keep_core::keys::npub_to_bytes(&npub).unwrap();
-    run(keep(&requester).args([
-        "wallet",
-        "descriptor",
-        "--group",
-        &npub,
-        "--network",
-        "regtest",
-    ]));
+impl Group {
+    fn new(dir: &Path) -> Self {
+        let (requester, cosigner) = (dir.join("requester"), dir.join("cosigner"));
+        run(keep(&requester).arg("init"));
+        let generated = run(keep(&requester).args([
+            "frost",
+            "generate",
+            "--threshold",
+            "2",
+            "--shares",
+            "3",
+            "--name",
+            "g",
+        ]));
+        let npub = npub_in(&generated);
+        let group = keep_core::keys::npub_to_bytes(&npub).unwrap();
+        run(keep(&requester).args([
+            "wallet",
+            "descriptor",
+            "--group",
+            &npub,
+            "--network",
+            "regtest",
+        ]));
 
-    let export = run(keep(&requester).args(["frost", "export", "--share", "2", "--group", &npub]));
-    let export = String::from_utf8(export.stdout).unwrap();
-    run(keep(&cosigner).arg("init"));
-    let mut import = keep(&cosigner)
-        .args(["frost", "import"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    writeln!(import.stdin.take().unwrap(), "{}\n", export.trim()).unwrap();
-    assert!(import.wait_with_output().unwrap().status.success());
+        let export =
+            run(keep(&requester).args(["frost", "export", "--share", "2", "--group", &npub]));
+        let export = String::from_utf8(export.stdout).unwrap();
+        run(keep(&cosigner).arg("init"));
+        let mut import = keep(&cosigner)
+            .args(["frost", "import"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(import.stdin.take().unwrap(), "{}\n", export.trim()).unwrap();
+        assert!(import.wait_with_output().unwrap().status.success());
+        Self {
+            requester,
+            cosigner,
+            npub,
+            group,
+        }
+    }
+}
 
-    let psbt_file = dir.path().join("spend.psbt");
-    let spend = frost_wallet_psbt(&group, 1, &[[0, 2], [1, 4]]);
-    // What the operator would put behind `--key-spend-to`: every output of this
-    // spend, the group's change included, as the co-signer compares scripts and
-    // refuses any output it was not given. The cap is what the spend consumes,
-    // its outputs plus the fee, which is the three 100 000 sat inputs.
-    let destinations: Vec<String> = spend
+/// What the operator would put behind `--key-spend-to` and the caps for
+/// exactly this spend: every output, the group's change included, as the
+/// co-signer compares scripts and refuses any output it was not given; what
+/// the spend consumes, its outputs plus the fee; and the fee.
+fn exact_policy(spend: &bitcoin::Psbt) -> (Vec<String>, u64, u64) {
+    let destinations = spend
         .unsigned_tx
         .output
         .iter()
@@ -176,10 +186,30 @@ async fn wallet_sign_spends_with_a_co_signer_that_opts_in() {
         .iter()
         .map(|o| o.value.to_sat())
         .sum::<u64>();
-    // This fixture is not fee-realistic: three 100 000 sat inputs pay out
+    // The fixture is not fee-realistic: three 100 000 sat inputs pay out
     // 99 000, so the operator has to allow the 201 000 sat remainder for it to
     // be co-signed at all.
-    let fee = consumed - paid;
+    (destinations, consumed, consumed - paid)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wallet_sign_spends_with_a_co_signer_that_opts_in() {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+    let relay = common::start_mock_relay().await;
+    let relay_url = relay.url().await.to_string();
+    let dir = TempDir::new().unwrap();
+    let Group {
+        requester,
+        cosigner,
+        npub,
+        group,
+    } = Group::new(dir.path());
+
+    let psbt_file = dir.path().join("spend.psbt");
+    let spend = frost_wallet_psbt(&group, 1, &[[0, 2], [1, 4]]);
+    let (destinations, consumed, fee) = exact_policy(&spend);
     write_psbt(&psbt_file, &spend);
     let sign = |output: &Path| {
         let mut cmd = keep(&requester);
@@ -235,4 +265,178 @@ async fn wallet_sign_spends_with_a_co_signer_that_opts_in() {
         "{stderr}"
     );
     assert!(!refused.exists());
+}
+
+/// `keep signer` as Bitcoin Knots runs it with `-signer=`: it lists the group,
+/// hands over the stored descriptors, refuses another chain or fingerprint, and
+/// answers `signtx` on standard input with a PSBT signed through a co-signer on
+/// the relay.
+#[tokio::test(flavor = "multi_thread")]
+async fn signer_answers_the_external_signer_protocol() {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+    let relay = common::start_mock_relay().await;
+    let relay_url = relay.url().await.to_string();
+    let dir = TempDir::new().unwrap();
+    let Group {
+        requester,
+        cosigner,
+        npub,
+        group,
+    } = Group::new(dir.path());
+    let signer = |extra: &[&str]| {
+        let mut cmd = keep(&requester);
+        cmd.args([
+            "signer",
+            "--group",
+            &npub,
+            "--relay",
+            &relay_url,
+            "--share",
+            "1",
+            "--any-network",
+        ])
+        .args(extra);
+        cmd
+    };
+    let json = |out: Output| -> serde_json::Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout must be JSON alone ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    };
+
+    let listed = json(run(&mut signer(&["enumerate"])));
+    let fingerprint = listed[0]["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(fingerprint.len(), 8, "{listed}");
+
+    let node = ["--fingerprint", fingerprint.as_str(), "--chain", "regtest"];
+    let descriptors = json(run(signer(&node).args([
+        "getdescriptors",
+        "--account",
+        "0",
+    ])));
+    let shown = run(keep(&requester).args(["wallet", "show", "--group", &npub]));
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&shown.stdout),
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let receive = descriptors["receive"][0].as_str().unwrap();
+    let internal = descriptors["internal"][0].as_str().unwrap();
+    assert!(shown.contains(receive), "{receive} not in {shown}");
+    assert!(shown.contains(internal), "{internal} not in {shown}");
+    assert!(receive.contains(&format!("[{fingerprint}")), "{receive}");
+
+    for (refused, reason) in [
+        (
+            ["--fingerprint", fingerprint.as_str(), "--chain", "main"],
+            "wallet is on regtest",
+        ),
+        (
+            ["--fingerprint", "00000001", "--chain", "regtest"],
+            "not 00000001",
+        ),
+    ] {
+        let out = signer(&refused).arg("getdescriptors").output().unwrap();
+        assert!(!out.status.success(), "{refused:?} must be refused");
+        assert!(out.stdout.is_empty(), "{refused:?} printed a reply");
+        // The node reports only the first line of standard error.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let first = stderr.lines().next().unwrap_or_default();
+        assert!(
+            first.contains(reason),
+            "first stderr line {first:?} of {stderr:?}"
+        );
+    }
+
+    let spend = frost_wallet_psbt(&group, 1, &[[0, 2], [1, 4]]);
+    let (destinations, consumed, fee) = exact_policy(&spend);
+    let send_signtx = |mut cmd: Command| {
+        let mut child = cmd
+            .args(["--timeout", "60", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // As the node writes it: one line with no newline at the end.
+        write!(
+            child.stdin.take().unwrap(),
+            "signtx {}",
+            keep_bitcoin::psbt::serialize_psbt_base64(&spend)
+        )
+        .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let signtx = || {
+        let mut cmd = signer(&[]);
+        cmd.args(node);
+        send_signtx(cmd)
+    };
+    let refused_first_line = |out: Output, reason: &str| {
+        assert!(!out.status.success(), "{reason}: must be refused");
+        assert!(out.stdout.is_empty(), "{reason}: a refusal printed a reply");
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let first = stderr.lines().next().unwrap_or_default();
+        assert!(
+            first.contains(reason),
+            "first stderr line {first:?} of {stderr:?}"
+        );
+    };
+
+    // Refused before any co-signer is asked: another chain, and a test-network
+    // wallet without --any-network, as its signatures spend mainnet coins too.
+    let mut on_main = signer(&[]);
+    on_main.args(["--fingerprint", &fingerprint, "--chain", "main"]);
+    refused_first_line(send_signtx(on_main), "wallet is on regtest");
+    let mut no_any_network = keep(&requester);
+    no_any_network.args(["signer", "--group", &npub, "--relay", &relay_url]);
+    no_any_network.args(node);
+    refused_first_line(send_signtx(no_any_network), "--any-network");
+
+    // The password from an owner-only file, with none in the environment.
+    let password_file = dir.path().join("password");
+    std::fs::write(&password_file, format!("{PASSWORD}\n")).unwrap();
+    let from_file = |mode: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&password_file, std::fs::Permissions::from_mode(mode)).unwrap();
+        let mut cmd = signer(&node);
+        cmd.env_remove("KEEP_PASSWORD")
+            .arg("--password-file")
+            .arg(&password_file)
+            .args(["getdescriptors", "--account", "0"]);
+        cmd.output().unwrap()
+    };
+    let read = from_file(0o600);
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    assert_eq!(json(read)["receive"][0], descriptors["receive"][0]);
+    refused_first_line(from_file(0o644), "chmod 600");
+
+    let co_signer = CoSigner::start(
+        &cosigner,
+        &npub,
+        &relay_url,
+        Some((&destinations, consumed, fee, consumed)),
+    );
+    let out = signtx();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reply = json(out);
+    let signed = keep_bitcoin::psbt::parse_psbt_base64(reply["psbt"].as_str().unwrap()).unwrap();
+    assert_eq!(signed_key_path_inputs(&signed), vec![0, 1]);
+    drop(co_signer);
+
+    let _co_signer = CoSigner::start(&cosigner, &npub, &relay_url, None);
+    refused_first_line(signtx(), "does not approve key-path spends");
 }

@@ -131,6 +131,11 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: WalletCommands,
     },
+    /// Act as a Bitcoin Knots or Core external signer (`-signer=`) for a FROST
+    /// group's stored wallet. Every signature needs co-signers on the relay,
+    /// whose key-spend policy or approver decides what is spent: nothing is
+    /// confirmed here, as the node runs this without a terminal.
+    Signer(Box<SignerArgs>),
     /// Inspect or initialize the keep CLI config file
     Config {
         #[command(subcommand)]
@@ -730,6 +735,58 @@ pub enum DuressClearAction {
     Cancel,
     /// Lift the freeze once the delay has elapsed.
     Execute,
+}
+
+#[derive(Args)]
+pub(crate) struct SignerArgs {
+    #[arg(short, long, help = "FROST group npub or hex")]
+    pub(crate) group: String,
+    #[arg(short, long)]
+    pub(crate) relay: Option<String>,
+    /// The share to sign with (default: the first one held)
+    #[arg(long)]
+    pub(crate) share: Option<u16>,
+    /// A file holding the vault password, readable by its owner alone. Without
+    /// it the password comes from KEEP_PASSWORD, which every notify script the
+    /// node runs inherits.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) password_file: Option<PathBuf>,
+    /// Seconds to wait for co-signers that support key-path spends. The node
+    /// holds its wallet lock while it waits, so other calls on that wallet
+    /// wait too.
+    #[arg(long, default_value = "60", value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub(crate) timeout: u64,
+    /// Sign with a test-network descriptor. The group's outputs are the same
+    /// scripts on mainnet, so the signatures spend them there too.
+    #[arg(long)]
+    pub(crate) any_network: bool,
+    /// Set by the node: the signer it chose
+    #[arg(long)]
+    pub(crate) fingerprint: Option<String>,
+    /// Set by the node: its chain (main, test, testnet4, signet, regtest)
+    #[arg(long)]
+    pub(crate) chain: Option<String>,
+    /// Set by the node: read `signtx <base64 PSBT>` from standard input
+    #[arg(long)]
+    pub(crate) stdin: bool,
+    #[command(subcommand)]
+    pub(crate) command: Option<SignerCommands>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum SignerCommands {
+    /// List this group as a signer
+    Enumerate,
+    /// Print the group's stored receive and change descriptors
+    Getdescriptors {
+        #[arg(long, default_value_t = 0)]
+        account: u32,
+    },
+    /// Refused: there is no display to show an address on
+    Displayaddress {
+        #[arg(long)]
+        desc: String,
+    },
 }
 
 #[derive(Subcommand)]

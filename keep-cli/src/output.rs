@@ -16,6 +16,16 @@ impl Output {
         }
     }
 
+    /// Prints nothing, for a command whose caller reads only the first line of
+    /// standard error, so the line it gets is the error. The lines go to a
+    /// buffer that is never flushed, which grows with them; fine for a command
+    /// that prints a few dozen.
+    pub fn quiet() -> Self {
+        Self {
+            term: Term::buffered_stderr(),
+        }
+    }
+
     pub fn success(&self, msg: &str) {
         let _ = self
             .term
