@@ -2,6 +2,8 @@
 
 Reproducible builds allow anyone to verify that a binary was built from a specific source commit.
 
+The Linux x86_64 release binaries (`keep`, `keep-desktop` and `keep-web`) are built this way. The macOS and Windows binaries are built natively on their own runners and are not reproducible.
+
 ## Requirements
 
 - Docker
@@ -11,9 +13,10 @@ Reproducible builds allow anyone to verify that a binary was built from a specif
 
 | Component | Version |
 |-----------|---------|
-| Rust | 1.85.0 |
-| Base Image | rust:1.85.0-slim-bookworm |
+| Rust | 1.89.0 |
+| Base Image | `rust:1.89.0-slim-bookworm`, pinned by digest in `Dockerfile.reproducible` |
 | Build Flags | `-C strip=symbols -C codegen-units=1` |
+| `SOURCE_DATE_EPOCH` | `0` unless passed as a build argument |
 
 ## Building
 
@@ -25,9 +28,20 @@ just build-reproducible
 docker build -f Dockerfile.reproducible -o type=local,dest=./dist .
 ```
 
-The binary will be output to `dist/keep`.
+The binaries are written to `dist/keep`, `dist/keep-desktop` and `dist/keep-web`.
 
 ## Verification
+
+### Verify a release
+
+Check out the release tag, build, and compare against the `SHA256SUMS` attached to the release. Release artifacts are renamed, so `dist/keep` corresponds to `keep-linux-x86_64`, `dist/keep-desktop` to `keep-desktop-linux-x86_64`, and `dist/keep-web` to `keep-web-linux-x86_64`.
+
+```bash
+git checkout vX.Y.Z
+docker build -f Dockerfile.reproducible -o type=local,dest=./dist .
+sha256sum dist/keep dist/keep-desktop dist/keep-web
+grep linux-x86_64 SHA256SUMS
+```
 
 ### Verify two builds match
 
@@ -35,33 +49,26 @@ The binary will be output to `dist/keep`.
 just verify-reproducible
 ```
 
-### Verify against expected hash
+### Verify against an expected hash
 
 ```bash
 just verify-sha <expected_sha256_hash>
 ```
 
-### Manual verification
-
-```bash
-docker build -f Dockerfile.reproducible -o type=local,dest=./dist .
-sha256sum dist/keep
-```
-
-## Release Hashes
-
-Expected hashes for official releases will be published in release notes.
+Both `just` recipes compare `dist/keep` only.
 
 ## Technical Details
 
 Reproducibility is achieved through:
 
-1. **Pinned Rust version** via `rust-toolchain.toml` and Docker image tag
-2. **Locked dependencies** via `Cargo.lock` and `--locked` flag
+1. **Pinned Rust version** via `rust-toolchain.toml` and the digest-pinned Docker base image
+2. **Locked dependencies** via `Cargo.lock` and `--locked`
 3. **Stripped symbols** removing non-deterministic debug info
 4. **Single codegen unit** ensuring consistent compilation order
-5. **Fixed SOURCE_DATE_EPOCH** for deterministic embedded timestamps
+5. **Fixed `SOURCE_DATE_EPOCH`** for deterministic embedded timestamps
+
+The Debian packages are built by `contrib/debian/Dockerfile`, whose compile stage mirrors `Dockerfile.reproducible` (same base image, flags and epoch 0), so the `keep` and `keep-web` binaries inside them are meant to be bit-identical to the published Linux binaries. Only the package metadata uses the tagged commit's time as `SOURCE_DATE_EPOCH`.
 
 ## CI Verification
 
-Every PR and push to main runs the reproducibility check, building twice and comparing hashes.
+Every push to `main` builds the image twice, the second time with `--no-cache`, and fails if `keep`, `keep-desktop` or `keep-web` differ between the two builds. A pull request builds it once, and only when it touches what the image is built from (the `release-inputs` job in `.github/workflows/ci.yml` lists the paths), so a pull request does not check reproducibility itself.

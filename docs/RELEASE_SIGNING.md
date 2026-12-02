@@ -16,6 +16,8 @@ repository, and the `Verify release signature` check reports NOT VERIFIED on
 every release. Do not expect a `SHA256SUMS.minisig` on current releases, and do
 not treat that check's green tick as evidence of anything until activation.
 
+Until then, a Keep release can be checked three ways. Its assets match the `SHA256SUMS` attached to it (`sha256sum --ignore-missing -c SHA256SUMS`). Its tag is GPG-signed by a maintainer, so `git verify-tag vX.Y.Z` checks the source commit once you hold that maintainer's public key from a source you trust. And the Linux x86_64 binaries can be rebuilt from that commit and compared, as [Reproducible Builds](./REPRODUCIBILITY.md) describes. Releases from v0.13.0 on carry no signature over `SHA256SUMS`, so the tag and the rebuild are what tie their binaries to the source. v0.12.2 and v0.12.3 also attach a maintainer GPG signature over the manifest (`SHA256SUMS.asc`) and the key that made it (`privkeyio-signing-key.asc`), checked with `gpg --verify SHA256SUMS.asc SHA256SUMS` once that key is imported.
+
 Once the group is established, releases will ship `release-signing.pub`
 alongside the binaries and the `SHA256SUMS` manifest, a threshold of maintainers
 will sign the manifest offline and upload `SHA256SUMS.minisig`, and the workflow

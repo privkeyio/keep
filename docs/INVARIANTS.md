@@ -117,19 +117,17 @@ that would have passed with the fix reverted.
 Two failure modes are worth knowing by name. A test can be vacuous because its
 setup never reaches the code under test, and it can be *masked* by a later fix:
 one clear-path test became meaningless when a bound was added elsewhere, because
-the bound rejected the staged input before the behaviour under test ran.
+the bound rejected the staged input before the behavior under test ran.
 
 ## Green CI is not correctness
 
 CI here has passed defective code repeatedly, including a change carrying two
-critical findings, and a test asserting the broken behaviour as correct.
+critical findings, and a test asserting the broken behavior as correct.
 
 Know what your signals do not cover:
 
-- macOS, Windows, Debian and reproducibility jobs do not run on pull requests.
-  A merge that is fully green as a PR can turn `main` red.
-- Draft pull requests skip instrumented tests entirely, so a draft's green
-  checks say nothing about the Android test suite.
+- The reproducible and Debian builds run on a pull request only when it touches what the release images are built from, and even then the reproducible build runs once. The two-build comparison runs only on pushes to `main`. A merge that is fully green as a PR can turn `main` red.
+- Draft pull requests skip the build, lint and platform jobs, and skip instrumented tests entirely, so a draft's green checks say nothing about the Android test suite.
 - keep-android cannot be compiled locally without the full cross-compile,
   because the generated bindings are not checked in.
 
