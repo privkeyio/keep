@@ -22,6 +22,24 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// hung startup surfaces a clear error instead of blocking the daemon forever.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Why the bunker thread did not hand over a running bunker.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartupError {
+    /// No report within the timeout. The thread may still be alive and
+    /// holding relay connections, so only a process restart reliably stops it.
+    TimedOut(String),
+    /// The thread reported a failure or ended without reporting; it is gone.
+    Failed(String),
+}
+
+impl std::fmt::Display for StartupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut(e) | Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
 /// Waits for the bunker thread's startup report. On timeout, flags `cancel`
 /// so the thread abandons startup at its next checkpoint, and drops the
 /// receiver so a late `deliver` fails and the thread exits instead of serving.
@@ -29,17 +47,19 @@ fn recv_startup<T>(
     rx: Receiver<Result<T, String>>,
     cancel: &AtomicBool,
     timeout: Duration,
-) -> Result<T, String> {
+) -> Result<T, StartupError> {
     match rx.recv_timeout(timeout) {
-        Ok(res) => res,
+        Ok(res) => res.map_err(StartupError::Failed),
         Err(RecvTimeoutError::Timeout) => {
             cancel.store(true, Ordering::SeqCst);
-            Err(format!(
+            Err(StartupError::TimedOut(format!(
                 "bunker did not start within {}s",
                 timeout.as_secs()
-            ))
+            )))
         }
-        Err(RecvTimeoutError::Disconnected) => Err("bunker thread terminated before start".into()),
+        Err(RecvTimeoutError::Disconnected) => Err(StartupError::Failed(
+            "bunker thread terminated before start".into(),
+        )),
     }
 }
 
@@ -483,7 +503,7 @@ pub fn spawn_network_frost(
     cfg: NetworkConfig,
     events: broadcast::Sender<Event>,
     approvals: Arc<StdMutex<HashMap<u64, Sender<bool>>>>,
-) -> Result<NetworkHandle, String> {
+) -> Result<NetworkHandle, StartupError> {
     // Zero-capacity: a send completes only if the caller actually receives it,
     // so a handle can never be accepted after the caller has timed out.
     let (info_tx, info_rx) = sync_channel::<Result<NetworkHandle, String>>(0);
@@ -676,7 +696,7 @@ pub fn spawn_single_key(
     approvals: Arc<StdMutex<HashMap<u64, Sender<bool>>>>,
     pin_dir: std::path::PathBuf,
     require_pinned: bool,
-) -> Result<BunkerInfo, String> {
+) -> Result<BunkerInfo, StartupError> {
     let (info_tx, info_rx) = sync_channel::<Result<BunkerInfo, String>>(0);
     let cancel = Arc::new(AtomicBool::new(false));
     let thread_cancel = cancel.clone();
@@ -784,7 +804,10 @@ mod tests {
             (thread_cancel.load(Ordering::SeqCst), deliver(&tx, 7))
         });
         let res = recv_startup(rx, &cancel, Duration::from_millis(20));
-        assert!(res.unwrap_err().contains("did not start"));
+        assert!(
+            matches!(res, Err(StartupError::TimedOut(ref e)) if e.contains("did not start")),
+            "{res:?}"
+        );
         let (saw_cancel, delivered) = worker.join().unwrap();
         assert!(saw_cancel, "the startup thread is told to stop");
         assert!(
@@ -800,6 +823,31 @@ mod tests {
         let worker = std::thread::spawn(move || deliver(&tx, 7));
         assert_eq!(recv_startup(rx, &cancel, Duration::from_secs(5)), Ok(7));
         assert!(worker.join().unwrap());
+        assert!(!cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_reported_startup_error_is_a_completed_failure() {
+        let (tx, rx) = sync_channel::<Result<u32, String>>(0);
+        let cancel = AtomicBool::new(false);
+        let worker = std::thread::spawn(move || tx.send(Err("probe rejected".into())).is_ok());
+        assert_eq!(
+            recv_startup(rx, &cancel, Duration::from_secs(5)),
+            Err(StartupError::Failed("probe rejected".into()))
+        );
+        assert!(worker.join().unwrap());
+        assert!(!cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_thread_that_ends_without_reporting_is_a_completed_failure() {
+        let (tx, rx) = sync_channel::<Result<u32, String>>(0);
+        drop(tx);
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(
+            recv_startup(rx, &cancel, Duration::from_secs(5)),
+            Err(StartupError::Failed(_))
+        ));
         assert!(!cancel.load(Ordering::SeqCst));
     }
 

@@ -503,12 +503,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         node = Some(handle.node);
                         handle.info
                     }
-                    // Serve the admin UI anyway: exiting here crash-loops the
-                    // service and hides the reason from the operator. A startup
-                    // thread that outlives the timeout is cancelled and cannot
-                    // hand over a node, so nothing signs and this stays
-                    // fail-closed; /api/health reports the failure.
-                    Err(e) => {
+                    // A timed-out startup thread may still be alive, so exit and
+                    // let the supervisor's restart tear it down and retry
+                    // (timeouts are usually transient).
+                    Err(bunker::StartupError::TimedOut(e)) => {
+                        return Err(format!("failed to start co-signer: {e}").into());
+                    }
+                    // A completed failure (e.g. a rejected certificate probe)
+                    // would only crash-loop and hide the reason, so serve the
+                    // admin UI anyway: nothing signs and /api/health reports it.
+                    Err(bunker::StartupError::Failed(e)) => {
                         tracing::error!(error = %e, "failed to start co-signer; serving the admin UI without it");
                         BunkerInfo::cosigner_failed(group_npub, e)
                     }
