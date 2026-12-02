@@ -6,6 +6,7 @@ export interface BunkerInfo {
   frost_relays: string[]
   group: string | null
   threshold: string | null
+  error: string | null
 }
 
 export interface Share {

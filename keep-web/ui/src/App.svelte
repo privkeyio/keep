@@ -605,7 +605,9 @@
         ? 'co-signer online'
         : bunker.mode === 'setup'
           ? 'setup'
-          : 'single-key'}
+          : bunker.mode === 'co-signer-failed'
+            ? 'co-signer offline'
+            : 'single-key'}
     </span>
   {/if}
 </header>
@@ -690,7 +692,21 @@
     </div>
   {/if}
 
-  {#if bunker && bunker.mode !== 'setup' && signerRetired}
+  {#if bunker && bunker.mode === 'co-signer-failed'}
+    <div class="panel disabled-banner" role="alert">
+      <div>
+        <strong>⚠ The co-signer could not start.</strong>
+        This node will <strong>not sign</strong> until it does.
+        <p class="muted">{bunker.error}</p>
+        <p>
+          If a relay's certificate no longer matches its pin, check that the relay
+          renewed its certificate, update the relay's entry in
+          <span class="token">cert-pins.json</span> in the vault directory, then
+          <strong>restart the service</strong>.
+        </p>
+      </div>
+    </div>
+  {:else if bunker && bunker.mode !== 'setup' && signerRetired}
     <div class="panel disabled-banner">
       <div>
         <strong>⚠ Co-signer retired.</strong>
@@ -721,6 +737,9 @@
           {:else}
             <span>Not signing yet. Import a share, then restart to begin.</span>
           {/if}
+        {:else if bunker.mode === 'co-signer-failed'}
+          <span class="dot warn"></span>
+          <span>Co-signer offline. It could not start, so this node is not signing.</span>
         {:else if signerRetired}
           <span class="dot warn"></span>
           <span>Active share deleted. <strong>Restart the service</strong> to finalize.</span>

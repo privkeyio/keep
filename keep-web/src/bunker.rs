@@ -612,6 +612,7 @@ pub fn spawn_network_frost(
                 frost_relays,
                 group: Some(cfg.group_npub),
                 threshold: Some(format!("{threshold}-of-{total}")),
+                error: None,
             };
             let _ = info_tx.send(Ok(NetworkHandle {
                 info,
@@ -699,6 +700,7 @@ pub fn spawn_single_key(
                 frost_relays: Vec::new(),
                 group: None,
                 threshold: None,
+                error: None,
             };
             let _ = info_tx.send(Ok(info));
 

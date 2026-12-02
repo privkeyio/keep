@@ -480,11 +480,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     key_spend_policy(|k| std::env::var(k).ok(), &group_pubkey)?;
                 let (key_spend, key_spend_window) =
                     active_only(standby, key_spend, key_spend_window);
-                let handle = bunker::spawn_network_frost(
+                match bunker::spawn_network_frost(
                     bunker::NetworkConfig {
                         share,
                         group_pubkey,
-                        group_npub,
+                        group_npub: group_npub.clone(),
                         frost_relays,
                         bunker_relays,
                         enabled: signing_enabled.clone(),
@@ -498,10 +498,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                     events.clone(),
                     approvals.clone(),
-                )
-                .map_err(|e| format!("failed to start co-signer: {e}"))?;
-                node = Some(handle.node);
-                handle.info
+                ) {
+                    Ok(handle) => {
+                        node = Some(handle.node);
+                        handle.info
+                    }
+                    // Serve the admin UI anyway: exiting here crash-loops the
+                    // service and hides the reason from the operator. Nothing
+                    // signs without the node, so this stays fail-closed.
+                    Err(e) => {
+                        tracing::error!(error = %e, "failed to start co-signer; serving the admin UI without it");
+                        BunkerInfo::cosigner_failed(group_npub, e)
+                    }
+                }
             }
             Err(_) => {
                 tracing::warn!(group = %group_npub, "group configured but no share present; setup mode");
