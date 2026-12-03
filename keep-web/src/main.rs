@@ -480,11 +480,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     key_spend_policy(|k| std::env::var(k).ok(), &group_pubkey)?;
                 let (key_spend, key_spend_window) =
                     active_only(standby, key_spend, key_spend_window);
-                let handle = bunker::spawn_network_frost(
+                match bunker::spawn_network_frost(
                     bunker::NetworkConfig {
                         share,
                         group_pubkey,
-                        group_npub,
+                        group_npub: group_npub.clone(),
                         frost_relays,
                         bunker_relays,
                         enabled: signing_enabled.clone(),
@@ -498,10 +498,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                     events.clone(),
                     approvals.clone(),
-                )
-                .map_err(|e| format!("failed to start co-signer: {e}"))?;
-                node = Some(handle.node);
-                handle.info
+                ) {
+                    Ok(handle) => {
+                        node = Some(handle.node);
+                        handle.info
+                    }
+                    // A timed-out startup thread may still be alive, so exit and
+                    // let the supervisor's restart tear it down and retry
+                    // (timeouts are usually transient).
+                    Err(bunker::StartupError::TimedOut(e)) => {
+                        return Err(format!("failed to start co-signer: {e}").into());
+                    }
+                    // A completed failure (e.g. a rejected certificate probe)
+                    // would only crash-loop and hide the reason, so serve the
+                    // admin UI anyway: nothing signs and /api/health reports it.
+                    Err(bunker::StartupError::Failed(e)) => {
+                        tracing::error!(error = %e, "failed to start co-signer; serving the admin UI without it");
+                        BunkerInfo::cosigner_failed(group_npub, e)
+                    }
+                }
             }
             Err(_) => {
                 tracing::warn!(group = %group_npub, "group configured but no share present; setup mode");

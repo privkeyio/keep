@@ -85,7 +85,7 @@ Unauthenticated:
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/health` | Liveness probe (for StartOS/Docker) |
+| GET | `/api/health` | Health status (for StartOS/Docker; do not restart on failure); 503 `co-signer-failed` when a share is loaded but the co-signer could not start |
 | GET | `/api/events` | WebSocket upgrade for real-time events (ticket-gated) |
 
 Requests and responses are JSON; keep-core errors map to standard HTTP status codes.

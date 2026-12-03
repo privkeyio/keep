@@ -91,11 +91,24 @@ pub struct BunkerInfo {
     pub group: Option<String>,
     /// Threshold as "t-of-n" (network mode only).
     pub threshold: Option<String>,
+    /// Why the co-signer did not start ("co-signer-failed" mode only).
+    pub error: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cosigner_failed_reports_its_error_and_signs_nothing() {
+        let info = BunkerInfo::cosigner_failed("npub1group".into(), "no relay".into());
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["mode"], "co-signer-failed");
+        assert_eq!(json["error"], "no relay");
+        assert_eq!(json["group"], "npub1group");
+        assert_eq!(json["url"], "", "no bunker URL to connect a client to");
+        assert_eq!(BunkerInfo::setup().error, None);
+    }
 
     #[test]
     fn ticket_is_single_use() {
@@ -404,6 +417,19 @@ impl BunkerInfo {
             frost_relays: Vec::new(),
             group: None,
             threshold: None,
+            error: None,
+        }
+    }
+
+    /// A share is loaded but the co-signer could not start, for example
+    /// because no relay passed the certificate probe. The admin UI is served
+    /// anyway so the operator can see why; nothing signs.
+    pub fn cosigner_failed(group_npub: String, error: String) -> Self {
+        Self {
+            mode: "co-signer-failed".into(),
+            group: Some(group_npub),
+            error: Some(error),
+            ..Self::setup()
         }
     }
 }

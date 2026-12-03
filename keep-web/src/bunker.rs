@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -22,15 +22,52 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// hung startup surfaces a clear error instead of blocking the daemon forever.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 
-fn recv_startup<T>(rx: Receiver<Result<T, String>>) -> Result<T, String> {
-    match rx.recv_timeout(STARTUP_TIMEOUT) {
-        Ok(res) => res,
-        Err(RecvTimeoutError::Timeout) => Err(format!(
-            "bunker did not start within {}s",
-            STARTUP_TIMEOUT.as_secs()
-        )),
-        Err(RecvTimeoutError::Disconnected) => Err("bunker thread terminated before start".into()),
+/// Why the bunker thread did not hand over a running bunker.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartupError {
+    /// No report within the timeout. The thread may still be alive and
+    /// holding relay connections, so only a process restart reliably stops it.
+    TimedOut(String),
+    /// The thread reported a failure or ended without reporting; it is gone.
+    Failed(String),
+}
+
+impl std::fmt::Display for StartupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut(e) | Self::Failed(e) => f.write_str(e),
+        }
     }
+}
+
+/// Waits for the bunker thread's startup report. On timeout, flags `cancel`
+/// so the thread abandons startup at its next checkpoint, and drops the
+/// receiver so a late `deliver` fails and the thread exits instead of serving.
+fn recv_startup<T>(
+    rx: Receiver<Result<T, String>>,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<T, StartupError> {
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res.map_err(StartupError::Failed),
+        Err(RecvTimeoutError::Timeout) => {
+            cancel.store(true, Ordering::SeqCst);
+            Err(StartupError::TimedOut(format!(
+                "bunker did not start within {}s",
+                timeout.as_secs()
+            )))
+        }
+        Err(RecvTimeoutError::Disconnected) => Err(StartupError::Failed(
+            "bunker thread terminated before start".into(),
+        )),
+    }
+}
+
+/// Hands the started bunker to the caller over a rendezvous channel. Returns
+/// false when the caller has given up (timed out and dropped the receiver);
+/// the thread must then shut down rather than start signing unobserved.
+fn deliver<T>(tx: &SyncSender<Result<T, String>>, value: T) -> bool {
+    tx.send(Ok(value)).is_ok()
 }
 
 /// Bridges the bunker's NIP-46 client callbacks onto the web event stream.
@@ -466,8 +503,12 @@ pub fn spawn_network_frost(
     cfg: NetworkConfig,
     events: broadcast::Sender<Event>,
     approvals: Arc<StdMutex<HashMap<u64, Sender<bool>>>>,
-) -> Result<NetworkHandle, String> {
-    let (info_tx, info_rx) = channel::<Result<NetworkHandle, String>>();
+) -> Result<NetworkHandle, StartupError> {
+    // Zero-capacity: a send completes only if the caller actually receives it,
+    // so a handle can never be accepted after the caller has timed out.
+    let (info_tx, info_rx) = sync_channel::<Result<NetworkHandle, String>>(0);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let thread_cancel = cancel.clone();
 
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Runtime::new() {
@@ -553,18 +594,19 @@ pub fn spawn_network_frost(
                 }
             });
 
+            if thread_cancel.load(Ordering::SeqCst) {
+                return;
+            }
             if let Err(e) = node.announce().await {
                 let _ = info_tx.send(Err(format!("announce: {e}")));
                 return;
             }
 
-            let node_for_run = node.clone();
-            tokio::spawn(async move {
-                if let Err(e) = node_for_run.run().await {
-                    tracing::error!(error = %e, "frost node exited");
-                }
-            });
+            if thread_cancel.load(Ordering::SeqCst) {
+                return;
+            }
 
+            let node_for_run = node.clone();
             let node_for_state = node.clone();
             let signer = NetworkFrostSigner::with_shared_node(cfg.group_pubkey, node);
             // Persisted (not freshly generated) so the bunker URL pubkey is
@@ -612,11 +654,27 @@ pub fn spawn_network_frost(
                 frost_relays,
                 group: Some(cfg.group_npub),
                 threshold: Some(format!("{threshold}-of-{total}")),
+                error: None,
             };
-            let _ = info_tx.send(Ok(NetworkHandle {
-                info,
-                node: node_for_state,
-            }));
+            // The node only starts serving once the caller holds its handle.
+            // Returning drops the runtime and with it every task spawned here.
+            // run() subscribes with a 300s lookback, so nothing sent to us
+            // since the announce is missed.
+            if !deliver(
+                &info_tx,
+                NetworkHandle {
+                    info,
+                    node: node_for_state,
+                },
+            ) {
+                tracing::warn!("co-signer startup abandoned by the caller; shutting down");
+                return;
+            }
+            tokio::spawn(async move {
+                if let Err(e) = node_for_run.run().await {
+                    tracing::error!(error = %e, "frost node exited");
+                }
+            });
 
             if let Err(e) = server.run().await {
                 tracing::error!(error = %e, "bunker exited");
@@ -624,7 +682,7 @@ pub fn spawn_network_frost(
         });
     });
 
-    recv_startup(info_rx)
+    recv_startup(info_rx, &cancel, STARTUP_TIMEOUT)
 }
 
 /// Spawns the single-key fallback bunker (no FROST group configured). The vault
@@ -638,8 +696,10 @@ pub fn spawn_single_key(
     approvals: Arc<StdMutex<HashMap<u64, Sender<bool>>>>,
     pin_dir: std::path::PathBuf,
     require_pinned: bool,
-) -> Result<BunkerInfo, String> {
-    let (info_tx, info_rx) = channel::<Result<BunkerInfo, String>>();
+) -> Result<BunkerInfo, StartupError> {
+    let (info_tx, info_rx) = sync_channel::<Result<BunkerInfo, String>>(0);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let thread_cancel = cancel.clone();
 
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Runtime::new() {
@@ -666,6 +726,9 @@ pub fn spawn_single_key(
                 approvals,
                 signing_enabled: None,
             });
+            if thread_cancel.load(Ordering::SeqCst) {
+                return;
+            }
             let mut server = match Server::new_with_config(
                 keyring,
                 None,
@@ -699,8 +762,12 @@ pub fn spawn_single_key(
                 frost_relays: Vec::new(),
                 group: None,
                 threshold: None,
+                error: None,
             };
-            let _ = info_tx.send(Ok(info));
+            if !deliver(&info_tx, info) {
+                tracing::warn!("bunker startup abandoned by the caller; shutting down");
+                return;
+            }
 
             if let Err(e) = server.run().await {
                 tracing::error!(error = %e, "bunker exited");
@@ -708,13 +775,81 @@ pub fn spawn_single_key(
         });
     });
 
-    recv_startup(info_rx)
+    recv_startup(info_rx, &cancel, STARTUP_TIMEOUT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use keep_frost_net::ProbeSkip;
+
+    #[test]
+    fn deliver_refuses_once_the_caller_is_gone() {
+        let (tx, rx) = sync_channel::<Result<u32, String>>(0);
+        drop(rx);
+        assert!(!deliver(&tx, 7), "no one holds the handle, so do not serve");
+    }
+
+    #[test]
+    fn late_startup_is_cancelled_and_not_delivered() {
+        let (tx, rx) = sync_channel::<Result<u32, String>>(0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = cancel.clone();
+        // Wait for the cancel instead of sleeping, so a slow runner cannot
+        // let the delivery land before the caller gives up.
+        let worker = std::thread::spawn(move || {
+            while !thread_cancel.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            (thread_cancel.load(Ordering::SeqCst), deliver(&tx, 7))
+        });
+        let res = recv_startup(rx, &cancel, Duration::from_millis(20));
+        assert!(
+            matches!(res, Err(StartupError::TimedOut(ref e)) if e.contains("did not start")),
+            "{res:?}"
+        );
+        let (saw_cancel, delivered) = worker.join().unwrap();
+        assert!(saw_cancel, "the startup thread is told to stop");
+        assert!(
+            !delivered,
+            "a late handle is refused, so nothing starts serving"
+        );
+    }
+
+    #[test]
+    fn timely_startup_is_delivered() {
+        let (tx, rx) = sync_channel::<Result<u32, String>>(0);
+        let cancel = AtomicBool::new(false);
+        let worker = std::thread::spawn(move || deliver(&tx, 7));
+        assert_eq!(recv_startup(rx, &cancel, Duration::from_secs(5)), Ok(7));
+        assert!(worker.join().unwrap());
+        assert!(!cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_reported_startup_error_is_a_completed_failure() {
+        let (tx, rx) = sync_channel::<Result<u32, String>>(0);
+        let cancel = AtomicBool::new(false);
+        let worker = std::thread::spawn(move || tx.send(Err("probe rejected".into())).is_ok());
+        assert_eq!(
+            recv_startup(rx, &cancel, Duration::from_secs(5)),
+            Err(StartupError::Failed("probe rejected".into()))
+        );
+        assert!(worker.join().unwrap());
+        assert!(!cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_thread_that_ends_without_reporting_is_a_completed_failure() {
+        let (tx, rx) = sync_channel::<Result<u32, String>>(0);
+        drop(tx);
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(
+            recv_startup(rx, &cancel, Duration::from_secs(5)),
+            Err(StartupError::Failed(_))
+        ));
+        assert!(!cancel.load(Ordering::SeqCst));
+    }
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()

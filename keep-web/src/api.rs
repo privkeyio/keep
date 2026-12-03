@@ -33,8 +33,19 @@ fn parse_group(npub: &str) -> Result<[u8; 32], (StatusCode, &'static str)> {
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid group npub"))
 }
 
-pub async fn health() -> &'static str {
-    "ok"
+/// Health status for StartOS/Docker (report-only: a supervisor should not
+/// restart on it). Unhealthy when a share is loaded but the co-signer failed
+/// to start, so a boot-time fault is not shown as running.
+pub async fn health(State(state): State<AppState>) -> (StatusCode, &'static str) {
+    health_status(&state.bunker)
+}
+
+fn health_status(bunker: &crate::state::BunkerInfo) -> (StatusCode, &'static str) {
+    if bunker.mode == "co-signer-failed" {
+        (StatusCode::SERVICE_UNAVAILABLE, "co-signer-failed")
+    } else {
+        (StatusCode::OK, "ok")
+    }
 }
 
 #[derive(Serialize)]
@@ -502,5 +513,23 @@ pub async fn resolve_approval(
             Err(_) => StatusCode::GONE,
         },
         None => StatusCode::NOT_FOUND,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::BunkerInfo;
+
+    #[test]
+    fn health_fails_only_when_the_cosigner_failed() {
+        assert_eq!(health_status(&BunkerInfo::setup()), (StatusCode::OK, "ok"));
+        assert_eq!(
+            health_status(&BunkerInfo::cosigner_failed(
+                "npub1g".into(),
+                "no relay".into()
+            )),
+            (StatusCode::SERVICE_UNAVAILABLE, "co-signer-failed")
+        );
     }
 }
