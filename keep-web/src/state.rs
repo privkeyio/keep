@@ -101,13 +101,16 @@ mod tests {
 
     #[test]
     fn cosigner_failed_reports_its_error_and_signs_nothing() {
-        let info = BunkerInfo::cosigner_failed("npub1group".into(), "no relay".into());
+        let info = BunkerInfo::cosigner_failed(Some("npub1group".into()), "no relay".into());
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["mode"], "co-signer-failed");
         assert_eq!(json["error"], "no relay");
         assert_eq!(json["group"], "npub1group");
         assert_eq!(json["url"], "", "no bunker URL to connect a client to");
         assert_eq!(BunkerInfo::setup().error, None);
+        let single = BunkerInfo::cosigner_failed(None, "refused".into());
+        assert_eq!(single.group, None);
+        assert_eq!(single.error.as_deref(), Some("refused"));
     }
 
     #[test]
@@ -421,13 +424,14 @@ impl BunkerInfo {
         }
     }
 
-    /// A share is loaded but the co-signer could not start, for example
+    /// A signing key is loaded but the co-signer could not start, for example
     /// because no relay passed the certificate probe. The admin UI is served
-    /// anyway so the operator can see why; nothing signs.
-    pub fn cosigner_failed(group_npub: String, error: String) -> Self {
+    /// anyway so the operator can see why; nothing signs. `group` is `None`
+    /// for a single-key bunker.
+    pub fn cosigner_failed(group: Option<String>, error: String) -> Self {
         Self {
             mode: "co-signer-failed".into(),
-            group: Some(group_npub),
+            group,
             error: Some(error),
             ..Self::setup()
         }

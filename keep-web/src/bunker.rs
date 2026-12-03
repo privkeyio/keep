@@ -366,10 +366,9 @@ pub struct NetworkConfig {
     /// the share was stored without it, so the caller can store it in the vault.
     pub learned_verifying_shares:
         tokio::sync::mpsc::UnboundedSender<(u16, std::collections::BTreeMap<u16, [u8; 33]>)>,
-    /// Vault directory that holds `cert-pins.json`.
-    pub pin_dir: std::path::PathBuf,
-    /// Refuse a relay that has no recorded pin, and refuse a non-`wss` relay.
-    pub require_pinned: bool,
+    /// The relay pins, shared with the admin API so an operator's reset is
+    /// the set the live handshake and the startup retry enforce.
+    pub pin_store: Arc<keep_frost_net::RelayPinStore>,
     /// Where and how much this node co-signs key-path spends for. The default
     /// refuses every one.
     pub key_spend: keep_frost_net::KeySpendPolicy,
@@ -396,6 +395,29 @@ struct RelayPins {
     rejected_hosts: Vec<String>,
 }
 
+/// The FROST relays then the bunker relays, each once, in order.
+pub fn merged_relays(frost_relays: &[String], bunker_relays: &[String]) -> Vec<String> {
+    let mut relays: Vec<String> = Vec::new();
+    for relay in frost_relays.iter().chain(bunker_relays) {
+        if !relays.contains(relay) {
+            relays.push(relay.clone());
+        }
+    }
+    relays
+}
+
+/// Open the relay pin store in `dir` once, for the co-signer and the admin
+/// API to share. A corrupt pin file is refused, which leaves the co-signer
+/// unable to start.
+pub fn open_pin_store(
+    dir: &std::path::Path,
+    require_pinned: bool,
+) -> Result<Arc<keep_frost_net::RelayPinStore>, String> {
+    keep_frost_net::RelayPinStore::open(dir, require_pinned)
+        .map(Arc::new)
+        .map_err(|e| format!("certificate pins: {e}"))
+}
+
 /// Probe every relay once, record a first-use pin, and return the handle the
 /// live handshake enforces. A relay that cannot be reached, or whose TLS
 /// handshake is refused, is skipped so one relay down at startup does not stop
@@ -405,19 +427,12 @@ struct RelayPins {
 /// relay while strict pinning is on, or no usable relay left in a set, refuses
 /// to start.
 async fn relay_pinning(
-    pin_dir: &std::path::Path,
-    require_pinned: bool,
+    store: Arc<keep_frost_net::RelayPinStore>,
     frost_relays: &[String],
     bunker_relays: &[String],
 ) -> Result<RelayPins, StartupError> {
-    let store = keep_frost_net::RelayPinStore::open(pin_dir, require_pinned)
-        .map_err(|e| StartupError::Failed(format!("certificate pins: {e}")))?;
-    let mut relays = frost_relays.to_vec();
-    for relay in bunker_relays {
-        if !relays.contains(relay) {
-            relays.push(relay.clone());
-        }
-    }
+    let require_pinned = store.require_pinned();
+    let relays = merged_relays(frost_relays, bunker_relays);
     let skipped = store
         .probe_skips(&relays, None)
         .await
@@ -544,13 +559,8 @@ pub fn spawn_network_frost(
                 frost_relays,
                 bunker_relays,
                 rejected_hosts,
-            } = match relay_pinning(
-                &cfg.pin_dir,
-                cfg.require_pinned,
-                &cfg.frost_relays,
-                &cfg.bunker_relays,
-            )
-            .await
+            } = match relay_pinning(cfg.pin_store.clone(), &cfg.frost_relays, &cfg.bunker_relays)
+                .await
             {
                 Ok(pins) => pins,
                 Err(e) => {
@@ -711,8 +721,7 @@ pub fn spawn_single_key(
     bunker_secret: String,
     events: broadcast::Sender<Event>,
     approvals: Arc<StdMutex<HashMap<u64, Sender<bool>>>>,
-    pin_dir: std::path::PathBuf,
-    require_pinned: bool,
+    pin_store: Arc<keep_frost_net::RelayPinStore>,
 ) -> Result<BunkerInfo, StartupError> {
     let (info_tx, info_rx) = sync_channel::<Result<BunkerInfo, StartupError>>(0);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -731,7 +740,7 @@ pub fn spawn_single_key(
                 pinning,
                 bunker_relays: relays,
                 ..
-            } = match relay_pinning(&pin_dir, require_pinned, &[], &relays).await {
+            } = match relay_pinning(pin_store, &[], &relays).await {
                 Ok(pins) => pins,
                 Err(e) => {
                     let _ = info_tx.send(Err(e));
@@ -799,6 +808,24 @@ pub fn spawn_single_key(
 mod tests {
     use super::*;
     use keep_frost_net::ProbeSkip;
+
+    #[test]
+    fn merged_relays_lists_each_relay_once_in_order() {
+        let s = |v: &[&str]| v.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            merged_relays(
+                &s(&["wss://a", "wss://b", "wss://a", "wss://a:444"]),
+                &s(&["wss://b", "wss://c", "wss://c/path", "wss://c"]),
+            ),
+            s(&[
+                "wss://a",
+                "wss://b",
+                "wss://a:444",
+                "wss://c",
+                "wss://c/path"
+            ])
+        );
+    }
 
     #[test]
     fn deliver_refuses_once_the_caller_is_gone() {
@@ -1107,12 +1134,16 @@ mod tests {
         );
     }
 
+    fn store(dir: &std::path::Path, strict: bool) -> Arc<keep_frost_net::RelayPinStore> {
+        open_pin_store(dir, strict).unwrap()
+    }
+
     #[tokio::test]
     async fn startup_pinning_skips_an_unreachable_relay() {
         let dir = tempfile::tempdir().unwrap();
         let frost = strings(&[DOWN, "ws://127.0.0.1:2"]);
         let bunker = strings(&["ws://127.0.0.1:3", DOWN]);
-        let pins = relay_pinning(dir.path(), false, &frost, &bunker)
+        let pins = relay_pinning(store(dir.path(), false), &frost, &bunker)
             .await
             .expect("one relay down does not stop startup");
         assert_eq!(pins.frost_relays, frost);
@@ -1125,8 +1156,7 @@ mod tests {
     async fn startup_pinning_still_refuses_when_every_relay_of_a_set_fails() {
         let dir = tempfile::tempdir().unwrap();
         let err = relay_pinning(
-            dir.path(),
-            false,
+            store(dir.path(), false),
             &strings(&[DOWN]),
             &strings(&["ws://127.0.0.1:3"]),
         )
@@ -1137,7 +1167,7 @@ mod tests {
             matches!(err, StartupError::Unreachable(ref e) if e.contains("no FROST relay passed")),
             "{err:?}"
         );
-        let err = relay_pinning(dir.path(), false, &[], &strings(&[DOWN, DOWN2]))
+        let err = relay_pinning(store(dir.path(), false), &[], &strings(&[DOWN, DOWN2]))
             .await
             .err()
             .expect("every bunker relay down refuses");
@@ -1148,18 +1178,14 @@ mod tests {
         assert!(!dir.path().join("cert-pins.json").exists());
     }
 
-    #[tokio::test]
-    async fn startup_pinning_still_refuses_a_corrupt_pin_file() {
+    #[test]
+    fn startup_pinning_still_refuses_a_corrupt_pin_file() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("cert-pins.json"), b"not json").unwrap();
-        let err = relay_pinning(dir.path(), false, &strings(&["ws://127.0.0.1:2"]), &[])
-            .await
+        let err = open_pin_store(dir.path(), false)
             .err()
             .expect("a corrupt pin file refuses");
-        assert!(
-            matches!(err, StartupError::Failed(ref e) if e.contains("certificate pin store")),
-            "{err:?}"
-        );
+        assert!(err.contains("certificate pin store"), "{err}");
         assert_eq!(
             std::fs::read(dir.path().join("cert-pins.json")).unwrap(),
             b"not json"
@@ -1169,10 +1195,14 @@ mod tests {
     #[tokio::test]
     async fn startup_pinning_still_refuses_cleartext_under_strict_pinning() {
         let dir = tempfile::tempdir().unwrap();
-        let err = relay_pinning(dir.path(), true, &[], &strings(&["ws://127.0.0.1:2"]))
-            .await
-            .err()
-            .expect("strict pinning refuses a cleartext relay");
+        let err = relay_pinning(
+            store(dir.path(), true),
+            &[],
+            &strings(&["ws://127.0.0.1:2"]),
+        )
+        .await
+        .err()
+        .expect("strict pinning refuses a cleartext relay");
         assert!(
             matches!(err, StartupError::Failed(ref e) if e.contains("non-wss")),
             "{err:?}"
