@@ -313,16 +313,16 @@ Coordinate signing across devices over nostr relays:
 keep frost network serve --group npub1... --relay wss://bucket.coracle.social
 
 # Device 1: Check online peers
-keep frost network peers --group npub1...
+keep frost network peers --group npub1... --relay wss://bucket.coracle.social
 
 # Device 1: Request signature
-keep frost network sign --group npub1... --message <hex>
+keep frost network sign --group npub1... --relay wss://bucket.coracle.social --message <hex>
 
 # Device 1: Sign nostr event
-keep frost network sign-event --group npub1... --kind 1 --content "Posted via FROST"
+keep frost network sign-event --group npub1... --relay wss://bucket.coracle.social --kind 1 --content "Posted via FROST"
 
 # Check which peers answer within a timeout
-keep frost network health-check --group npub1... --timeout 10
+keep frost network health-check --group npub1... --relay wss://bucket.coracle.social --timeout 10
 ```
 
 For an always-on co-signer with a web admin UI, run `keep-web`, packaged for Debian and for StartOS. See [`keep-web/README.md`](https://github.com/privkeyio/keep/blob/main/keep-web/README.md).
