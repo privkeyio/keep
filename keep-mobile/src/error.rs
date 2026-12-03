@@ -143,6 +143,11 @@ pub enum KeepMobileError {
     /// is not applied yet. `adopt_legacy_bunker_marks` applies it.
     #[error("The bunker changes from before accounts are not applied yet")]
     BunkerLegacyMarksPending,
+
+    /// The bunker changes from before accounts are stored but will not load,
+    /// which may pass. `reset_unreadable_legacy_marks` replaces them.
+    #[error("The bunker changes from before accounts cannot be read")]
+    BunkerLegacyMarksUnreadable,
 }
 
 impl From<keep_frost_net::FrostNetError> for KeepMobileError {
@@ -232,6 +237,10 @@ mod tests {
         assert_eq!(
             KeepMobileError::BunkerLegacyMarksPending.to_string(),
             "The bunker changes from before accounts are not applied yet"
+        );
+        assert_eq!(
+            KeepMobileError::BunkerLegacyMarksUnreadable.to_string(),
+            "The bunker changes from before accounts cannot be read"
         );
     }
 }
