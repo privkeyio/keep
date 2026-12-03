@@ -997,7 +997,7 @@
                   >none; strict pinning refuses it until you check the relay and trust its key</span
                 >
               {:else}
-                <span class="muted">none yet; pinned on first use</span>
+                <span class="muted">none; check the relay and trust its verified key</span>
               {/if}
             </div>
             {#if probe}

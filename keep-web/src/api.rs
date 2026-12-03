@@ -900,7 +900,7 @@ where
 {
     keep_frost_net::parse_spki_hash(confirmed)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let _change = pins.change_lock()?;
+    let change = pins.change_lock()?;
     let (relays, seen) = observe_host(pins, host, observe).await?;
     if let Some(differs) = seen.iter().find(|o| o.observed != confirmed) {
         return Err((
@@ -913,7 +913,13 @@ where
     }
     let store = pins.store()?.clone();
     let (h, hash) = (host.to_string(), confirmed.to_string());
-    let old = blocking(store, move |s| s.replace_pin(&h, &hash)).await?;
+    // The edit owns the change lock, so a client that disconnects mid-edit
+    // cannot free it for another change the edit would then overwrite.
+    let old = blocking(store, move |s| {
+        let _change = change;
+        s.replace_pin(&h, &hash)
+    })
+    .await?;
     Ok(pins.changed(
         "replaced",
         host,
