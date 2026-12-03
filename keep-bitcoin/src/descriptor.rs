@@ -333,6 +333,42 @@ fn parse_descriptor_body(descriptor: &str) -> Result<Descriptor<DescriptorPublic
         .map_err(|e| BitcoinError::Descriptor(format!("invalid descriptor: {e}")))
 }
 
+/// The master fingerprint a wallet puts in a PSBT for a taproot descriptor's
+/// internal key: its origin's fingerprint, or the key's own when it has none.
+pub fn key_path_fingerprint(descriptor: &str) -> Result<Fingerprint> {
+    match parse_descriptor_body(descriptor)? {
+        Descriptor::Tr(tr) => Ok(tr.internal_key().master_fingerprint()),
+        _ => Err(BitcoinError::Descriptor("not a taproot descriptor".into())),
+    }
+}
+
+/// The x-only key of a key-only taproot `tr(xpub/0/*)` descriptor, for a caller
+/// to check whose wallet it is. Refused for any other shape, a script tree in
+/// particular, since a leaf can hand its outputs to another key.
+pub fn key_only_taproot_xpub_key(descriptor: &str) -> Result<[u8; 33]> {
+    let Descriptor::Tr(tr) = parse_descriptor_body(descriptor)? else {
+        return Err(BitcoinError::Descriptor("not a taproot descriptor".into()));
+    };
+    if tr.tap_tree().is_some() {
+        return Err(BitcoinError::Descriptor(
+            "the descriptor has a script tree; only a key-only tr() descriptor is accepted".into(),
+        ));
+    }
+    let DescriptorPublicKey::XPub(x) = tr.internal_key() else {
+        return Err(BitcoinError::Descriptor(
+            "the descriptor's key is not a single extended key".into(),
+        ));
+    };
+    if x.derivation_path.as_ref() != [ChildNumber::from_normal_idx(0).expect("0 is normal")]
+        || x.wildcard != miniscript::descriptor::Wildcard::Unhardened
+    {
+        return Err(BitcoinError::Descriptor(
+            "the descriptor must end in /0/*, the receive branch".into(),
+        ));
+    }
+    Ok(x.xkey.public_key.serialize())
+}
+
 fn canonicalize_descriptor(body: &str) -> Result<(String, String)> {
     let parsed = parse_descriptor_body(body)?;
     let canonical = parsed.to_string();
@@ -921,5 +957,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    const KEY_PATH_TPUB: &str = "tpubD6NzVbkrYhZ4WQHLqSV4jKSeq7vFdshVWVsHhCZ51JStmE4yj8veR68634WARc4gUc1KVXCH645dzT5JSRZBaKBA7ZyQaToouuHWLqTVpU1";
+
+    #[test]
+    fn key_path_fingerprint_is_the_origin_fingerprint() {
+        let desc = format!("tr([8a183747/86'/1'/0']{KEY_PATH_TPUB}/0/*)");
+        assert_eq!(key_path_fingerprint(&desc).unwrap().to_string(), "8a183747");
+        let bare = format!("tr([8a183747]{KEY_PATH_TPUB}/0/*)");
+        assert_eq!(key_path_fingerprint(&bare).unwrap().to_string(), "8a183747");
+    }
+
+    #[test]
+    fn key_path_fingerprint_without_an_origin_is_the_keys_own() {
+        let own = Xpub::from_str(KEY_PATH_TPUB).unwrap().fingerprint();
+        let desc = format!("tr({KEY_PATH_TPUB}/0/*)");
+        assert_eq!(key_path_fingerprint(&desc).unwrap(), own);
+    }
+
+    #[test]
+    fn key_path_fingerprint_refuses_a_non_taproot_descriptor() {
+        let desc = format!("wpkh([8a183747]{KEY_PATH_TPUB}/0/*)");
+        assert!(key_path_fingerprint(&desc).is_err());
     }
 }

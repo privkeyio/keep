@@ -26,6 +26,97 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// The key-spend policy a node serves: its own on the active node, and the
+/// refusal on a standby, whose daily total would otherwise be a second one
+/// for the same share.
+fn active_only(
+    standby: bool,
+    policy: keep_frost_net::KeySpendPolicy,
+    window: keep_frost_net::KeySpendWindow,
+) -> (
+    keep_frost_net::KeySpendPolicy,
+    keep_frost_net::KeySpendWindow,
+) {
+    if !standby {
+        return (policy, window);
+    }
+    if !policy.refuses_everything() {
+        tracing::warn!(
+            "KEEP_FROST_KEY_SPEND_* is ignored on a standby; only the active node co-signs \
+             key-path spends"
+        );
+    }
+    (
+        keep_frost_net::KeySpendPolicy::default(),
+        keep_frost_net::KeySpendWindow::daily(0),
+    )
+}
+
+/// Where and how much this co-signer approves key-path spends of the group's
+/// taproot outputs for, from `KEEP_FROST_KEY_SPEND_TO` (comma-separated
+/// addresses), `KEEP_FROST_KEY_SPEND_MAX_SATS`, `KEEP_FROST_KEY_SPEND_MAX_FEE_SATS`
+/// and `KEEP_FROST_KEY_SPEND_MAX_DAILY_SATS`, all four set together or none for
+/// the default that refuses every spend, plus `KEEP_FROST_KEY_SPEND_CHANGE_DESCRIPTOR`,
+/// the wallet's external descriptor, for change to its own branch to need no
+/// listed address. The descriptor must be `group_pubkey`'s own.
+fn key_spend_policy(
+    var: impl Fn(&str) -> Option<String>,
+    group_pubkey: &[u8; 32],
+) -> Result<
+    (
+        keep_frost_net::KeySpendPolicy,
+        keep_frost_net::KeySpendWindow,
+    ),
+    String,
+> {
+    let set = |key: &str| {
+        var(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let sats = |key: &str| {
+        set(key)
+            .map(|v| {
+                v.parse::<u64>()
+                    .map_err(|_| format!("{key} must be a whole number of sats, not {v:?}"))
+            })
+            .transpose()
+    };
+    let to: Vec<String> = set("KEEP_FROST_KEY_SPEND_TO")
+        .map(|v| {
+            v.split(',')
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let max = sats("KEEP_FROST_KEY_SPEND_MAX_SATS")?;
+    let max_fee = sats("KEEP_FROST_KEY_SPEND_MAX_FEE_SATS")?;
+    let max_daily = sats("KEEP_FROST_KEY_SPEND_MAX_DAILY_SATS")?;
+    let change = set("KEEP_FROST_KEY_SPEND_CHANGE_DESCRIPTOR");
+    use keep_frost_net::KeySpendConfigError as E;
+    keep_frost_net::KeySpendPolicy::from_config(
+        &to,
+        max,
+        max_fee,
+        max_daily,
+        change.as_deref(),
+        group_pubkey,
+    )
+    .map_err(|e| match e {
+        E::Zero => "a zero KEEP_FROST_KEY_SPEND_MAX_SATS, _MAX_FEE_SATS or _MAX_DAILY_SATS \
+                    refuses every key-path spend; unset them all for that, or give bounds \
+                    to spend within"
+            .into(),
+        E::Partial => "KEEP_FROST_KEY_SPEND_TO, _MAX_SATS, _MAX_FEE_SATS and _MAX_DAILY_SATS \
+                       go together, and _CHANGE_DESCRIPTOR needs them; with any one missing \
+                       every key-path spend is refused, so unset them all to mean that"
+            .into(),
+        E::Destination(e) => format!("KEEP_FROST_KEY_SPEND_TO: {e}"),
+        E::ChangeDescriptor(e) => format!("KEEP_FROST_KEY_SPEND_CHANGE_DESCRIPTOR: {e}"),
+    })
+}
+
 /// Reads a secret from `{key}_FILE` (preferred) or the `{key}` env var. A file
 /// keeps the secret off the process environment (which leaks via /proc,
 /// container inspection, and crash dumps). Warns if the file is group/world
@@ -301,6 +392,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    // A standby holds the same share as the active node but its own daily
+    // total, so it co-signing key-path spends would let a member spend each
+    // node's total in turn. Only the active node approves them.
+    let standby = state_relay.is_some() && env_or("KEEP_STATE_ROLE", "active") != "active";
 
     // First-run provisioning: create the vault if this is a fresh install
     // (e.g. first StartOS boot) rather than crashing.
@@ -381,6 +476,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     frost_relays
                 };
+                let (key_spend, key_spend_window) =
+                    key_spend_policy(|k| std::env::var(k).ok(), &group_pubkey)?;
+                let (key_spend, key_spend_window) =
+                    active_only(standby, key_spend, key_spend_window);
                 let handle = bunker::spawn_network_frost(
                     bunker::NetworkConfig {
                         share,
@@ -394,6 +493,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         learned_verifying_shares: learned_tx,
                         pin_dir: vault_path.clone(),
                         require_pinned: keep_frost_net::env_requests_strict_pinning(),
+                        key_spend,
+                        key_spend_window,
                     },
                     events.clone(),
                     approvals.clone(),
@@ -598,6 +699,137 @@ mod tests {
     use super::*;
     use keep_core::Keep;
     use tempfile::tempdir;
+
+    fn policy_from(
+        vars: &[(&str, &str)],
+    ) -> Result<
+        (
+            keep_frost_net::KeySpendPolicy,
+            keep_frost_net::KeySpendWindow,
+        ),
+        String,
+    > {
+        policy_for(vars, &group_xpub().1)
+    }
+
+    fn policy_for(
+        vars: &[(&str, &str)],
+        group: &[u8; 32],
+    ) -> Result<
+        (
+            keep_frost_net::KeySpendPolicy,
+            keep_frost_net::KeySpendWindow,
+        ),
+        String,
+    > {
+        key_spend_policy(
+            |k| {
+                vars.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| v.to_string())
+            },
+            group,
+        )
+    }
+
+    /// A group's xpub and its x-only key, from a fixed seed.
+    fn group_xpub() -> (bitcoin::bip32::Xpub, [u8; 32]) {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let xpub = (0u8..)
+            .map(|seed| {
+                let xpriv =
+                    bitcoin::bip32::Xpriv::new_master(bitcoin::NetworkKind::Test, &[seed; 32])
+                        .unwrap();
+                bitcoin::bip32::Xpub::from_priv(&secp, &xpriv)
+            })
+            .find(|xpub| xpub.public_key.serialize()[0] == 0x02)
+            .unwrap();
+        let key = xpub.public_key.x_only_public_key().0.serialize();
+        (xpub, key)
+    }
+
+    const TO: &str = "bcrt1pastjh95xrvkyrtwhhpnhpgnlul99um0dc3phhx06fucd8v5k63rqlc09pr";
+
+    #[test]
+    fn key_spend_policy_takes_the_groups_change_descriptor() {
+        let (xpub, group) = group_xpub();
+        let descriptor = format!("tr({xpub}/0/*)");
+        let all = [
+            ("KEEP_FROST_KEY_SPEND_TO", TO),
+            ("KEEP_FROST_KEY_SPEND_MAX_SATS", "100000"),
+            ("KEEP_FROST_KEY_SPEND_MAX_FEE_SATS", "1000"),
+            ("KEEP_FROST_KEY_SPEND_MAX_DAILY_SATS", "500000"),
+            ("KEEP_FROST_KEY_SPEND_CHANGE_DESCRIPTOR", &descriptor[..]),
+        ];
+        assert!(!policy_for(&all, &group).unwrap().0.refuses_everything());
+        let err = policy_for(&all, &[3u8; 32]).map(|_| ()).unwrap_err();
+        assert!(
+            err.starts_with("KEEP_FROST_KEY_SPEND_CHANGE_DESCRIPTOR:") && err.contains("group"),
+            "{err}"
+        );
+        let alone = [("KEEP_FROST_KEY_SPEND_CHANGE_DESCRIPTOR", &descriptor[..])];
+        let err = policy_for(&alone, &group).map(|_| ()).unwrap_err();
+        assert!(err.contains("go together"), "{err}");
+    }
+
+    #[test]
+    fn only_the_active_node_serves_a_key_spend_policy() {
+        let all = [
+            ("KEEP_FROST_KEY_SPEND_TO", TO),
+            ("KEEP_FROST_KEY_SPEND_MAX_SATS", "100000"),
+            ("KEEP_FROST_KEY_SPEND_MAX_FEE_SATS", "1000"),
+            ("KEEP_FROST_KEY_SPEND_MAX_DAILY_SATS", "500000"),
+        ];
+        let (policy, window) = policy_from(&all).unwrap();
+        assert!(!active_only(false, policy, window).0.refuses_everything());
+        let (policy, window) = policy_from(&all).unwrap();
+        assert!(active_only(true, policy, window).0.refuses_everything());
+    }
+
+    #[test]
+    fn key_spend_policy_defaults_to_refusing() {
+        assert!(policy_from(&[]).unwrap().0.refuses_everything());
+        let blank = [
+            ("KEEP_FROST_KEY_SPEND_TO", " "),
+            ("KEEP_FROST_KEY_SPEND_MAX_SATS", ""),
+        ];
+        assert!(policy_from(&blank).unwrap().0.refuses_everything());
+    }
+
+    #[test]
+    fn key_spend_policy_takes_all_four_together() {
+        let all = [
+            ("KEEP_FROST_KEY_SPEND_TO", &format!("{TO}, {TO}")[..]),
+            ("KEEP_FROST_KEY_SPEND_MAX_SATS", "100000"),
+            ("KEEP_FROST_KEY_SPEND_MAX_FEE_SATS", "1000"),
+            ("KEEP_FROST_KEY_SPEND_MAX_DAILY_SATS", "500000"),
+        ];
+        assert!(!policy_from(&all).unwrap().0.refuses_everything());
+        for missing in 0..all.len() {
+            let mut partial = all.to_vec();
+            partial.remove(missing);
+            let err = policy_from(&partial).unwrap_err();
+            assert!(err.contains("go together"), "{err}");
+        }
+    }
+
+    #[test]
+    fn key_spend_policy_refuses_zero_and_bad_values() {
+        let with = |key: &'static str, value: &'static str| {
+            let mut vars = vec![
+                ("KEEP_FROST_KEY_SPEND_TO", TO),
+                ("KEEP_FROST_KEY_SPEND_MAX_SATS", "100000"),
+                ("KEEP_FROST_KEY_SPEND_MAX_FEE_SATS", "1000"),
+                ("KEEP_FROST_KEY_SPEND_MAX_DAILY_SATS", "500000"),
+            ];
+            vars.retain(|(k, _)| *k != key);
+            vars.push((key, value));
+            policy_from(&vars).map(|_| ()).unwrap_err()
+        };
+        assert!(with("KEEP_FROST_KEY_SPEND_MAX_FEE_SATS", "0").contains("zero"));
+        assert!(with("KEEP_FROST_KEY_SPEND_MAX_DAILY_SATS", "-1").contains("whole number"));
+        assert!(with("KEEP_FROST_KEY_SPEND_TO", "not-an-address").contains("not an address"));
+    }
 
     #[tokio::test]
     async fn every_response_carries_the_security_headers() {

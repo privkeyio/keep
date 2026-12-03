@@ -57,8 +57,13 @@ fn init_logging() {
     // secret among them, at debug and trace, and a RUST_LOG directive for any
     // of its modules would override a cap on its crates: the worker logs at
     // warn, whatever RUST_LOG says.
+    // The signer's standard error goes into the node's RPC errors and debug.log,
+    // and the node reports only its first line, which has to be the error; a
+    // RUST_LOG inherited from the node does not apply to it.
     let filter = if std::env::args_os().any(|a| a == "inject-worker") {
         EnvFilter::new("warn")
+    } else if std::env::args_os().any(|a| a == "signer") {
+        EnvFilter::new("off")
     } else {
         EnvFilter::from_default_env().add_directive(
             "nostr_relay_pool=warn"
@@ -260,6 +265,12 @@ fn run(out: &Output) -> Result<()> {
             )
         }
         Commands::Wallet { command } => dispatch_wallet(out, &path, &cfg, command),
+        Commands::Signer(args) => {
+            let relay = args.relay.as_deref().unwrap_or_else(|| cfg.default_relay());
+            // The node shows only the first line of standard error, which has
+            // to be the error main prints.
+            commands::signer::cmd_signer(&Output::quiet(), &path, &args, relay)
+        }
         Commands::Audit { command } => dispatch_audit(out, &path, command, hidden),
         Commands::Frost { command } => dispatch_frost(out, &path, &cfg, command),
         Commands::Bitcoin { command } => dispatch_bitcoin(out, &path, command),
@@ -464,6 +475,7 @@ fn dispatch_frost_network(
             key_spend_max_sats,
             key_spend_max_fee_sats,
             key_spend_max_daily_sats,
+            key_spend_change_descriptor,
             attestation_config,
             insecure_no_attestation,
             oprf_share_file,
@@ -490,6 +502,7 @@ fn dispatch_frost_network(
                 key_spend_max_sats,
                 key_spend_max_fee_sats,
                 key_spend_max_daily_sats,
+                key_spend_change_descriptor.as_deref(),
                 attestation_config.as_deref(),
                 insecure_no_attestation,
                 oprf_share_file.as_deref(),

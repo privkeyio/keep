@@ -31,6 +31,103 @@ pub struct KeySpendPolicy {
     allowed_destinations: Vec<ScriptBuf>,
     max_consumed: Amount,
     max_fee: Amount,
+    /// The group wallet's change scripts, the first
+    /// [`keep_bitcoin::CHANGE_INDEX_LIMIT`] of its change branch, which an
+    /// output may pay back to without being listed. Empty, every output must
+    /// pay an allowed destination.
+    change_scripts: std::collections::BTreeSet<ScriptBuf>,
+}
+
+/// Why operator-supplied key-spend settings do not make a policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySpendConfigError {
+    /// Some of the destinations and the three caps are given and some are not.
+    Partial,
+    /// A cap is zero, which would refuse every spend.
+    Zero,
+    /// A destination is not an address.
+    Destination(String),
+    /// The change descriptor does not derive a change script.
+    ChangeDescriptor(String),
+}
+
+impl KeySpendPolicy {
+    /// The policy and its rolling daily window from an operator's settings:
+    /// destinations, a per-spend cap, a fee cap and a daily total, all given
+    /// together, and optionally the wallet descriptor whose change is
+    /// recognized. With none of them given, the default that refuses every
+    /// spend. Callers word the errors with their own flag or variable names.
+    pub fn from_config(
+        destinations: &[String],
+        max_sats: Option<u64>,
+        max_fee_sats: Option<u64>,
+        max_daily_sats: Option<u64>,
+        change_descriptor: Option<&str>,
+        group_pubkey: &[u8; 32],
+    ) -> Result<(Self, crate::KeySpendWindow), KeySpendConfigError> {
+        match (
+            destinations.is_empty(),
+            max_sats,
+            max_fee_sats,
+            max_daily_sats,
+            change_descriptor,
+        ) {
+            (true, None, None, None, None) => {
+                Ok((Self::default(), crate::KeySpendWindow::daily(0)))
+            }
+            (false, Some(0), _, _, _) | (false, _, Some(0), _, _) | (false, _, _, Some(0), _) => {
+                Err(KeySpendConfigError::Zero)
+            }
+            (false, Some(max), Some(max_fee), Some(max_daily), change) => {
+                let mut policy = Self::from_addresses(destinations, max, max_fee)
+                    .map_err(KeySpendConfigError::Destination)?;
+                if let Some(descriptor) = change {
+                    policy = policy
+                        .with_change_descriptor(descriptor, group_pubkey)
+                        .map_err(KeySpendConfigError::ChangeDescriptor)?;
+                }
+                Ok((policy, crate::KeySpendWindow::daily(max_daily)))
+            }
+            _ => Err(KeySpendConfigError::Partial),
+        }
+    }
+
+    /// Also approve outputs paying the change branch (`/1/*`) of `descriptor`,
+    /// the group wallet's external (`/0/*`) descriptor, so a wallet that takes
+    /// a fresh change address for every spend needs no address listed for it.
+    /// An output is change when its script is one of the first
+    /// [`keep_bitcoin::CHANGE_INDEX_LIMIT`] scripts of that branch, derived
+    /// here once, so a request costs a lookup and its key origins are never
+    /// trusted. Change past the limit is refused rather than exempted, so a
+    /// spend cannot move the balance to an index no wallet scans.
+    ///
+    /// Change escapes the caps and the daily total, so the descriptor must be
+    /// this group's own: key-only, with `group_pubkey` as its extended key, and
+    /// with a `/0/*` receive branch to take the change branch from. A script
+    /// tree is refused, since a leaf could hand "change" to another key. Only
+    /// scripts are compared, which are the same on every network, so the
+    /// network passed to derive them carries no meaning.
+    pub fn with_change_descriptor(
+        mut self,
+        descriptor: &str,
+        group_pubkey: &[u8; 32],
+    ) -> Result<Self, String> {
+        let key =
+            keep_bitcoin::key_only_taproot_xpub_key(descriptor).map_err(|e| format!("{e}"))?;
+        // The group's wallet lifts its x-only key to the even point.
+        if key[0] != 0x02 || key[1..] != group_pubkey[..] {
+            return Err("the descriptor's key is not this group's key".into());
+        }
+        let mut change_scripts = std::collections::BTreeSet::new();
+        for i in 0..keep_bitcoin::CHANGE_INDEX_LIMIT {
+            let script =
+                keep_bitcoin::change_script_at_index(descriptor, bitcoin::Network::Bitcoin, i)
+                    .map_err(|e| format!("{e}"))?;
+            change_scripts.insert(script);
+        }
+        self.change_scripts = change_scripts;
+        Ok(self)
+    }
 }
 
 /// What an approved spend moves: what the inputs supply and what the outputs
@@ -40,8 +137,13 @@ pub struct KeySpendPolicy {
 pub struct Approved {
     /// Everything the inputs supply, the outputs plus the fee.
     pub consumed: Amount,
+    /// What leaves the group: everything consumed but the recognized change.
+    /// The caps and the daily total bound this.
+    pub leaving: Amount,
     /// What the outputs pay to allowed destinations.
     pub paid: Amount,
+    /// What the outputs pay back to the group's own change branch.
+    pub change: Amount,
     /// What is left for miners, the quantity `max_fee` bounds.
     pub fee: Amount,
     /// The unsigned transaction this spend signs an input of.
@@ -94,6 +196,7 @@ impl KeySpendPolicy {
             allowed_destinations,
             max_consumed,
             max_fee,
+            change_scripts: std::collections::BTreeSet::new(),
         }
     }
 
@@ -152,13 +255,21 @@ impl KeySpendPolicy {
             "a key-path spend without its PSBT payload cannot be checked".to_owned()
         })?;
         let spend = CommittedSpend::from_payload(payload)?;
+        let mut change = Amount::ZERO;
         for (i, out) in spend.outputs.iter().enumerate() {
-            if !self.allowed_destinations.contains(&out.script_pubkey) {
-                return Err(format!(
-                    "output {i} pays {}, which is not an allowed destination",
-                    out.script_pubkey
-                ));
+            if self.allowed_destinations.contains(&out.script_pubkey) {
+                continue;
             }
+            if self.change_scripts.contains(&out.script_pubkey) {
+                change = change
+                    .checked_add(out.value)
+                    .ok_or_else(|| "the change total overflows".to_owned())?;
+                continue;
+            }
+            return Err(format!(
+                "output {i} pays {}, which is not an allowed destination or the group's change",
+                out.script_pubkey
+            ));
         }
         let CommittedSpend {
             consumed,
@@ -167,15 +278,25 @@ impl KeySpendPolicy {
             txid,
             ..
         } = spend;
+        // Change is part of what the outputs pay, which the inputs cover, so
+        // these cannot underflow, but a hostile payload is not trusted to that.
+        let leaving = consumed
+            .checked_sub(change)
+            .ok_or_else(|| "the change exceeds what the inputs supply".to_owned())?;
+        let paid = paid
+            .checked_sub(change)
+            .ok_or_else(|| "the change exceeds what the outputs pay".to_owned())?;
 
         // Satoshis, not `Amount`'s BTC rendering, so these read in the unit the
         // operator configured on the command line.
-        if consumed > self.max_consumed {
+        if leaving > self.max_consumed {
             return Err(format!(
-                "the spend consumes {} sats ({} sats to destinations, {} sats in fees), over the {} sats cap",
+                "the spend consumes {} sats and sends {} sats out of the group ({} sats to destinations, {} sats in fees, {} sats back as change), over the {} sats cap",
                 consumed.to_sat(),
+                leaving.to_sat(),
                 paid.to_sat(),
                 fee.to_sat(),
+                change.to_sat(),
                 self.max_consumed.to_sat()
             ));
         }
@@ -190,7 +311,9 @@ impl KeySpendPolicy {
         }
         Ok(Approved {
             consumed,
+            leaving,
             paid,
+            change,
             fee,
             txid,
         })
@@ -349,6 +472,194 @@ mod tests {
         .unwrap()
     }
 
+    /// An xpub whose key is even, as a group wallet's is, from a fixed seed.
+    fn wallet_xpub() -> bitcoin::bip32::Xpub {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        (0u8..)
+            .map(|seed| {
+                let xpriv =
+                    bitcoin::bip32::Xpriv::new_master(bitcoin::NetworkKind::Test, &[seed; 32])
+                        .unwrap();
+                bitcoin::bip32::Xpub::from_priv(&secp, &xpriv)
+            })
+            .find(|xpub| xpub.public_key.serialize()[0] == 0x02)
+            .unwrap()
+    }
+
+    /// The x-only key of the group the test wallet belongs to.
+    fn group() -> [u8; 32] {
+        wallet_xpub().public_key.x_only_public_key().0.serialize()
+    }
+
+    /// A group wallet's external descriptor, `tr(tpub/0/*)`, from a fixed seed.
+    fn wallet_descriptor() -> String {
+        format!("tr({}/0/*)", wallet_xpub())
+    }
+
+    fn change_script(index: u32) -> ScriptBuf {
+        keep_bitcoin::change_script_at_index(&wallet_descriptor(), bitcoin::Network::Testnet, index)
+            .unwrap()
+    }
+
+    fn change_policy() -> KeySpendPolicy {
+        policy()
+            .with_change_descriptor(&wallet_descriptor(), &group())
+            .unwrap()
+    }
+
+    #[test]
+    fn change_paid_to_the_wallets_own_branch_is_approved_and_not_capped() {
+        // 1 000 000 sats in: 60 000 to a destination, 1 000 in fees and the
+        // rest back as change. Only 61 000 leaves, inside the 100 000 cap.
+        let p = payload_spending(1_000_000, &[(spk(1), 60_000), (change_script(3), 939_000)]);
+        let approved = change_policy().approve(Some(&p)).unwrap();
+        assert_eq!(approved.leaving, Amount::from_sat(61_000));
+        assert_eq!(approved.change, Amount::from_sat(939_000));
+        assert_eq!(approved.paid, Amount::from_sat(60_000));
+        assert_eq!(approved.consumed, Amount::from_sat(1_000_000));
+
+        // The last index the limit allows is change too, and a spend paying
+        // only change moves nothing out but its fee.
+        let last = keep_bitcoin::CHANGE_INDEX_LIMIT - 1;
+        let p = payload_spending(1_000_000, &[(change_script(last), 999_000)]);
+        let approved = change_policy().approve(Some(&p)).unwrap();
+        assert_eq!(approved.leaving, Amount::from_sat(1_000));
+    }
+
+    #[test]
+    fn only_the_groups_own_change_within_the_limit_is_change() {
+        let refused = |change: ScriptBuf| {
+            let p = payload_spending(1_000_000, &[(spk(1), 60_000), (change, 939_000)]);
+            let err = change_policy().approve(Some(&p)).unwrap_err();
+            assert!(err.contains("not an allowed destination"), "{err}");
+        };
+        // Past the index a wallet scans, where the balance would vanish from view.
+        refused(change_script(keep_bitcoin::CHANGE_INDEX_LIMIT));
+        refused(change_script(2_000_000_000));
+        // A stranger's script.
+        refused(spk(8));
+        // The receive branch.
+        refused(
+            keep_bitcoin::descriptor_address_at_index(
+                &wallet_descriptor(),
+                bitcoin::Network::Testnet,
+                3,
+            )
+            .unwrap()
+            .script_pubkey(),
+        );
+        // Without a change descriptor, change must be listed like any output.
+        let p = payload_spending(1_000_000, &[(spk(1), 60_000), (change_script(3), 939_000)]);
+        assert!(policy().approve(Some(&p)).is_err());
+    }
+
+    #[test]
+    fn a_change_descriptor_must_be_the_groups_key_only_wallet() {
+        let refused = |descriptor: &str, group: [u8; 32]| {
+            policy()
+                .with_change_descriptor(descriptor, &group)
+                .map(|_| ())
+                .unwrap_err()
+        };
+        let xpub = wallet_xpub();
+        // Another group's key.
+        assert!(refused(&wallet_descriptor(), [3u8; 32]).contains("not this group's key"));
+        // A script tree whose leaf another key could spend change through.
+        let leaf = "a34b8ad3a6b8ce54d8b5d1d84e1b5ef9a9bd0c3e3cac0bd3d0b8ed6c8a5a2c3d";
+        let tree = format!("tr({xpub}/0/*,pk({leaf}))");
+        assert!(
+            refused(&tree, group()).contains("script tree"),
+            "{}",
+            refused(&tree, group())
+        );
+        // No receive branch to take change from: change would be the receive branch.
+        assert!(refused(&format!("tr({xpub}/*)"), group()).contains("receive branch"));
+        // The same x-only key lifted to the odd point.
+        let odd = bitcoin::bip32::Xpub {
+            public_key: xpub
+                .public_key
+                .negate(&bitcoin::secp256k1::Secp256k1::new()),
+            ..xpub
+        };
+        assert!(refused(&format!("tr({odd}/0/*)"), group()).contains("not this group's key"));
+        // A branch other than the receive branch a wallet scans, under the same key.
+        assert!(refused(&format!("tr({xpub}/5/0/*)"), group()).contains("receive branch"));
+        // A pasted private key is refused without being repeated back.
+        let xpriv =
+            bitcoin::bip32::Xpriv::new_master(bitcoin::NetworkKind::Test, &[7u8; 32]).unwrap();
+        let err = refused(&format!("tr({xpriv}/0/*)"), group());
+        assert!(!err.contains(&xpriv.to_string()[4..20]), "{err}");
+        // A single key rather than an extended one.
+        assert!(refused(&format!("tr({})", hex::encode(group())), group()).contains("extended key"));
+    }
+
+    #[test]
+    fn from_config_takes_destinations_and_caps_together() {
+        let to = ["bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr".to_string()];
+        let (policy, _) =
+            KeySpendPolicy::from_config(&to, Some(10), Some(1), Some(10), None, &group()).unwrap();
+        assert!(!policy.refuses_everything());
+        let (policy, _) =
+            KeySpendPolicy::from_config(&[], None, None, None, None, &group()).unwrap();
+        assert!(policy.refuses_everything());
+        let err = |r: Result<_, KeySpendConfigError>| r.map(|_| ()).unwrap_err();
+        assert_eq!(
+            err(KeySpendPolicy::from_config(
+                &to,
+                Some(10),
+                None,
+                Some(10),
+                None,
+                &group()
+            )),
+            KeySpendConfigError::Partial
+        );
+        assert_eq!(
+            err(KeySpendPolicy::from_config(
+                &[],
+                None,
+                None,
+                None,
+                Some(&wallet_descriptor()),
+                &group()
+            )),
+            KeySpendConfigError::Partial
+        );
+        assert_eq!(
+            err(KeySpendPolicy::from_config(
+                &to,
+                Some(10),
+                Some(0),
+                Some(10),
+                None,
+                &group()
+            )),
+            KeySpendConfigError::Zero
+        );
+        assert!(matches!(
+            err(KeySpendPolicy::from_config(
+                &["x".into()],
+                Some(10),
+                Some(1),
+                Some(10),
+                None,
+                &group()
+            )),
+            KeySpendConfigError::Destination(_)
+        ));
+        assert!(matches!(
+            err(KeySpendPolicy::from_config(
+                &to,
+                Some(10),
+                Some(1),
+                Some(10),
+                Some("tr(nope)"),
+                &group()
+            )),
+            KeySpendConfigError::ChangeDescriptor(_)
+        ));
+    }
+
     /// Allows two destinations, 100 000 sats consumed and 2 000 sats of fee.
     fn policy() -> KeySpendPolicy {
         KeySpendPolicy::new(
@@ -377,6 +688,8 @@ mod tests {
             policy().approve(Some(&p)),
             Ok(Approved {
                 consumed: Amount::from_sat(91_000),
+                leaving: Amount::from_sat(91_000),
+                change: Amount::ZERO,
                 paid: Amount::from_sat(90_000),
                 fee: Amount::from_sat(1_000),
                 txid: payload_txid(&p),
@@ -412,6 +725,8 @@ mod tests {
             policy().approve(Some(&p)),
             Ok(Approved {
                 consumed: Amount::from_sat(100_000),
+                leaving: Amount::from_sat(100_000),
+                change: Amount::ZERO,
                 paid: Amount::from_sat(99_000),
                 fee: Amount::from_sat(1_000),
                 txid: payload_txid(&p),
@@ -433,6 +748,8 @@ mod tests {
             policy().approve(Some(&duplicated)),
             Ok(Approved {
                 consumed: Amount::from_sat(91_000),
+                leaving: Amount::from_sat(91_000),
+                change: Amount::ZERO,
                 paid: Amount::from_sat(90_000),
                 fee: Amount::from_sat(1_000),
                 txid: payload_txid(&duplicated),
@@ -445,6 +762,8 @@ mod tests {
             policy().approve(Some(&with_zero)),
             Ok(Approved {
                 consumed: Amount::from_sat(91_000),
+                leaving: Amount::from_sat(91_000),
+                change: Amount::ZERO,
                 paid: Amount::from_sat(90_000),
                 fee: Amount::from_sat(1_000),
                 txid: payload_txid(&with_zero),
@@ -536,6 +855,8 @@ mod tests {
             generous.approve(Some(&p)),
             Ok(Approved {
                 consumed: Amount::from_sat(10_000_000),
+                leaving: Amount::from_sat(10_000_000),
+                change: Amount::ZERO,
                 paid: Amount::from_sat(1),
                 fee: Amount::from_sat(9_999_999),
                 txid: payload_txid(&p),
@@ -579,6 +900,8 @@ mod tests {
             tolerant.approve(Some(&p)),
             Ok(Approved {
                 consumed: Amount::from_sat(100_000),
+                leaving: Amount::from_sat(100_000),
+                change: Amount::ZERO,
                 paid: Amount::from_sat(1),
                 fee: Amount::from_sat(99_999),
                 txid: payload_txid(&p),

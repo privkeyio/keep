@@ -110,14 +110,26 @@ pub enum KeepMobileError {
     #[error("The bunker is not running; start it first")]
     BunkerNotRunning,
 
-    /// A bunker config save read the authorized client list before it last
-    /// changed.
-    #[error("The authorized client list changed since it was read; read it again and retry")]
+    /// A bunker call was made for settings read before they last changed, or
+    /// for an account that is no longer the active one.
+    #[error("The bunker settings changed or another account is active; refresh and try again")]
     BunkerConfigChanged,
 
     /// A client asked to be authorized is already listed or registered.
     #[error("This client is already connected; revoke it to connect it again")]
     AlreadyAuthorized,
+
+    /// The bunker settings from before per-account state are stored but will
+    /// not load, which holds the bunker back until they load or
+    /// `discard_unreadable_bunker_record` discards them.
+    #[error("The bunker settings from before accounts cannot be read")]
+    BunkerLegacyRecordUnreadable,
+
+    /// The bunker settings from before per-account state moved, but the
+    /// record of the account they moved to will not parse.
+    /// `clear_legacy_bunker_owner` removes it.
+    #[error("The account the bunker settings from before accounts moved to cannot be read")]
+    BunkerLegacyOwnerUnreadable,
 }
 
 impl From<keep_frost_net::FrostNetError> for KeepMobileError {
@@ -182,11 +194,19 @@ mod tests {
         );
         assert_eq!(
             KeepMobileError::BunkerConfigChanged.to_string(),
-            "The authorized client list changed since it was read; read it again and retry"
+            "The bunker settings changed or another account is active; refresh and try again"
         );
         assert_eq!(
             KeepMobileError::AlreadyAuthorized.to_string(),
             "This client is already connected; revoke it to connect it again"
+        );
+        assert_eq!(
+            KeepMobileError::BunkerLegacyRecordUnreadable.to_string(),
+            "The bunker settings from before accounts cannot be read"
+        );
+        assert_eq!(
+            KeepMobileError::BunkerLegacyOwnerUnreadable.to_string(),
+            "The account the bunker settings from before accounts moved to cannot be read"
         );
     }
 }
