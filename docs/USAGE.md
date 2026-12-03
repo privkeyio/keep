@@ -23,10 +23,9 @@
 
 ## Installation
 
-Requires Rust 1.89+ (MSRV). System dependencies (for the hardware-signer serial support)
-vary by platform: Linux needs `pkg-config` and `libudev` (`build-essential`/`libudev-dev`),
-macOS needs the Xcode Command Line Tools, and Windows needs nothing extra. See
-[`BUILD.md`](https://github.com/privkeyio/keep/blob/main/BUILD.md) for the full list.
+**Prebuilt releases.** Each [GitHub release](https://github.com/privkeyio/keep/releases) carries the `keep` CLI and the `keep-desktop` app for Linux x86_64, macOS and Windows, the `keep-web` co-signer for Linux x86_64, Debian packages for `keep` and `keep-web` (Debian 12 and Ubuntu 22.04 or later), and a `SHA256SUMS` manifest. Check your downloads against it before running or installing them, with `sha256sum --ignore-missing -c SHA256SUMS`. That command skips any file the manifest does not list, so confirm `SHA256SUMS` names every file you downloaded. On Windows, run `Get-FileHash -Algorithm SHA256 .\keep-windows-x86_64.exe` in PowerShell and compare the hash with that file's line in `SHA256SUMS`, ignoring case, since `Get-FileHash` prints uppercase hex. On macOS, which lacks `sha256sum`, run `shasum -a 256` on each download and compare it with that file's line in `SHA256SUMS`. See [`contrib/README.md`](https://github.com/privkeyio/keep/blob/main/contrib/README.md) for installing and configuring the Debian packages.
+
+**From source.** Requires Rust 1.89+ (MSRV). System dependencies (for the hardware-signer serial support) vary by platform. Linux needs `pkg-config` and `libudev` (`build-essential`/`libudev-dev`), macOS needs the Xcode Command Line Tools, and Windows needs nothing extra. See [`BUILD.md`](https://github.com/privkeyio/keep/blob/main/BUILD.md) for the full list.
 
 **Install the CLI directly:**
 
@@ -72,7 +71,7 @@ Run `keep <command> --help` for the full flag list of any command.
 
 | Flag | Description |
 |------|-------------|
-| `--path <dir>` | Use a vault at this path instead of `~/.keep` (also `KEEP_HOME`) |
+| `--path <dir>` | Use a vault at this path instead of `~/.keep` (see [Configuration](#configuration) for `KEEP_HOME` and the config file) |
 | `--hidden` | Operate on the hidden volume (see [Hidden Volumes](#hidden-volumes)) |
 | `--no-mlock` | Disable memory locking, accepting degraded security |
 
@@ -100,6 +99,8 @@ Run `keep <command> --help` for the full flag list of any command.
 | `keep secret get <name>` | Reveal a secret (interactive TTY only); unseals via the quorum if threshold-sealed |
 | `keep secret list` | List secrets (name, kind, id) — never values |
 | `keep secret rm <name>` | Remove a secret |
+| `keep secret ssh-keygen --name <n>` | Generate an Ed25519 SSH key inside the vault and print its public key (see [SSH keys](#ssh-keys)) |
+| `keep secret ssh-pubkey <name>` | Print a stored SSH key's public key |
 
 **Signing & coordination:**
 
@@ -114,6 +115,7 @@ Run `keep <command> --help` for the full flag list of any command.
 | `keep agent mcp --key <n>` | Run the MCP signing server (see [Agent SDK](#agent-sdk)) |
 | `keep gateway ...` | Run and manage the agent gateway, Linux only (see [Agent Gateway](#agent-gateway-preview)) |
 | `keep agent connect --token-file <f>` | Connect an MCP client to the agent gateway, Linux only (see [Agent Gateway](#agent-gateway-preview)) |
+| `keep agent ssh-agent --token-file <f> --listen <sock>` | Serve an SSH agent whose keys stay in the gateway, Linux only (see [SSH keys](#ssh-keys)) |
 | `keep sign <file> --group <npub>` | Threshold-sign a file (minisign-compatible) |
 | `keep verify <file> <sig> --group <npub>` | Verify a minisign detached signature |
 
@@ -215,11 +217,11 @@ This displays a bunker URL to paste into your client.
 
 **Controls:** `Y` approve, `N` reject, `Q` quit
 
+`keep serve --headless` runs without the approval prompt, for a server or a service unit. It approves every request without asking. The bunker URL it prints carries a fresh connect secret, and any client that connects with that URL is granted every permission, so treat the URL as a credential. Add `--frost-group <npub>` to serve a FROST group's key instead of a vault key, co-signing over `--frost-relay` (FROST mode requires `--headless`). Both relays default to the first relay in the [config file](#config-file), or `wss://bucket.coracle.social`.
+
 ### Pre-granting client apps (headless)
 
-Instead of approving each connection interactively, pre-authorize a client app's pubkey so
-`keep serve` accepts it automatically. This is the headless alternative to the interactive
-prompt.
+Instead of approving each connection interactively, pre-authorize a client app's pubkey so `keep serve --headless` loads its grant at startup. Only the headless bunker reads these grants. The interactive bunker prompts for each request, except event kinds set with `keep nip46 auto-approve`.
 
 ```bash
 # Grant a client app a set of permissions
@@ -239,9 +241,7 @@ keep nip46 revoke <client-npub>
 keep nip46 auto-approve --kinds 1,7
 ```
 
-Permission names: `get_public_key`, `sign_event`, `nip04_encrypt`, `nip04_decrypt`,
-`nip44_encrypt`, `nip44_decrypt` (or `all`). `--duration` accepts `session`, `forever`, or
-a number of seconds.
+Permission names are `get_public_key`, `sign_event`, `nip04_encrypt`, `nip04_decrypt`, `nip44_encrypt` and `nip44_decrypt` (or `all`). `--duration` accepts `session`, `forever`, or a number of seconds. The headless bunker approves every request from a granted app whatever its kind, so a grant's `--auto-approve-kinds` adds nothing there.
 
 ---
 
@@ -291,7 +291,18 @@ keep frost import
 
 # Sign with local shares
 keep frost sign --group npub1... --message <hex>
+
+# Verify a BIP-340 signature against the group key
+keep frost verify --group npub1... --message <hex> --signature <hex>
+
+# Refresh every share of a group without changing the group key
+keep frost refresh --group npub1...
+
+# Delete one stored share (audit-logged)
+keep frost delete-share --group npub1... --share 1
 ```
+
+`keep frost refresh` needs every share of the group in this vault, and refuses a partial set rather than orphan the shares it cannot reach.
 
 ### Network Signing
 
@@ -302,18 +313,25 @@ Coordinate signing across devices over nostr relays:
 keep frost network serve --group npub1... --relay wss://bucket.coracle.social
 
 # Device 1: Check online peers
-keep frost network peers --group npub1...
+keep frost network peers --group npub1... --relay wss://bucket.coracle.social
 
 # Device 1: Request signature
-keep frost network sign --group npub1... --message <hex>
+keep frost network sign --group npub1... --relay wss://bucket.coracle.social --message <hex>
 
 # Device 1: Sign nostr event
-keep frost network sign-event --group npub1... --kind 1 --content "Posted via FROST"
+keep frost network sign-event --group npub1... --relay wss://bucket.coracle.social --kind 1 --content "Posted via FROST"
+
+# Check which peers answer within a timeout
+keep frost network health-check --group npub1... --relay wss://bucket.coracle.social --timeout 10
 ```
+
+For an always-on co-signer with a web admin UI, run `keep-web`, packaged for Debian and for StartOS. See [`keep-web/README.md`](https://github.com/privkeyio/keep/blob/main/keep-web/README.md).
+
+`serve --refuse-raw-sign` refuses requests labeled as raw, a bare 32-byte digest that an authorized requester could otherwise frame as anything, a Bitcoin sighash included. On its own it does not stop the same digest sent under another label. `--require-structured-sign` refuses every request that does not carry a payload this node can recompute the digest from, which is what closes that relabeling. A group that also coordinates a wallet needs both flags, so turn them on together once every peer attaches a payload.
 
 A co-signer refuses key-path spends of the group's taproot outputs (signatures that move the group's Bitcoin) unless it opts in. `serve --key-spend-to <ADDRESS> --key-spend-max-sats <SATS> --key-spend-max-fee-sats <SATS> --key-spend-max-daily-sats <SATS>` opts in unattended, within a policy: on top of checking that the input being signed is the group's own output for the requested path and that the sighash is DEFAULT or ALL, the node requires every output of the spend to pay one of the given destinations, the spend to consume at most the cap, and the fee to be at most the fee cap. Consume covers the outputs plus the fee. The fee needs its own bound because the consumed cap cannot carry it: a cap large enough to permit a real spend is at least the value of that spend's inputs, and within such a cap a request could pay one satoshi to an allowed destination and burn the rest to miners. `--key-spend-max-daily-sats` adds the bound across spends: the total the spends this node co-signs may consume over any rolling 24 hours, rolling rather than per calendar day so it cannot be doubled by straddling midnight. All four flags are required together, and naming none of them keeps the refusal. `--key-spend-change-descriptor <DESCRIPTOR>`, the group wallet's external descriptor as `keep wallet show` prints it, adds change recognition and is refused unless it is key-only with the group's key: an output paying one of the first 1000 addresses of the wallet's change branch needs no listed destination, so a wallet that takes a fresh change address for every spend works without reusing one, and the caps and the daily total then count only what leaves the group, the outputs to destinations plus the fee. Size the fee cap as a real network fee, in the thousands of satoshis, rather than as a share of the balance, because within one spend it is the only bound on what a compromised member can destroy: it can pay an allowed destination a token amount and leave the fee cap to miners.
 
-Two things the daily total does not do. It bounds this node's participation, not the group's spending: a refusal makes the requester fail over to another co-signer, whose total is its own, so divide by the number of co-signers that opt in. And it is held in memory, so it starts empty after a restart; a durable total is follow-up work. It also bounds signatures issued rather than funds at risk, because a signature does not expire: a member can take the full total every day and broadcast everything it has collected at once, so read the number as how much this node is willing to have signed per day. The window is measured on a monotonic clock, which no clock change can wind back, but which does not advance while the machine is suspended, so it is 24 hours of uptime rather than of wall time. And it is a denial-of-service surface that no node-local accounting can close: the amounts come from prevouts the requester asserts, and a co-signer has no chain access to check them, so any share holder can fill the total with one sham request costing it nothing and stop that node co-signing until the window rolls. The destination allowlist is what still bounds where money can go while that is happening. One transaction is charged once however many of the group's inputs it spends, since each input is a separate signing session reporting the same transaction. Without --key-spend-change-descriptor, change counts like any other destination, so list the group's change address and set the cap to at least what the inputs supply, which the cap being inclusive makes sufficient; the consequence is that spending a large UTXO needs a cap at least that large. The desktop and mobile apps refuse key-path spends until their approval prompts can show the spend. Only co-signers running a version that applies the taproot tweak are asked to sign one.
+Two things the daily total does not do. It bounds this node's participation, not the group's spending: a refusal makes the requester fail over to another co-signer, whose total is its own, so divide by the number of co-signers that opt in. And it is held in memory, so it starts empty after a restart; a durable total is follow-up work. It also bounds signatures issued rather than funds at risk, because a signature does not expire: a member can take the full total every day and broadcast everything it has collected at once, so read the number as how much this node is willing to have signed per day. The window is measured on a monotonic clock, which no clock change can wind back, but which does not advance while the machine is suspended, so it is 24 hours of uptime rather than of wall time. And it is a denial-of-service surface that no node-local accounting can close: the amounts come from prevouts the requester asserts, and a co-signer has no chain access to check them, so any share holder can fill the total with one sham request costing it nothing and stop that node co-signing until the window rolls. The destination allowlist is what still bounds where money can go while that is happening. One transaction is charged once however many of the group's inputs it spends, since each input is a separate signing session reporting the same transaction. Without `--key-spend-change-descriptor`, change counts like any other destination, so list the group's change address and set the cap to at least what the inputs supply, which the cap being inclusive makes sufficient. As a result, spending a large UTXO needs a cap at least that large. The desktop app refuses key-path spends. The mobile app asks its owner on a prompt that shows every output and the fee, and a pre-approval never stands in for that prompt. Only co-signers running a version that applies the taproot tweak are asked to sign one.
 
 ### Threshold-OPRF Vault Unlock (advanced)
 
@@ -378,6 +396,42 @@ meaningful measured-boot guarantee. A remote or virtual TCTI (e.g.
 `swtpm:host=...`) lets an operator self-attest from a TPM they do not physically
 control, which defeats the purpose of pinning the quote.
 
+### Coercion Resistance (duress credential)
+
+A holder can be given a duress credential. Typing it at the vault password prompt of `frost network serve` looks like a normal start, but the vault stays locked, no OPRF share loads, and the node publishes a signed duress beacon gift-wrapped (NIP-59) to the other members. Every node that pins that holder's beacon npub freezes when it receives the beacon. A frozen node refuses co-signing and OPRF evaluations until an operator clears it.
+
+```bash
+# 1. Derive the beacon key from a new duress credential (at least 12 characters, read
+#    from a prompt or KEEP_DURESS_PASSWORD, never KEEP_PASSWORD). Prints the beacon
+#    npub and a salt. The credential itself is never stored.
+keep frost network duress-provision
+
+# 2. Start without the trigger, with every other member online, so the node records
+#    each member it will warn (see below).
+keep frost network serve --group npub1... \
+  --attestation-config keep-attestation.toml \
+  --oprf-share-file holder.share --oprf-dealer 1 \
+  --duress-recipients-file /var/lib/keep/duress-recipients \
+  --duress-state-file /var/lib/keep/duress-state
+
+# 3. Then serve with the trigger, and pin the other holders' beacon npubs.
+keep frost network serve --group npub1... \
+  --attestation-config keep-attestation.toml \
+  --oprf-share-file holder.share --oprf-dealer 1 \
+  --duress-beacon-pubkey npub1... --duress-beacon-salt <hex> \
+  --duress-recipients-file /var/lib/keep/duress-recipients \
+  --duress-beacon-pin npub1... --duress-beacon-pin npub1... \
+  --duress-state-file /var/lib/keep/duress-state
+
+# Lift a freeze after a delay (24 hours by default), which can be canceled meanwhile
+keep frost network duress-clear initiate --state-file /var/lib/keep/duress-state
+keep frost network duress-clear execute --state-file /var/lib/keep/duress-state
+```
+
+The beacon goes only to the members recorded in the recipients file, which a genuine start adds to as each member's announce is discovered. Step 3 refuses an empty file but accepts a partial one, so before you enable the trigger bring every intended recipient online and check that the file (JSON, keyed by share index) lists every other member's index. A share refresh changes every member's key, and a genuine start after it replaces the recorded keys, so until one has run the file still lists every index but points the beacon at keys no member holds. Repeat the check after each refresh. The attestation and OPRF options are the holder's usual ones from [Threshold-OPRF Vault Unlock](#threshold-oprf-vault-unlock-advanced). `serve` refuses to start unless it is given `--attestation-config` or `--insecure-no-attestation`, and the second belongs only in test setups.
+
+`--duress-state-file` makes a freeze survive a restart, but only if it is passed on every start. The user who runs `serve` must be able to write the state file's directory, since `serve` writes a `.probe` file there at startup and refuses to start if it cannot. The operator must not be able to delete the file, since deleting it lifts the freeze. A dedicated service account that owns the directory and runs the node, with the operator unable to act as that account, meets both. `duress-clear` writes a `.clear-pending` marker beside the state file and `execute` deletes the file, so run both as that service account (for example with `sudo -u`) from an administrator trusted to lift a freeze, never from the operator. A running node stays frozen until restarted, even after `execute`.
+
 ### Policy Enforcement (Warden)
 
 Integrate with [Warden](https://github.com/privkeyio/warden) for policy-based signing controls:
@@ -416,9 +470,12 @@ keep frost hardware import --device /dev/ttyACM0 --group npub1... --share 1
 # Export share from hardware (encrypted backup)
 keep frost hardware export --device /dev/ttyACM0 --group npub1... --output backup.json
 
-# Network sign using hardware
-keep frost network sign --group npub1... --message <hex> --relay wss://bucket.coracle.social --hardware /dev/ttyACM0
+# Network sign using hardware (--threshold and --participants override the values read from the device)
+keep frost network sign --group npub1... --message <hex> --relay wss://bucket.coracle.social \
+  --hardware /dev/ttyACM0 --threshold 2 --participants 3
 ```
+
+`keep frost hardware list` without `--device` probes every `/dev/ttyACM*`, `/dev/ttyUSB*` and `/dev/cu.usbmodem*` device and lists the shares on each Keep signer it finds.
 
 ### Distributed Key Generation (DKG)
 
@@ -551,7 +608,7 @@ val request = handler.parseIntentUri(intentUri)
 val response = handler.handleRequest(request, callerPackage)
 ```
 
-Supports `get_public_key`, `sign_event`, `nip44_encrypt`, `nip44_decrypt`.
+Intent requests support `get_public_key`, `sign_event`, `nip04_encrypt`, `nip04_decrypt`, `nip44_encrypt`, `nip44_decrypt` and `decrypt_zap_event`.
 
 ---
 
@@ -655,7 +712,7 @@ Add it to your MCP client configuration:
 
 ```json
 {
-  "servers": {
+  "mcpServers": {
     "keep-signer": {
       "command": "keep",
       "args": ["agent", "mcp", "--key", "main"]
@@ -676,7 +733,7 @@ The owner manages credentials over a second socket, open only to root and one ad
 
 The gateway keeps keys from agents only when all of these hold:
 
-- The gateway runs as its own user, `keep-gateway`, shared with no agent and no other service (`keep serve` and `keep frost serve` run as `keep`). It refuses root.
+- The gateway runs as its own user, `keep-gateway`, shared with no agent and no other service (the shipped `keep-serve` and `keep-frost-serve@` units run `keep serve` and `keep frost network serve` as `keep`). It refuses root.
 - No agent user has an unattended way to root: no passwordless sudo, no membership in `docker`, `lxd` or `libvirt`, and no write access to the shell startup files of a user who runs sudo.
 - No agent user is in the `keep-gateway` or `keep-admins` group, or is the gateway's admin uid.
 - Each agent that must be kept apart from the others runs as its own user. A credential is bound to a uid, and every process running as that uid can use it, so agents that share a user share every grant bound to that user: their grants add up. Giving each agent its own user is optional, but it is the only way to give agents different grants that they cannot use on each other's behalf.
@@ -734,7 +791,7 @@ The gateway keeps keys from agents only when all of these hold:
 A gateway that cannot start tries five times and then stays stopped rather than retrying forever; `journalctl -u keep-gateway` says why:
 
 - `Decryption failed - wrong password`: the sealed password is wrong. Seal it again (step 3), then `sudo systemctl reset-failed keep-gateway` and start it.
-- `Rate limited after repeated unlock failures; try again in Ns`: after repeated wrong passwords the vault refuses unlocks for a while, doubling up to five minutes, without trying the password. Wait the N seconds it names, then `reset-failed` and start it, or it will use up its five tries again.
+- `Rate limited after repeated unlock failures; try again in Ns`: after repeated wrong passwords the vault refuses unlocks for a while, doubling up to 256 seconds, without trying the password. Wait the N seconds it names, then `reset-failed` and start it, or it will use up its five tries again.
 - `Failed to unseal secret using TPM2` (status `243/CREDENTIALS`): the Secure Boot state changed since it was sealed. Seal it again (step 3), then `reset-failed` and start it.
 
 The gateway never reads the vault password from `KEEP_PASSWORD`, and refuses to start if it is set: a variable set in a unit is shown to every user by `systemctl show`. It reads it from the `vault-password` credential in `$CREDENTIALS_DIRECTORY`. That directory and the file in it must be owned by root or `keep-gateway`, not be symlinks, be closed to other users and not writable by their group, be readable by their group only if that group is root's or `keep-gateway`, and carry no ACL entry for anyone else; the file holds the password on one line. Run outside systemd, it asks for the password on a terminal; another supervisor can set `CREDENTIALS_DIRECTORY` to a directory it controls that holds the `vault-password` file.
@@ -767,6 +824,7 @@ keep gateway issue --name payer --uid 1002 --key npub1... --network testnet \
 keep gateway list
 keep gateway freeze <id>      # or --all; unfreeze the same way
 keep gateway revoke <id>
+keep gateway delete <id>      # removes the credential and its spend ledger
 keep gateway audit --limit 50
 ```
 
@@ -1120,8 +1178,8 @@ Hardware-isolated signing, keys never leave enclave memory.
 # Check enclave status
 keep enclave status
 
-# Verify attestation
-keep enclave verify
+# Verify attestation against the PCRs from your build's pcrs.json
+keep enclave verify --pcr0 <hex> --pcr1 <hex> --pcr2 <hex>
 
 # Generate key in enclave
 keep enclave generate-key --name agent
@@ -1131,17 +1189,19 @@ keep enclave import-key --name agent --from-vault mykey
 
 # Sign message
 keep enclave sign --key agent --message <hex>
-
-# Sign PSBT
-keep enclave sign-psbt --key agent --psbt tx.psbt --network testnet
 ```
+
+Every command talks to the enclave at vsock CID 16 unless `--cid` names another. `verify` fails unless all three PCRs are given, because nothing else binds the attestation to your enclave image. `--insecure-no-pcrs` skips that check for development only. The CLI has no PSBT command. PSBTs are signed through the host library (`EnclaveClient::sign_psbt`), as [ENCLAVE.md](ENCLAVE.md) describes.
 
 **Local testing (insecure, dev only):**
 
 ```bash
+export KEEP_ENCLAVE_MOCK=1
 keep enclave generate-key --name test --local
 keep enclave sign --key test --message <hex> --local
 ```
+
+`--local` runs an in-process mock whose attestations and signatures prove nothing, and refuses to start unless `KEEP_ENCLAVE_MOCK=1` is set.
 
 See [ENCLAVE.md](ENCLAVE.md) for deployment.
 
@@ -1159,8 +1219,10 @@ KEEP_PASSWORD="outer" KEEP_HIDDEN_PASSWORD="hidden" keep --hidden init
 KEEP_PASSWORD="outer" keep list
 
 # Access hidden volume
-KEEP_PASSWORD="hidden" keep --hidden list
+KEEP_HIDDEN_PASSWORD="hidden" keep --hidden list
 ```
+
+`keep --hidden init` takes the outer password from `KEEP_PASSWORD` and the hidden one from `KEEP_HIDDEN_PASSWORD`, or prompts for each. After that, the key commands (`list`, `generate`, `import`, `export`, `delete`) read the hidden password from `KEEP_HIDDEN_PASSWORD` or the prompt, not from `KEEP_PASSWORD`.
 
 ---
 
@@ -1170,15 +1232,39 @@ KEEP_PASSWORD="hidden" keep --hidden list
 
 | Variable | Description |
 |----------|-------------|
-| `KEEP_HOME` | Custom vault path (default: `~/.keep`). Must be absolute. Equivalent to `--path` |
+| `KEEP_HOME` | Custom vault path (default: `~/.keep`). Must be absolute |
 | `KEEP_PASSWORD` | Vault password (avoids interactive prompt) |
 | `KEEP_HIDDEN_PASSWORD` | Hidden volume password (with `--hidden`) |
-| `KEEP_YES` | Auto-confirm non-destructive prompts in scripts (not `keep bitcoin sign`, which needs `--yes`) |
+| `KEEP_NEW_PASSWORD` | New password for `keep rotate-password` |
+| `KEEP_NSEC` | The nsec for `keep import`, instead of the prompt |
+| `KEEP_DURESS_PASSWORD` | Duress credential for `keep frost network duress-provision` |
+| `KEEP_YES` | Auto-confirm non-destructive prompts in scripts (not `keep bitcoin sign` or `keep wallet sign`, which need `--yes`) |
+| `KEEP_STRICT_CERT_PINNING` | `1` or `true` refuses a `wss://` relay with no recorded certificate pin (see [Relay Trust](./SECURITY.md#relay-trust)) |
+| `KEEP_ENCLAVE_MOCK` | `1` allows `keep enclave ... --local`, the insecure mock enclave |
+| `KEEP_LOG_JSON` | Any value switches logs to JSON. Logs always go to stderr |
+| `RUST_LOG` | Log filter, for example `RUST_LOG=debug` |
 | `WARDEN_TOKEN` | JWT for Warden API authentication (requires `--features warden`) |
 
-> `KEEP_PATH` is **not** used by the CLI; it configures the vault path for the `keep-web`
-> co-signer only. For the CLI, use `KEEP_HOME` or `--path`. See
-> [`keep-web/README.md`](https://github.com/privkeyio/keep/blob/main/keep-web/README.md) for the co-signer's variables.
+> `KEEP_PATH` is **not** used by the CLI. It configures the vault path for the `keep-web` co-signer only. For the CLI, use `KEEP_HOME` or `--path`. See [`keep-web/README.md`](https://github.com/privkeyio/keep/blob/main/keep-web/README.md) for the co-signer's variables.
+
+The vault path is the first of `--path`, `vault_path` in the config file, `KEEP_HOME`, and `~/.keep`.
+
+### Config File
+
+`keep config path` prints where the CLI looks for its config file (`~/.config/keep/config.toml` on Linux), `keep config init` writes a commented example there with mode 0600, and `keep config show` prints the resolved vault path and the relays, but not `strict_cert_pinning`. Unknown keys are refused. These keys take effect.
+
+```toml
+# Vault location, used when --path is not given (takes precedence over KEEP_HOME)
+vault_path = "~/.keep"
+
+# Relays (wss://). The first is used when a command's --relay is left out.
+relays = ["wss://bucket.coracle.social"]
+
+# Refuse a wss:// relay with no recorded certificate pin instead of trusting it on first use
+strict_cert_pinning = true
+```
+
+The file also accepts `argon2_profile`, `log_level` and `timeout`, which `keep config show` reports but no command reads yet.
 
 ---
 

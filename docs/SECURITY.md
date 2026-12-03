@@ -4,12 +4,13 @@
 
 | Feature | Implementation |
 |---------|----------------|
-| Key Derivation | Argon2id (256MB memory, 4 iterations) |
+| Key Derivation | Argon2id (256 MiB memory, 4 iterations, 4 lanes) |
 | Encryption | XChaCha20-Poly1305 |
 | Checksums | BLAKE2b |
-| RAM Protection | Keys encrypted with Ascon-128a, zeroized on drop |
+| RAM Protection | Keys encrypted in memory with Ascon-AEAD128 (`memsecurity`), zeroized on drop |
 | Memory Locking | mlock(2) prevents secrets from swapping to disk |
-| Code Safety | Pure Rust, `#![forbid(unsafe_code)]` |
+| Code Safety | Pure Rust. Most crates `#![forbid(unsafe_code)]`, and the few that need a scoped exception `#![deny(unsafe_code)]` |
+| Unlock Rate Limiting | Each attempt is counted before its password is tried. After 5 failures the next waits 1 second, doubling with each further failure to at most 256 seconds |
 | Threshold Sigs | FROST with BIP-340 Schnorr |
 | Hardware Isolation | AWS Nitro Enclaves with attestation-based KMS |
 
@@ -19,7 +20,9 @@ A degraded RNG path must never succeed quietly. Nonces, IVs, salts, challenges, 
 
 `keep-core::entropy` mixes OS randomness with RDRAND (where available), timing jitter, and process context through BLAKE2b, and every public entry point runs `ensure_entropy_health()` first, re-validated on pid change and at least every 4096 generations.
 
-That check samples the OS RNG **directly, before anything is mixed in**, and this is the whole point: three post-mix samples come out non-zero, distinct, and far apart in Hamming distance even when the OS source is returning a constant, because the mix folds in a monotonic counter, timing deltas, and live heap and stack addresses. A gate that could only see the combiner would pass unconditionally, which is the same shape as the bug it exists to catch. `mixing_hides_a_dead_os_source` in `keep-core/src/entropy.rs` pins that masking so the pre-mix check cannot be quietly reverted. A failure is a `Result`, propagated by callers, not a warning; the one exception is `keep_core::crypto::random_bytes`, which panics instead and is being migrated to `try_random_bytes` (#685). A panic is fail-loud, so it is not this bug class, but it is not the convention either.
+That check samples the OS RNG **directly, before anything is mixed in**, and this is the whole point: three post-mix samples come out non-zero, distinct, and far apart in Hamming distance even when the OS source is returning a constant, because the mix folds in a monotonic counter, timing deltas, and live heap and stack addresses. A gate that could only see the combiner would pass unconditionally, which is the same shape as the bug it exists to catch. `mixing_hides_a_dead_os_source` in `keep-core/src/entropy.rs` pins that masking so the pre-mix check cannot be quietly reverted. A failure is a `Result`, propagated by callers, not a warning. The one exception is `keep_core::crypto::random_bytes`, which panics instead. Use `try_random_bytes` in new code. A panic is fail-loud, so it is not this bug class, but it is not the convention either.
+
+FROST nonces, DKG polynomials, trusted-dealer splits and share refreshes are drawn through a second check at the draw itself (`keep-core/src/frost/checked_rng.rs`). It refuses a draw that is constant, all zero, or whose blocks are too close to one another or cycle through a few values. Every fill is then hashed with a process-wide counter, the process id and the clock, so a source that replays the same sequence from one call to the next still cannot hand two sessions the same nonce. Two copies of one process restored from a snapshot are told apart only by the clock, and a source an attacker controls that looks statistically healthy passes every check.
 
 Where an attested hardware entropy source is in play, losing it is reported. `keep-agent` logs when it is inside a Nitro Enclave and an NSM entropy request fails before it falls back to the OS RNG, and the enclave binary logs once when the NSM device is unavailable. Neither fallback is cryptographically weak (an enclave's OS RNG is itself NSM-seeded), but neither is silent either.
 
@@ -31,8 +34,7 @@ Keep uses `mlock(2)` to prevent secret key material from being paged to disk. If
 
 **If you see the warning:**
 ```text
-Warning: Failed to lock memory. Secrets may be paged to disk.
-To fix: ulimit -l unlimited (or increase RLIMIT_MEMLOCK)
+Failed to lock memory. Secrets may be paged to disk. To fix: ulimit -l unlimited (or increase RLIMIT_MEMLOCK)
 ```
 
 **Solutions:**
@@ -52,9 +54,9 @@ This means:
 
 - **A copied share is a permanent compromise.** If an attacker exfiltrates share `i` from a vault, they can sign as share `i` from anywhere until the group rotates (`keep frost refresh`). Treat each share file with the same care you would treat an unsplit private key.
 - **`keep frost export` produces a transferable identity.** Anyone with the exported share (and the export passphrase) can sign as that share's identity. Do not export shares to long-lived files unless those files are themselves protected to the same standard as the vault.
-- **`keep frost split` retains the original key by default unless `--keep-original` is passed.** After `frost split`, the original single-key Nostr identity is deleted. Use `--keep-original` only when you explicitly want to retain it as a separate identity.
+- **`keep frost split` deletes the original key unless `--keep-original` is passed.** With `--keep-original` the retained key still signs for the same identity on its own, with no threshold, so threshold security is not in effect until you delete it. Deleting it from the vault also leaves any earlier `keep backup` file or exported nsec able to sign alone, so destroy those copies or treat the identity as single-key.
 - **Share number leaks operational structure.** A peer-discovered announce reveals which share index a device claims. Pair this with relay metadata and an attacker can map your topology even without breaking any crypto. Run announces on a dedicated FROST relay (`--frost-relay`) when that matters.
-- **Rotate shares with `keep frost refresh` after suspected compromise of any device, even if the group pubkey doesn't need to change.** Refresh invalidates the old share bundle without producing a new group identity.
+- **Rotate shares with `keep frost refresh` after suspected compromise of any device, even if the group pubkey doesn't need to change.** Refresh invalidates the old share bundle without producing a new group identity. `keep frost refresh` needs every share of the group in one vault and refuses a partial set.
 
 ## Relay Trust
 

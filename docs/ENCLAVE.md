@@ -200,11 +200,13 @@ Stop: `nitro-cli terminate-enclave --all`
 ## CLI Commands
 
 ```bash
-keep enclave verify --cid 16                                    # Verify attestation
+keep enclave verify --cid 16 --pcr0 <hex> --pcr1 <hex> --pcr2 <hex>   # Verify attestation against pcrs.json
 keep enclave generate-key --name mykey --cid 16                 # Generate key in enclave
 keep enclave import-key --name enclavekey --from-vault vaultkey --cid 16
 keep enclave sign --key mykey --message <hex> --cid 16
 ```
+
+`verify` fails unless all three PCRs are given, since they are what bind the AWS-signed attestation to your image. `--insecure-no-pcrs` checks only the certificate chain and nonce, for development.
 
 Policy example (enforced inside enclave):
 
@@ -223,8 +225,9 @@ Rate limits count each Sign or SignPsbt request a key signs (a PSBT counts once,
 
 ## Local Development
 
-Mock mode (no security, dev only):
+Mock mode (no security, dev only). `--local` refuses to run unless `KEEP_ENCLAVE_MOCK=1` is set.
 ```bash
+export KEEP_ENCLAVE_MOCK=1
 keep enclave generate-key --name test --local
 keep enclave sign --key test --message <hex> --local
 ```
