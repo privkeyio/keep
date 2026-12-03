@@ -6014,7 +6014,10 @@ impl KeepMobile {
                         held.insert(key.to_ascii_lowercase());
                     }
                 }
-                let mut held: Vec<String> = held.into_iter().collect();
+                let mut held: Vec<String> = held
+                    .into_iter()
+                    .filter(|group| validate_hex_pubkey(group).is_ok())
+                    .collect();
                 held.sort();
                 Ok(held)
             }

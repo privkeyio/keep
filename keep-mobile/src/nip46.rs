@@ -2297,9 +2297,12 @@ impl BunkerHandler {
     /// it. Neither is in `accounts`.
     ///
     /// While the old settings are not moved yet the blocking error is
-    /// returned, and an error when the accounts held cannot be read, or the
-    /// plan cannot be read or written, none of them applying anything. A
-    /// plan that will not parse is never written over.
+    /// returned, and an error when the accounts held cannot be read or the
+    /// plan cannot be read, none of them applying anything. A plan that will
+    /// not parse is never written over. An error writing the plan after an
+    /// account's write landed leaves that account applied and still in the
+    /// plan, so the next call applies the marks to it again, which leaves it
+    /// revoked and rotated just the same.
     pub fn adopt_legacy_bunker_marks(
         &self,
         marks: LegacyBunkerMarks,
@@ -11622,6 +11625,35 @@ mod tests {
         }
         assert!(owner_bytes(&mem).is_none());
         assert!(plan_of(&mem).is_none());
+    }
+
+    // A held group that is not a 32-byte key never enters the plan, which
+    // would otherwise be stored in a form no later call can load.
+    #[test]
+    fn adopting_marks_with_the_owner_unreadable_leaves_out_a_malformed_group() {
+        let (mem, _storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        *mem.legacy.lock().unwrap() = Some("ab".repeat(16));
+        let before = seed_all(&mobile, &[GROUP]);
+        mem.data
+            .lock()
+            .unwrap()
+            .insert(crate::BUNKER_LEGACY_OWNER_KEY.into(), b"[]".to_vec());
+        mem.corrupt(crate::BUNKER_LEGACY_OWNER_KEY);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group()], &[])
+        );
+        for (g, before) in &before {
+            assert_adopted(&mobile, g, before);
+        }
+        assert!(plan_of(&mem).is_none());
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            LegacyMarkAdoption::NothingToApply
+        );
     }
 
     // A legacy single share reported present whose group does not read
