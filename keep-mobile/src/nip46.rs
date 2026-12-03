@@ -2243,11 +2243,14 @@ impl BunkerHandler {
     }
 
     /// Discards the bunker record from before per-account state when it is
-    /// stored but will not load, which otherwise holds every account's
-    /// bunker back, with the global grants when they can be read. Its
-    /// clients are lost for good, so this is for the user to choose, never
-    /// for a routine path. Nothing changes when the record loads or is
-    /// absent. `account` refuses it as it refuses a revoke.
+    /// stored but will not load, or cannot be given to an account, which
+    /// otherwise holds every account's bunker back, with the global grants
+    /// when they can be read. Its clients are lost for good, so this is for
+    /// the user to choose, never for a routine path. Nothing changes when
+    /// the record is absent, or loads and can be given to an account. One
+    /// that loads is discarded too while the accounts it may not go to
+    /// cannot be read, since its move waits on them. `account` refuses it
+    /// as it refuses a revoke.
     #[uniffi::method(default(account = None))]
     pub fn discard_unreadable_bunker_record(
         &self,
@@ -2595,7 +2598,7 @@ fn bunker_connect_auto_approve_kinds() -> std::collections::HashSet<Kind> {
 /// `group_pubkey` are tagged with: its bunker pubkey and the group, both hex.
 /// A grant is for the identity it was approved under, through the bunker key
 /// it was approved on.
-fn grant_scope(
+pub(crate) fn grant_scope(
     transport_secret: &[u8; 32],
     group_pubkey: &[u8; 32],
 ) -> Result<String, KeepMobileError> {
@@ -2611,7 +2614,7 @@ fn grant_scope(
 /// corrupt-but-32-byte hex string would otherwise be cached forever and brick
 /// the bunker permanently; rejecting it here lets `load_or_create_bunker_keys`
 /// regenerate and self-heal. The decoded buffer is zeroized on drop.
-fn decode_transport_secret(hex_str: &str) -> Option<Zeroizing<[u8; 32]>> {
+pub(crate) fn decode_transport_secret(hex_str: &str) -> Option<Zeroizing<[u8; 32]>> {
     let decoded = Zeroizing::new(hex::decode(hex_str).ok()?);
     let bytes: Zeroizing<[u8; 32]> = Zeroizing::new(decoded.as_slice().try_into().ok()?);
     nostr_sdk::secp256k1::SecretKey::from_slice(bytes.as_slice()).ok()?;
@@ -3090,7 +3093,15 @@ impl BunkerHandler {
                     .unwrap_or_default()
             }
         };
-        Ok(old.enabled && owner.as_deref() == Some(group))
+        if !old.enabled || owner.as_deref() != Some(group) {
+            return Ok(false);
+        }
+        // Discarded by the move when `group` had its state erased while it
+        // waited, and held back while that cannot be read.
+        match self.mobile.disowned_groups() {
+            Ok(disowned) => Ok(!disowned.iter().any(|g| g == group)),
+            Err(_) => Err(KeepMobileError::BunkerLegacyRecordUnreadable),
+        }
     }
 
     fn do_start_bunker(
@@ -9835,21 +9846,21 @@ mod tests {
         assert_eq!(grants_of(&storage, Some(&group())), vec![client.to_hex()]);
     }
 
-    // A delete that fails before it removes anything keeps the bunker state
-    // of the share it left.
+    // A delete whose share does not go has erased its bunker state first,
+    // so the share it left starts afresh.
     #[test]
-    fn a_delete_that_removes_nothing_keeps_the_bunker_state() {
+    fn a_delete_that_removes_nothing_has_erased_the_bunker_state() {
         let (mem, storage, mobile) = mem_mobile();
         mem.hold(&[&group(), &group_b()]);
         let client = nostr_sdk::Keys::generate().public_key();
-        let transport = seed_account(&mobile, GROUP, &client);
+        seed_account(&mobile, GROUP, &client);
         *mem.fail_deletes_before.lock().unwrap() = Some(group());
 
         assert!(mobile.delete_share_by_key(group()).is_err());
-        let kept = config_of(&storage, &group()).unwrap();
-        assert_eq!(kept.transport_secret, Some(hex::encode(transport)));
-        assert_eq!(grants_of(&storage, Some(&group())), vec![client.to_hex()]);
-        assert!(mobile
+        assert!(mem.held().contains(&group()));
+        assert!(config_of(&storage, &group()).is_none());
+        assert!(grants_of(&storage, Some(&group())).is_empty());
+        assert!(!mobile
             .nostrconnect_listings
             .lock()
             .unwrap()
@@ -10679,7 +10690,8 @@ mod tests {
         }));
         assert!(cut_short.is_err());
         assert!(!mem.held().contains(&group()));
-        assert!(config_of(&storage, &group()).is_some());
+        assert!(config_of(&storage, &group()).is_none());
+        assert!(erase_pending(&mem));
         let restarted = KeepMobile::new(Arc::clone(&storage)).unwrap();
         restarted.erase_pending_before_import(&group()).unwrap();
         assert!(config_of(&storage, &group()).is_none());
@@ -10700,7 +10712,7 @@ mod tests {
         seed_account(&mobile, GROUP, &client);
         *mem.fail_deletes_before.lock().unwrap() = Some(group());
         assert!(mobile.delete_share_by_key(group()).is_err());
-        assert!(config_of(&storage, &group()).is_some());
+        assert!(config_of(&storage, &group()).is_none());
         assert!(!erase_pending(&mem), "unmarked while still held");
     }
 
@@ -10843,9 +10855,9 @@ mod tests {
             .contains_key(crate::BUNKER_ERASE_PENDING_KEY)
     }
 
-    // A delete that cannot read the shares held afterwards records the
-    // group, and the next bunker access, or an import of the group, erases
-    // its state.
+    // State written between the erase before a delete and the delete, by a
+    // delete that cannot read the shares held afterwards, is recorded, and
+    // the next bunker access, or an import of the group, erases it.
     #[test]
     fn an_erase_a_fault_held_back_is_finished_later() {
         for by_import in [false, true] {
@@ -10854,8 +10866,15 @@ mod tests {
             mem.set_active_share_key(Some(group_b())).unwrap();
             let client = nostr_sdk::Keys::generate().public_key();
             seed_account(&mobile, GROUP, &client);
-            mem.registry_reads_before_fault.store(1, Ordering::Release);
-            mem.registry_faults.store(2, Ordering::Release);
+            let writing = Arc::clone(&mobile);
+            let faulting = Arc::clone(&mem);
+            *mem.before_delete.lock().unwrap() = Some((
+                group(),
+                Box::new(move || {
+                    seed_account(&writing, GROUP, &client);
+                    faulting.registry_faults.store(2, Ordering::Release);
+                }),
+            ));
 
             mobile.delete_share_by_key(group()).unwrap();
             assert!(
@@ -11000,11 +11019,12 @@ mod tests {
         assert_eq!(erase_list_bytes(&mem), Some(b"not json".to_vec()));
     }
 
-    // An erase list that cannot be read blocks no delete: the gone share's
-    // state is still erased with it, and an import of the group after
-    // starts fresh.
+    // An erase list that cannot be read blocks no delete or discard, and the
+    // gone share's state is erased before it goes, so a fault after the
+    // delete leaves nothing behind for an import of the group once storage
+    // reads again.
     #[test]
-    fn an_unreadable_erase_list_blocks_no_delete() {
+    fn an_unreadable_erase_list_still_erases_a_deleted_share() {
         let (mem, storage, mobile) = mem_mobile();
         let keys = nostr_sdk::Keys::generate();
         let imported = keys.public_key().to_hex();
@@ -11015,8 +11035,14 @@ mod tests {
         let old_transport = seed_account(&mobile, imported_group, &client);
         seed_account(&mobile, GROUP, &client);
         mem.corrupt(crate::BUNKER_ERASE_PENDING_KEY);
+        let faulting = Arc::clone(&mem);
+        *mem.on_delete.lock().unwrap() = Some((
+            imported.clone(),
+            Box::new(move || faulting.registry_faults.store(100, Ordering::Release)),
+        ));
 
         mobile.delete_share_by_key(imported.clone()).unwrap();
+        mem.registry_faults.store(0, Ordering::Release);
         assert!(!mem.held().contains(&imported));
         assert!(config_of(&storage, &imported).is_none());
         assert!(grants_of(&storage, Some(&imported)).is_empty());
@@ -11029,14 +11055,502 @@ mod tests {
         assert!(config_of(&storage, &group()).is_none());
         assert!(grants_of(&storage, Some(&group())).is_empty());
 
+        *mem.unreadable.lock().unwrap() = None;
         use nostr_sdk::ToBech32;
         let nsec = keys.secret_key().to_bech32().unwrap();
         mobile
             .import_nsec(nsec.into_bytes(), "imported".into())
             .unwrap();
         assert!(config_of(&storage, &imported).is_none());
+        assert!(grants_of(&storage, Some(&imported)).is_empty());
         let (transport, _) = load_or_create_bunker_keys(&mobile, &imported).unwrap();
         assert_ne!(*transport, old_transport);
+    }
+
+    fn erase_list(storage: &Arc<dyn SecureStorage>) -> Vec<String> {
+        crate::persistence::load_group_set(storage, crate::BUNKER_ERASE_PENDING_KEY)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Runs an import of a group whose state was left behind, a delete, and
+    /// a discard of a lost share, each with the record `unreadable` names
+    /// for its group failing every read, and checks each goes ahead with the
+    /// group's config deleted, the group left to erase, and its grants
+    /// unserved. Once the record reads, an access finishes the erase of the
+    /// gone groups.
+    fn erase_with_an_unreadable_record(unreadable: impl Fn(&str) -> String) {
+        for op in ["import", "delete", "discard"] {
+            let (mem, storage, mobile) = mem_mobile();
+            let keys = nostr_sdk::Keys::generate();
+            let target = keys.public_key().to_hex();
+            let target_group: [u8; 32] = hex::decode(&target).unwrap().try_into().unwrap();
+            if op == "import" {
+                mem.hold(&[&group_b()]);
+            } else {
+                mem.hold(&[&target, &group_b()]);
+            }
+            mem.set_active_share_key(Some(group_b())).unwrap();
+            let client = nostr_sdk::Keys::generate().public_key();
+            let old_transport = seed_account(&mobile, target_group, &client);
+            mem.corrupt(&unreadable(&target));
+
+            match op {
+                "import" => {
+                    use nostr_sdk::ToBech32;
+                    let nsec = keys.secret_key().to_bech32().unwrap();
+                    mobile
+                        .import_nsec(nsec.into_bytes(), "imported".into())
+                        .unwrap();
+                }
+                "delete" => mobile.delete_share_by_key(target.clone()).unwrap(),
+                _ => {
+                    mem.quarantine_share_by_key(target.clone()).unwrap();
+                    assert!(matches!(
+                        mobile.discard_lost_share(target.clone()).unwrap(),
+                        crate::QuarantineDiscard::Discarded { .. }
+                    ));
+                }
+            }
+            assert!(config_of(&storage, &target).is_none(), "{op}");
+            assert!(erase_list(&storage).contains(&target), "{op}");
+
+            *mem.unreadable.lock().unwrap() = None;
+            if op == "import" {
+                mem.hold(&[&group_b(), &target]);
+                let (transport, _) = load_or_create_bunker_keys(&mobile, &target).unwrap();
+                assert_ne!(*transport, old_transport);
+                let scope = grant_scope(&transport, &target_group).unwrap();
+                assert!(mobile.load_bunker_permissions(&target, &scope).is_empty());
+                assert!(grants_of(&storage, Some(&target)).is_empty(), "{op}");
+                assert!(!erase_list(&storage).contains(&target), "{op}");
+                assert!(mobile
+                    .get_bunker_config()
+                    .unwrap()
+                    .authorized_clients
+                    .is_empty());
+            } else {
+                assert!(!mem.held().contains(&target), "{op}");
+                mobile.get_bunker_config().unwrap();
+                assert!(grants_of(&storage, Some(&target)).is_empty(), "{op}");
+                assert!(!erase_pending(&mem), "{op}");
+            }
+        }
+    }
+
+    // An owner key that cannot be read holds back no import, delete or
+    // discard: each deletes the group's config and leaves the rest to erase.
+    #[test]
+    fn an_unreadable_owner_key_blocks_no_erase() {
+        erase_with_an_unreadable_record(|_| crate::BUNKER_LEGACY_OWNER_KEY.to_owned());
+    }
+
+    // A relay config that cannot be read holds back no import, delete or
+    // discard of its group, and the grants left in it are never served.
+    #[test]
+    fn an_unreadable_relay_config_blocks_no_erase() {
+        erase_with_an_unreadable_record(|group| crate::relay_config_key(Some(group)));
+    }
+
+    // A delete that cannot read whether another share of the group stays
+    // held still erases the state before the share goes, even with the
+    // list of states left to erase unreadable.
+    #[test]
+    fn a_delete_unsure_of_a_legacy_copy_erases_first() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        mem.set_active_share_key(Some(group_b())).unwrap();
+        let client = nostr_sdk::Keys::generate().public_key();
+        seed_account(&mobile, GROUP, &client);
+        mem.legacy_unreadable.store(true, Ordering::Release);
+        mem.corrupt(crate::BUNKER_ERASE_PENDING_KEY);
+        let observed = Arc::clone(&storage);
+        let erased_first = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&erased_first);
+        *mem.before_delete.lock().unwrap() = Some((
+            group(),
+            Box::new(move || {
+                seen.store(
+                    config_of(&observed, &group()).is_none()
+                        && grants_of(&observed, Some(&group())).is_empty(),
+                    Ordering::Release,
+                );
+            }),
+        ));
+
+        mobile.delete_share_by_key(group()).unwrap();
+        assert!(mem.before_delete.lock().unwrap().is_none());
+        assert!(erased_first.load(Ordering::Acquire));
+        assert!(!mem.held().contains(&group()));
+        assert!(config_of(&storage, &group()).is_none());
+    }
+
+    // An import of a group left to erase whose shares held cannot be read
+    // still erases it, by the list, and lets go of the mark.
+    #[test]
+    fn an_import_unsure_of_the_shares_held_erases_by_the_list() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group_b()]);
+        mem.set_active_share_key(Some(group_b())).unwrap();
+        let client = nostr_sdk::Keys::generate().public_key();
+        seed_account(&mobile, GROUP, &client);
+        crate::persistence::persist_group_set(
+            &storage,
+            crate::BUNKER_ERASE_PENDING_KEY,
+            &[group()],
+        )
+        .unwrap();
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        mem.registry_faults.store(1, Ordering::Release);
+
+        mobile.erase_pending_before_import(&group()).unwrap();
+        assert_eq!(mem.registry_faults.load(Ordering::Acquire), 0);
+        assert!(config_of(&storage, &group()).is_none());
+        assert!(grants_of(&storage, Some(&group())).is_empty());
+        assert!(!erase_list(&storage).contains(&group()));
+    }
+
+    /// A device-wide record from before accounts, with grants scoped to
+    /// `owner`, whose move stays blocked while the global relay config
+    /// cannot be read, on a device holding `held` with `active` selected.
+    fn blocked_old_record(
+        held: &[&str],
+        active: &str,
+        owner: [u8; 32],
+    ) -> (
+        Arc<MemStorage>,
+        Arc<dyn SecureStorage>,
+        Arc<KeepMobile>,
+        PublicKey,
+    ) {
+        let mem = Arc::new(MemStorage::default());
+        mem.hold(held);
+        mem.set_active_share_key(Some(active.to_owned())).unwrap();
+        let storage: Arc<dyn SecureStorage> = mem.clone();
+        let client = nostr_sdk::Keys::generate().public_key();
+        write_legacy(&storage, &client, Some(owner));
+        mem.corrupt(&crate::relay_config_key(None));
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        (mem, storage, mobile, client)
+    }
+
+    fn import_key(
+        mobile: &KeepMobile,
+        keys: &nostr_sdk::Keys,
+    ) -> Result<crate::ShareInfo, KeepMobileError> {
+        use nostr_sdk::ToBech32;
+        let nsec = keys.secret_key().to_bech32().unwrap();
+        mobile.import_nsec(nsec.into_bytes(), "imported".into())
+    }
+
+    /// `group`'s bunker serves nothing from the old record: a new transport
+    /// key, no clients, and no grant under its scope.
+    fn assert_serves_nothing_old(
+        mobile: &KeepMobile,
+        storage: &Arc<dyn SecureStorage>,
+        group: &str,
+    ) {
+        let (transport, _) = load_or_create_bunker_keys(mobile, group).unwrap();
+        assert_ne!(*transport, [5u8; 32]);
+        assert!(config_of(storage, group)
+            .unwrap()
+            .authorized_clients
+            .is_empty());
+        let group_bytes: [u8; 32] = hex::decode(group).unwrap().try_into().unwrap();
+        let scope = grant_scope(&transport, &group_bytes).unwrap();
+        assert!(mobile.load_bunker_permissions(group, &scope).is_empty());
+    }
+
+    // An old record whose move is blocked when the share of the group it
+    // would go to is imported has that group's state erased under it, so
+    // once the move can run the record is discarded rather than given to
+    // the imported share.
+    #[test]
+    fn an_old_record_blocked_while_its_group_was_erased_is_discarded() {
+        let keys = nostr_sdk::Keys::generate();
+        let imported = keys.public_key().to_hex();
+        let imported_group: [u8; 32] = hex::decode(&imported).unwrap().try_into().unwrap();
+        let (mem, storage, mobile, _) =
+            blocked_old_record(&[&group_b()], &group_b(), imported_group);
+
+        import_key(&mobile, &keys).unwrap();
+        mem.hold(&[&group_b(), &imported]);
+        *mem.unreadable.lock().unwrap() = None;
+
+        assert!(mobile
+            .get_bunker_config()
+            .unwrap()
+            .authorized_clients
+            .is_empty());
+        assert!(old_record_bytes(&mem).is_none());
+        assert!(relay_record(&storage, None)
+            .unwrap()
+            .bunker_permissions
+            .is_empty());
+        assert!(grants_of(&storage, Some(&imported)).is_empty());
+        assert_serves_nothing_old(&mobile, &storage, &imported);
+    }
+
+    fn disowned_list(mem: &MemStorage) -> Option<Vec<u8>> {
+        mem.data
+            .lock()
+            .unwrap()
+            .get(crate::BUNKER_OLD_RECORD_DISOWNED_KEY)
+            .cloned()
+    }
+
+    // An old record that goes to another held account once its move can run
+    // moves there as before, whatever was erased while it waited, and the
+    // accounts it may not go to are let go of.
+    #[test]
+    fn an_old_record_for_another_account_still_moves_there() {
+        let keys = nostr_sdk::Keys::generate();
+        let imported = keys.public_key().to_hex();
+        let (mem, storage, mobile, client) = blocked_old_record(&[&group_b()], &group_b(), GROUP_B);
+
+        import_key(&mobile, &keys).unwrap();
+        assert!(disowned_list(&mem).is_some());
+        mem.hold(&[&group_b(), &imported]);
+        *mem.unreadable.lock().unwrap() = None;
+
+        mobile.get_bunker_config().unwrap();
+        assert!(old_record_bytes(&mem).is_none());
+        let moved = config_of(&storage, &group_b()).unwrap();
+        assert_eq!(moved.transport_secret, Some(hex::encode([5u8; 32])));
+        assert_eq!(moved.authorized_clients, vec![client.to_hex()]);
+        assert_eq!(grants_of(&storage, Some(&group_b())), vec![client.to_hex()]);
+        assert!(disowned_list(&mem).is_none());
+        assert_serves_nothing_old(&mobile, &storage, &imported);
+    }
+
+    // A delete that leaves the old record in place for the active account
+    // records the deleted group, so the record is discarded rather than
+    // given to a share of it imported again.
+    #[test]
+    fn an_old_record_left_by_a_delete_does_not_reach_the_share_imported_again() {
+        let keys = nostr_sdk::Keys::generate();
+        let deleted = keys.public_key().to_hex();
+        let deleted_group: [u8; 32] = hex::decode(&deleted).unwrap().try_into().unwrap();
+        let (mem, storage, mobile, _) =
+            blocked_old_record(&[&deleted, &group_b()], &group_b(), deleted_group);
+
+        mobile.delete_share_by_key(deleted.clone()).unwrap();
+        assert!(
+            old_record_bytes(&mem).is_some(),
+            "left for the active account"
+        );
+        import_key(&mobile, &keys).unwrap();
+        mem.hold(&[&group_b(), &deleted]);
+        *mem.unreadable.lock().unwrap() = None;
+
+        mobile.get_bunker_config().unwrap();
+        assert!(old_record_bytes(&mem).is_none());
+        assert!(disowned_list(&mem).is_none());
+        assert!(grants_of(&storage, Some(&deleted)).is_empty());
+        assert_serves_nothing_old(&mobile, &storage, &deleted);
+    }
+
+    // An import whose group cannot be recorded as one the old record may
+    // not go to deletes the record instead, and goes ahead. Grants left in a
+    // global relay config that could not be read then stay under the
+    // deleted transport key's scope, which nothing serves.
+    #[test]
+    fn an_old_record_that_cannot_be_disowned_is_deleted() {
+        let keys = nostr_sdk::Keys::generate();
+        let imported = keys.public_key().to_hex();
+        let imported_group: [u8; 32] = hex::decode(&imported).unwrap().try_into().unwrap();
+        let (mem, storage, mobile, _) =
+            blocked_old_record(&[&group_b()], &group_b(), imported_group);
+        *mem.fail_writes_to.lock().unwrap() = Some(crate::BUNKER_OLD_RECORD_DISOWNED_KEY.into());
+
+        import_key(&mobile, &keys).unwrap();
+        assert!(old_record_bytes(&mem).is_none());
+        *mem.fail_writes_to.lock().unwrap() = None;
+        mem.hold(&[&group_b(), &imported]);
+        *mem.unreadable.lock().unwrap() = None;
+
+        assert!(mobile
+            .get_bunker_config()
+            .unwrap()
+            .authorized_clients
+            .is_empty());
+        assert_serves_nothing_old(&mobile, &storage, &imported);
+    }
+
+    // While the accounts the old record may not go to cannot be read, its
+    // move to the account it resolves to waits, so that account serves
+    // nothing, until the record is discarded by hand.
+    #[test]
+    fn an_unreadable_disowned_list_holds_the_move_back() {
+        let keys = nostr_sdk::Keys::generate();
+        let imported = keys.public_key().to_hex();
+        let imported_group: [u8; 32] = hex::decode(&imported).unwrap().try_into().unwrap();
+        let (mem, storage, mobile, _) =
+            blocked_old_record(&[&group_b()], &group_b(), imported_group);
+
+        import_key(&mobile, &keys).unwrap();
+        mem.hold(&[&group_b(), &imported]);
+        mem.corrupt(crate::BUNKER_OLD_RECORD_DISOWNED_KEY);
+
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert!(matches!(
+            handler.stored_bunker_enabled(&imported),
+            Err(KeepMobileError::BunkerLegacyRecordUnreadable)
+        ));
+        assert!(matches!(
+            mobile.get_bunker_config(),
+            Err(KeepMobileError::BunkerLegacyRecordUnreadable)
+        ));
+        assert!(matches!(
+            handler.legacy_bunker_owner(),
+            Err(KeepMobileError::BunkerLegacyRecordUnreadable)
+        ));
+        assert!(old_record_bytes(&mem).is_some());
+        assert!(config_of(&storage, &imported).is_none());
+        assert!(grants_of(&storage, Some(&imported)).is_empty());
+
+        handler.discard_unreadable_bunker_record(None).unwrap();
+        assert!(old_record_bytes(&mem).is_none());
+        assert!(mobile
+            .get_bunker_config()
+            .unwrap()
+            .authorized_clients
+            .is_empty());
+        assert_serves_nothing_old(&mobile, &storage, &imported);
+    }
+
+    // While a legacy single share's metadata does not read, an import of a
+    // group with bunker state left behind erases it, as that share may or
+    // may not hold the group, so the import starts with a new transport
+    // key, no clients and no old grants.
+    #[test]
+    fn an_import_unsure_of_a_legacy_copy_erases_state_left_behind() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group_b()]);
+        mem.set_active_share_key(Some(group_b())).unwrap();
+        let keys = nostr_sdk::Keys::generate();
+        let imported = keys.public_key().to_hex();
+        let imported_group: [u8; 32] = hex::decode(&imported).unwrap().try_into().unwrap();
+        let client = nostr_sdk::Keys::generate().public_key();
+        let old_transport = seed_account(&mobile, imported_group, &client);
+        mem.legacy_unreadable.store(true, Ordering::Release);
+
+        import_key(&mobile, &keys).unwrap();
+        assert!(mem.data.lock().unwrap().contains_key(&imported));
+        assert!(config_of(&storage, &imported).is_none());
+        assert!(grants_of(&storage, Some(&imported)).is_empty());
+
+        mem.hold(&[&group_b(), &imported]);
+        let (transport, _) = load_or_create_bunker_keys(&mobile, &imported).unwrap();
+        assert_ne!(*transport, old_transport);
+        assert!(config_of(&storage, &imported)
+            .unwrap()
+            .authorized_clients
+            .is_empty());
+        let scope = grant_scope(&transport, &imported_group).unwrap();
+        assert!(mobile.load_bunker_permissions(&imported, &scope).is_empty());
+    }
+
+    // A held group left to erase keeps the grants made under its current
+    // transport key, and loses those under any other, when the erases left
+    // are finished.
+    #[test]
+    fn a_held_group_left_to_erase_keeps_only_its_current_grants() {
+        for stale in [false, true] {
+            let (mem, storage, mobile) = mem_mobile();
+            mem.hold(&[&group(), &group_b()]);
+            let client = nostr_sdk::Keys::generate().public_key();
+            seed_account(&mobile, GROUP, &client);
+            if stale {
+                let key = crate::relay_config_key(Some(&group()));
+                let mut relays = crate::persistence::load_relay_config(&storage, &key)
+                    .unwrap()
+                    .unwrap();
+                relays.bunker_permissions_scope = Some(grant_scope(&[9u8; 32], &GROUP).unwrap());
+                crate::persistence::persist_relay_config(&storage, &key, &relays).unwrap();
+            }
+            crate::persistence::persist_group_set(
+                &storage,
+                crate::BUNKER_ERASE_PENDING_KEY,
+                &[group()],
+            )
+            .unwrap();
+            let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+
+            mobile.get_bunker_config().unwrap();
+            assert!(!erase_list(&storage).contains(&group()), "stale {stale}");
+            assert!(config_of(&storage, &group()).is_some(), "stale {stale}");
+            assert_eq!(
+                grants_of(&storage, Some(&group())).is_empty(),
+                stale,
+                "stale {stale}"
+            );
+        }
+    }
+
+    // A disabled old record reads as turned off for the account it goes to,
+    // even while the accounts it may not go to cannot be read.
+    #[test]
+    fn a_disabled_old_record_reads_turned_off_with_an_unreadable_disowned_list() {
+        let keys = nostr_sdk::Keys::generate();
+        let imported = keys.public_key().to_hex();
+        let imported_group: [u8; 32] = hex::decode(&imported).unwrap().try_into().unwrap();
+        let (mem, storage, mobile, _) =
+            blocked_old_record(&[&group_b()], &group_b(), imported_group);
+        let mut old = load_bunker_config(&storage, crate::BUNKER_CONFIG_STORAGE_KEY)
+            .unwrap()
+            .unwrap();
+        old.enabled = false;
+        persist_bunker_config(&storage, crate::BUNKER_CONFIG_STORAGE_KEY, &old).unwrap();
+
+        import_key(&mobile, &keys).unwrap();
+        mem.hold(&[&group_b(), &imported]);
+        mem.corrupt(crate::BUNKER_OLD_RECORD_DISOWNED_KEY);
+
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert!(matches!(
+            handler.stored_bunker_enabled(&imported),
+            Ok(false)
+        ));
+    }
+
+    // Bunker state left for a group no share holds, by whatever means and
+    // with no erase recorded, is erased when a share of the group is
+    // imported, so it starts with new keys, no clients and no grants.
+    #[test]
+    fn an_import_erases_state_left_for_a_group_not_held() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group_b()]);
+        mem.set_active_share_key(Some(group_b())).unwrap();
+        let keys = nostr_sdk::Keys::generate();
+        let imported = keys.public_key().to_hex();
+        let imported_group: [u8; 32] = hex::decode(&imported).unwrap().try_into().unwrap();
+        let client = nostr_sdk::Keys::generate().public_key();
+        let old_transport = seed_account(&mobile, imported_group, &client);
+        let old_secret = config_of(&storage, &imported).unwrap().connect_secret;
+        assert!(!erase_pending(&mem));
+
+        use nostr_sdk::ToBech32;
+        let nsec = keys.secret_key().to_bech32().unwrap();
+        mobile
+            .import_nsec(nsec.into_bytes(), "imported".into())
+            .unwrap();
+        assert!(config_of(&storage, &imported).is_none());
+        assert!(grants_of(&storage, Some(&imported)).is_empty());
+        assert_eq!(
+            relay_record(&storage, Some(&imported))
+                .unwrap()
+                .frost_relays,
+            vec!["wss://kept.example.com".to_string()]
+        );
+        let (transport, secret) = load_or_create_bunker_keys(&mobile, &imported).unwrap();
+        assert_ne!(*transport, old_transport);
+        assert_ne!(Some(secret.as_str().to_owned()), old_secret);
+        assert!(mobile
+            .get_bunker_config()
+            .unwrap()
+            .authorized_clients
+            .is_empty());
     }
 
     // A bunker access between a delete's mark and its storage delete lets
@@ -11055,6 +11569,7 @@ mod tests {
         *mem.before_delete.lock().unwrap() = Some((
             group(),
             Box::new(move || {
+                seed_account(&accessing, GROUP, &client);
                 accessing.get_bunker_config().unwrap();
                 assert!(!erase_pending(&faulting), "the access let the mark go");
                 faulting.registry_faults.store(100, Ordering::Release);
@@ -11121,24 +11636,69 @@ mod tests {
         assert_eq!(handler.legacy_bunker_owner().unwrap(), None);
     }
 
-    // A share confirmed gone whose erase fails is queued, and a later
-    // access finishes the erase.
+    // A bunker serving the group when it is deleted writes back neither
+    // grants nor keys after the erase before the delete, even when the
+    // shares held cannot be read after it.
     #[test]
-    fn a_gone_share_whose_erase_fails_is_finished_later() {
+    fn a_serving_bunker_writes_nothing_back_after_the_erase_before_a_delete() {
         let (mem, storage, mobile) = mem_mobile();
         mem.hold(&[&group(), &group_b()]);
-        mem.set_active_share_key(Some(group_b())).unwrap();
         let client = nostr_sdk::Keys::generate().public_key();
-        seed_account(&mobile, GROUP, &client);
+        let transport = seed_account(&mobile, GROUP, &client);
+        let generation = *mobile.live_generation.borrow();
+        let serving = Arc::clone(&mobile);
+        let faulting = Arc::clone(&mem);
+        *mem.before_delete.lock().unwrap() = Some((
+            group(),
+            Box::new(move || {
+                serving
+                    .persist_bunker_permissions(
+                        &group(),
+                        vec![remembered(&client)],
+                        &grant_scope(&transport, &GROUP).unwrap(),
+                        || *serving.live_generation.borrow() == generation,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    super::load_or_create_bunker_keys(&serving, &group(), generation),
+                    Err(KeepMobileError::BunkerNotRunning)
+                ));
+                faulting.registry_faults.store(100, Ordering::Release);
+            }),
+        ));
+
+        mobile.delete_share_by_key(group()).unwrap();
+        mem.registry_faults.store(0, Ordering::Release);
+        assert!(mem.before_delete.lock().unwrap().is_none());
+        assert!(!mem.held().contains(&group()));
+        assert!(config_of(&storage, &group()).is_none());
+        assert!(grants_of(&storage, Some(&group())).is_empty());
+    }
+
+    // A delete whose bunker state will not erase is refused, removing no
+    // share and leaving the account selected, and goes ahead once the
+    // fault passes.
+    #[test]
+    fn a_delete_whose_erase_fails_removes_nothing() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        let client = nostr_sdk::Keys::generate().public_key();
+        let transport = seed_account(&mobile, GROUP, &client);
         *mem.fail_deletes_before.lock().unwrap() = Some(bunker_key());
 
         assert!(mobile.delete_share_by_key(group()).is_err());
-        assert!(!mem.held().contains(&group()));
-        assert!(config_of(&storage, &group()).is_some());
-        assert!(erase_pending(&mem));
+        assert!(mem.held().contains(&group()));
+        assert!(matches!(
+            mem.read_active_share_key(),
+            crate::signing_policy::StorageRead::Found { value } if value == group()
+        ));
+        let kept = config_of(&storage, &group()).unwrap();
+        assert_eq!(kept.transport_secret, Some(hex::encode(transport)));
+        assert_eq!(kept.authorized_clients, vec![client.to_hex()]);
 
         *mem.fail_deletes_before.lock().unwrap() = None;
-        mobile.get_bunker_config().unwrap();
+        mobile.delete_share_by_key(group()).unwrap();
+        assert!(!mem.held().contains(&group()));
         assert!(config_of(&storage, &group()).is_none());
         assert!(grants_of(&storage, Some(&group())).is_empty());
         assert!(!erase_pending(&mem));
