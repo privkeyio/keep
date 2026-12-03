@@ -253,6 +253,29 @@ pub struct BunkerClientRecord {
     pub account: Option<String>,
 }
 
+/// The one-shot marks the app kept from before bunker state was per account.
+#[derive(uniffi::Record, Clone, Copy, Debug, Default)]
+pub struct LegacyBunkerMarks {
+    /// A revoke of every client that had not finished.
+    pub revoke_all: bool,
+    /// A rotation of the bunker credentials still owed.
+    pub rotate: bool,
+}
+
+/// What `adopt_legacy_bunker_marks` did.
+#[derive(uniffi::Enum, Clone, Debug, PartialEq, Eq)]
+pub enum LegacyMarkAdoption {
+    /// No account to apply the marks to, or no mark set.
+    NothingToApply,
+    /// The marks were applied to `accounts` on this call. Those in `failed`
+    /// could not be written and are still to apply: a later call applies
+    /// them, and only them. Both lowercase group hex.
+    Applied {
+        accounts: Vec<String>,
+        failed: Vec<String>,
+    },
+}
+
 /// What the stored config says about the clients, read in one go.
 struct ClientConfigSnapshot {
     /// The group the config was read for, lowercase hex.
@@ -765,12 +788,7 @@ impl BunkerHandler {
             if self.mobile.active_bunker_group()?.as_deref() != Some(group) {
                 return Err(KeepMobileError::BunkerConfigChanged);
             }
-            if transport {
-                let secret = Zeroizing::new(keep_core::crypto::try_random_bytes::<32>()?);
-                stored.transport_secret = Some(hex::encode(&secret[..]));
-            }
-            let connect = Zeroizing::new(keep_core::crypto::try_random_bytes::<16>()?);
-            stored.connect_secret = Some(hex::encode(&connect[..]));
+            renew_bunker_secrets(stored, transport)?;
             change(stored);
             crate::persistence::persist_bunker_config(
                 &self.mobile.storage,
@@ -917,7 +935,7 @@ impl BunkerHandler {
     /// its `serving` flag the one `stop_bunker` clears, unless a stop came while
     /// it was starting. `account`, the group a start serves, is refused with
     /// `BunkerConfigChanged` once it is no longer the active one, and with
-    /// `InitializationFailed` once its bunker is turned off. When it is not
+    /// `BunkerTurnedOff` once its bunker is turned off. When it is not
     /// published, the caller stops the server.
     #[allow(clippy::too_many_arguments)]
     fn publish_server(
@@ -933,9 +951,7 @@ impl BunkerHandler {
         let mut lifecycle = self.lifecycle();
         lifecycle.starting = false;
         if std::mem::take(&mut lifecycle.stop_requested) {
-            return Err(KeepMobileError::InitializationFailed {
-                msg: "The bunker was stopped while it was starting".into(),
-            });
+            return Err(KeepMobileError::BunkerStoppedWhileStarting);
         }
         if let Some(account) = account {
             if self.mobile.active_bunker_group()?.as_deref() != Some(account) {
@@ -971,9 +987,7 @@ impl BunkerHandler {
                 .unwrap_or(false)
             };
             if !enabled {
-                return Err(KeepMobileError::InitializationFailed {
-                    msg: "The bunker is turned off for this account".into(),
-                });
+                return Err(KeepMobileError::BunkerTurnedOff);
             }
         }
         *self.bunker_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(PublishedUrl {
@@ -1995,7 +2009,7 @@ impl BunkerHandler {
     ///
     /// `account`, the group hex `get_bunker_config` named, refuses the start
     /// with `BunkerConfigChanged` when the node is built on another account
-    /// or another account is active, and with `InitializationFailed` when
+    /// or another account is active, and with `BunkerTurnedOff` when
     /// that account's bunker is turned off. A refused start stops nothing
     /// and writes nothing.
     #[uniffi::method(default(account = None))]
@@ -2219,18 +2233,7 @@ impl BunkerHandler {
                 .runtime
                 .block_on(async { handler.revoke_all_clients().await });
         }
-        self.record_revoke(
-            &group,
-            |stored| {
-                stored.authorized_clients.clear();
-                stored.client_list_revision = stored.client_list_revision.wrapping_add(1);
-                stored.unsettled_nostrconnect.clear();
-                stored.nostrconnect_relays.clear();
-                stored.client_metadata.clear();
-                stored.pending_revoke_all = true;
-            },
-            None,
-        )?;
+        self.record_revoke(&group, clear_all_clients, None)?;
         self.nostrconnect_listings()
             .retain(|(listed_under, _), _| *listed_under != group);
         Ok(())
@@ -2265,6 +2268,79 @@ impl BunkerHandler {
         self.mobile.clear_legacy_bunker_owner()
     }
 
+    /// Applies the app's marks from before bunker state was per account, in
+    /// one call, and forgets the account `legacy_bunker_owner` names.
+    ///
+    /// The marks go to the account the old settings moved to, while it is
+    /// held or set aside. Once its share is gone, its bunker state is erased
+    /// as a share delete erases it instead. When that account cannot be read
+    /// they go to every account held or set aside,
+    /// the legacy single share included, since any of them may be it. That
+    /// can also revoke clients paired on other accounts since the upgrade,
+    /// so the app calls this once, right after the upgrade and before the
+    /// user pairs anything new.
+    ///
+    /// `revoke_all` revokes every client of each account as
+    /// `revoke_all_clients` does, and `rotate` gives each a new transport
+    /// key as `rotate_bunker_credentials` does. Either gives a new connect
+    /// secret. A bunker running for one of them is stopped first, and the
+    /// caller starts it again. With neither mark set, or no account to
+    /// apply them to, the owner is forgotten and nothing is applied.
+    ///
+    /// The marks and their accounts are stored as a plan before the owner
+    /// is forgotten, and each account leaves the plan once its write lands.
+    /// Until the plan is done every call finishes it, whatever marks it is
+    /// given, and touches no account already done. An account whose write
+    /// fails is returned in `failed` and stays in the plan, without holding
+    /// back the others, and its bunker refuses to start with
+    /// `BunkerLegacyMarksPending` until a later call applies them. An
+    /// account whose share is gone by then leaves the plan unwritten and its
+    /// bunker state erased as a share delete erases it, and is not in
+    /// `accounts`. One whose erase fails is marked to erase, or when that
+    /// mark cannot be written either is in `failed` and stays in the plan.
+    ///
+    /// While the old settings are not moved yet the blocking error is
+    /// returned, and an error when the accounts held cannot be read, none
+    /// of them applying anything. A plan stored that loads but does not
+    /// parse is replaced by one of both marks over every account held or
+    /// set aside, the legacy single share included, as for an owner that
+    /// cannot be read, and left as it is while those accounts cannot be
+    /// read. One that will not load is returned as that error and written
+    /// over by nothing, as the fault may pass. Every bunker refuses to start
+    /// with `BunkerLegacyMarksPending` while the plan does not load or
+    /// parse, and `reset_unreadable_legacy_marks` is the way out of one that
+    /// never loads. An error writing the plan after an account's write
+    /// landed leaves that account applied and still in the plan, so the
+    /// next call applies the marks to it again, which leaves it revoked and
+    /// rotated just the same.
+    pub fn adopt_legacy_bunker_marks(
+        &self,
+        marks: LegacyBunkerMarks,
+    ) -> Result<LegacyMarkAdoption, KeepMobileError> {
+        let _shares = self.mobile.share_locks();
+        let _start_guard = self.start_guard();
+        self.adopt_legacy_marks_locked(marks)
+    }
+
+    /// The way out when `adopt_legacy_bunker_marks` keeps failing with a
+    /// storage error because the plan it left will not load or parse, for
+    /// the app to offer the user as an explicit reset of the bunker
+    /// connections. The plan is replaced by both marks over every account
+    /// held or set aside, the legacy single share included, which are then
+    /// applied as `adopt_legacy_bunker_marks` applies them, and its result
+    /// returned. It revokes more than the lost plan may have named and
+    /// drops nothing.
+    ///
+    /// `StorageNotFound` when no plan is stored and `InvalidInput` when the
+    /// plan loads, and an error when the accounts held cannot be read, all
+    /// writing nothing.
+    pub fn reset_unreadable_legacy_marks(&self) -> Result<LegacyMarkAdoption, KeepMobileError> {
+        let _shares = self.mobile.share_locks();
+        let _start_guard = self.start_guard();
+        self.mobile.reset_unreadable_legacy_marks_plan()?;
+        self.adopt_legacy_marks_locked(LegacyBunkerMarks::default())
+    }
+
     /// Rotate the bunker credentials: generate a fresh transport secret (new
     /// bunker pubkey) and connect secret (new URL) and persist them, so any
     /// previously distributed `bunker://` URL can no longer pair or sign — the
@@ -2272,8 +2348,8 @@ impl BunkerHandler {
     /// in-memory grants); the caller restarts it to obtain and publish the new
     /// URL, and existing clients must re-pair.
     ///
-    /// A start in flight on this handler is cancelled and fails with "The bunker
-    /// was stopped while it was starting"; the caller starts it again.
+    /// A start in flight on this handler is cancelled and fails with
+    /// `BunkerStoppedWhileStarting`; the caller starts it again.
     ///
     /// On `Err`, rotation did NOT happen and the previous (possibly leaked)
     /// credential is still valid — callers must not report success.
@@ -2650,6 +2726,42 @@ fn finish_rollback(
     }
 }
 
+/// Replaces the connect secret, and the transport secret too when
+/// `transport`, zeroizing the ones replaced.
+fn renew_bunker_secrets(
+    stored: &mut crate::persistence::StoredBunkerConfig,
+    transport: bool,
+) -> Result<(), KeepMobileError> {
+    let connect = Zeroizing::new(keep_core::crypto::try_random_bytes::<16>()?);
+    let transport_secret = if transport {
+        Some(Zeroizing::new(keep_core::crypto::try_random_bytes::<32>()?))
+    } else {
+        None
+    };
+    if let Some(secret) = transport_secret {
+        if let Some(old) = stored.transport_secret.as_mut() {
+            old.zeroize();
+        }
+        stored.transport_secret = Some(hex::encode(&secret[..]));
+    }
+    if let Some(old) = stored.connect_secret.as_mut() {
+        old.zeroize();
+    }
+    stored.connect_secret = Some(hex::encode(&connect[..]));
+    Ok(())
+}
+
+/// Unlists every client, with what was kept for each, and marks the revoke
+/// of all of them pending until their grants are dropped.
+fn clear_all_clients(stored: &mut crate::persistence::StoredBunkerConfig) {
+    stored.authorized_clients.clear();
+    stored.client_list_revision = stored.client_list_revision.wrapping_add(1);
+    stored.unsettled_nostrconnect.clear();
+    stored.nostrconnect_relays.clear();
+    stored.client_metadata.clear();
+    stored.pending_revoke_all = true;
+}
+
 /// Runs `f` on `group`'s stored bunker config under its lock, once the
 /// device-wide record from before per-account state is moved. Refused while
 /// that move blocks `group`, since a write here first would keep the record
@@ -2672,9 +2784,10 @@ pub(crate) fn with_bunker_config<T>(
         crate::persistence::load_bunker_config(&mobile.storage, &crate::bunker_config_key(group))?
             .unwrap_or_default();
 
-    // Zeroize the decrypted plaintext secrets in `stored` on every exit path
-    // (the new secrets on success, the loaded old secrets on any error),
-    // since `StoredBunkerConfig` is not `ZeroizeOnDrop`.
+    // Zeroize the plaintext secrets `stored` holds on every exit path, the
+    // loaded ones or those `f` put in their place, since
+    // `StoredBunkerConfig` is not `ZeroizeOnDrop`. A secret `f` replaces is
+    // its to zeroize, as `renew_bunker_secrets` does.
     let result = f(&mut stored);
 
     if let Some(s) = stored.transport_secret.as_mut() {
@@ -2684,6 +2797,18 @@ pub(crate) fn with_bunker_config<T>(
         s.zeroize();
     }
     result
+}
+
+/// `BunkerTurnedOff` unless `group`'s own stored config turns its bunker on,
+/// once the device-wide record from before per-account state is moved, and
+/// `BunkerLegacyMarksPending` while marks from before accounts may not be in
+/// force for it. Callers hold the start lock, which an adoption holds while
+/// it writes its plan, so no plan is written between this and the publish.
+fn refuse_start_of(mobile: &KeepMobile, group: &str) -> Result<(), KeepMobileError> {
+    if !with_bunker_config(mobile, group, |stored| Ok(stored.enabled))? {
+        return Err(KeepMobileError::BunkerTurnedOff);
+    }
+    mobile.refuse_legacy_marks_pending(group)
 }
 
 /// Clears every pending revoke once a serving bunker has persisted its whole
@@ -2778,6 +2903,90 @@ fn load_or_create_bunker_keys(
 }
 
 impl BunkerHandler {
+    /// `adopt_legacy_bunker_marks` with the share locks and the start lock
+    /// held.
+    fn adopt_legacy_marks_locked(
+        &self,
+        marks: LegacyBunkerMarks,
+    ) -> Result<LegacyMarkAdoption, KeepMobileError> {
+        let mut plan = match self.mobile.legacy_marks_plan_or_widened()? {
+            Some(plan) => plan,
+            None => {
+                let groups = self.mobile.legacy_mark_targets()?;
+                if groups.is_empty() || !(marks.revoke_all || marks.rotate) {
+                    self.mobile.clear_legacy_bunker_owner()?;
+                    return Ok(LegacyMarkAdoption::NothingToApply);
+                }
+                let plan = crate::persistence::StoredLegacyMarks {
+                    revoke_all: marks.revoke_all,
+                    rotate: marks.rotate,
+                    groups,
+                };
+                self.mobile.persist_legacy_marks_plan(&plan)?;
+                plan
+            }
+        };
+        // Forgotten on every call while a plan is left, so one stored before
+        // a crash is not followed by a second plan from the owner.
+        self.mobile.clear_legacy_bunker_owner()?;
+        if plan
+            .groups
+            .iter()
+            .any(|group| self.live_handler(group).is_some())
+        {
+            self.stop_serving();
+            if plan.revoke_all {
+                for group in &plan.groups {
+                    if let Some(handler) = self.live_handler(group) {
+                        self.mobile
+                            .runtime
+                            .block_on(async { handler.revoke_all_clients().await });
+                    }
+                }
+            }
+        }
+        let mut accounts = Vec::new();
+        let mut failed = Vec::new();
+        for group in plan.groups.clone() {
+            let written = match self.mobile.legacy_mark_writes_to(&group) {
+                Ok(true) => self.with_bunker_config(&group, |stored| {
+                    renew_bunker_secrets(stored, plan.rotate)?;
+                    if plan.revoke_all {
+                        clear_all_clients(stored);
+                    }
+                    crate::persistence::persist_bunker_config(
+                        &self.mobile.storage,
+                        &crate::bunker_config_key(&group),
+                        stored,
+                    )
+                }),
+                // Gone, with no state left to mark or its state left to erase.
+                Ok(false) => {
+                    plan.groups.retain(|g| *g != group);
+                    self.mobile.persist_legacy_marks_plan(&plan)?;
+                    continue;
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = written {
+                tracing::warn!(error = %e, "the bunker marks from before accounts are not applied to an account yet");
+                failed.push(group);
+                continue;
+            }
+            if plan.revoke_all {
+                if let Err(e) = self.finish_pending_revokes(&group) {
+                    tracing::warn!(error = %e, "revoked grants are still stored; a start will not restore them");
+                }
+                self.nostrconnect_listings()
+                    .retain(|(listed_under, _), _| *listed_under != group);
+            }
+            plan.groups.retain(|g| *g != group);
+            self.mobile.persist_legacy_marks_plan(&plan)?;
+            accounts.push(group);
+        }
+        Ok(LegacyMarkAdoption::Applied { accounts, failed })
+    }
+
     /// The group of the node a start would serve, `None` with no node and
     /// no account named, refused unless its bunker is turned on. With `expected`, refused too unless the node is built
     /// on it and it is the active account, all read without moving the
@@ -2788,9 +2997,6 @@ impl BunkerHandler {
         &self,
         expected: Option<&str>,
     ) -> Result<Option<String>, KeepMobileError> {
-        let turned_off = || KeepMobileError::InitializationFailed {
-            msg: "The bunker is turned off for this account".into(),
-        };
         let node_group = self
             .mobile
             .node
@@ -2812,11 +3018,9 @@ impl BunkerHandler {
             return Err(KeepMobileError::BunkerConfigChanged);
         }
         if expected.is_some() && !self.stored_bunker_enabled(&node_group)? {
-            return Err(turned_off());
+            return Err(KeepMobileError::BunkerTurnedOff);
         }
-        if !with_bunker_config(&self.mobile, &node_group, |stored| Ok(stored.enabled))? {
-            return Err(turned_off());
-        }
+        refuse_start_of(&self.mobile, &node_group)?;
         Ok(Some(node_group))
     }
 
@@ -2983,13 +3187,7 @@ impl BunkerHandler {
                 }
                 Some(_) => {}
                 // A node installed since the check, checked here instead.
-                None => {
-                    if !with_bunker_config(&self.mobile, &group, |stored| Ok(stored.enabled))? {
-                        return Err(KeepMobileError::InitializationFailed {
-                            msg: "The bunker is turned off for this account".into(),
-                        });
-                    }
-                }
+                None => refuse_start_of(&self.mobile, &group)?,
             }
             let local_complete = {
                 let meta = &node.share_package().metadata;
@@ -3224,6 +3422,9 @@ mod tests {
         fail_deletes_before: Mutex<Option<String>>,
         /// The group of the legacy single share, when one is stored.
         legacy: Mutex<Option<String>>,
+        /// The legacy single share reports present, but its metadata does
+        /// not read, as the platform's `has_share` answers on a fault.
+        legacy_unreadable: AtomicBool,
         /// Run once, on the first load of its key.
         on_load: KeyHook,
         /// Run once, on the first delete of its key, before anything goes.
@@ -3320,9 +3521,12 @@ mod tests {
             unimplemented!()
         }
         fn has_share(&self) -> bool {
-            self.legacy.lock().unwrap().is_some()
+            self.legacy.lock().unwrap().is_some() || self.legacy_unreadable.load(Ordering::Acquire)
         }
         fn get_share_metadata(&self) -> Option<ShareMetadataInfo> {
+            if self.legacy_unreadable.load(Ordering::Acquire) {
+                return None;
+            }
             self.legacy
                 .lock()
                 .unwrap()
@@ -3338,6 +3542,7 @@ mod tests {
         }
         fn delete_share(&self) -> Result<(), KeepMobileError> {
             *self.legacy.lock().unwrap() = None;
+            self.legacy_unreadable.store(false, Ordering::Release);
             Ok(())
         }
         fn store_share_by_key(
@@ -4157,18 +4362,19 @@ mod tests {
 
         handler.lifecycle().starting = true;
         handler.stop_bunker();
-        let published = handler
-            .publish_server(
-                "bunker://".into(),
-                &engine,
-                Arc::new(AtomicBool::new(true)),
-                *mobile.live_generation.borrow(),
-                &group(),
-                tokio::sync::oneshot::channel().0,
-                None,
-            )
-            .is_ok();
-        assert!(!published);
+        let published = handler.publish_server(
+            "bunker://".into(),
+            &engine,
+            Arc::new(AtomicBool::new(true)),
+            *mobile.live_generation.borrow(),
+            &group(),
+            tokio::sync::oneshot::channel().0,
+            None,
+        );
+        assert!(
+            matches!(published, Err(KeepMobileError::BunkerStoppedWhileStarting)),
+            "{published:?}"
+        );
         assert!(handler.live_handler(&group()).is_none());
         assert!(handler.get_bunker_url().is_none());
 
@@ -4204,7 +4410,7 @@ mod tests {
                 tokio::sync::oneshot::channel().0,
                 None
             )
-            .is_err());
+            .is_err_and(|e| matches!(e, KeepMobileError::BunkerStoppedWhileStarting)));
 
         let idle = BunkerHandler::new(Arc::clone(&mobile));
         idle.stop_bunker();
@@ -9952,7 +10158,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             start(node_group.clone()),
-            Err(KeepMobileError::InitializationFailed { msg }) if msg.contains("turned off")
+            Err(KeepMobileError::BunkerTurnedOff)
         ));
     }
 
@@ -10037,7 +10243,7 @@ mod tests {
                 );
             } else {
                 assert!(
-                    matches!(&result, Err(KeepMobileError::InitializationFailed { msg }) if msg.contains("turned off")),
+                    matches!(&result, Err(KeepMobileError::BunkerTurnedOff)),
                     "{result:?}"
                 );
             }
@@ -10074,7 +10280,7 @@ mod tests {
             None,
         );
         assert!(
-            matches!(&result, Err(KeepMobileError::InitializationFailed { msg }) if msg.contains("turned off")),
+            matches!(&result, Err(KeepMobileError::BunkerTurnedOff)),
             "{result:?}"
         );
         assert!(matches!(handler.get_bunker_status(), BunkerStatus::Stopped));
@@ -10103,7 +10309,7 @@ mod tests {
             Some(node_group.clone()),
         );
         assert!(
-            matches!(&result, Err(KeepMobileError::InitializationFailed { msg }) if msg.contains("turned off")),
+            matches!(&result, Err(KeepMobileError::BunkerTurnedOff)),
             "{result:?}"
         );
         assert_eq!(*mem.data.lock().unwrap(), data, "a refused start writes");
@@ -10215,7 +10421,7 @@ mod tests {
             Some(&node_group),
         );
         assert!(
-            matches!(&published, Err(KeepMobileError::InitializationFailed { msg }) if msg.contains("turned off")),
+            matches!(&published, Err(KeepMobileError::BunkerTurnedOff)),
             "{published:?}"
         );
         assert!(handler.live_handler(&node_group).is_none());
@@ -10284,7 +10490,7 @@ mod tests {
             if case == "another owner" {
                 assert!(!read_only.unwrap(), "{case}");
                 assert!(
-                    matches!(&result, Err(KeepMobileError::InitializationFailed { msg }) if msg.contains("turned off")),
+                    matches!(&result, Err(KeepMobileError::BunkerTurnedOff)),
                     "{case}: {result:?}"
                 );
             } else {
@@ -11153,5 +11359,1227 @@ mod tests {
         assert_eq!(name, format!("App {}", &pubkey[..8]));
         running.abort();
         mobile.runtime.block_on(client.disconnect());
+    }
+
+    const GROUP_C: [u8; 32] = [11; 32];
+
+    fn group_c() -> String {
+        hex::encode(GROUP_C)
+    }
+
+    fn owner_bytes(mem: &MemStorage) -> Option<Vec<u8>> {
+        mem.data
+            .lock()
+            .unwrap()
+            .get(crate::BUNKER_LEGACY_OWNER_KEY)
+            .cloned()
+    }
+
+    fn plan_of(mem: &MemStorage) -> Option<crate::persistence::StoredLegacyMarks> {
+        mem.data
+            .lock()
+            .unwrap()
+            .get(crate::BUNKER_LEGACY_MARKS_KEY)
+            .map(|data| serde_json::from_slice(data).unwrap())
+    }
+
+    const BOTH: LegacyBunkerMarks = LegacyBunkerMarks {
+        revoke_all: true,
+        rotate: true,
+    };
+
+    fn applied(accounts: &[String], failed: &[String]) -> LegacyMarkAdoption {
+        LegacyMarkAdoption::Applied {
+            accounts: accounts.to_vec(),
+            failed: failed.to_vec(),
+        }
+    }
+
+    /// Makes the owner key one that will not parse, so the owner is
+    /// unreadable.
+    fn owner_unreadable(mem: &MemStorage) {
+        mem.data
+            .lock()
+            .unwrap()
+            .insert(crate::BUNKER_LEGACY_OWNER_KEY.into(), b"not json".to_vec());
+    }
+
+    fn lists(mobile: &KeepMobile, group: &str) -> bool {
+        mobile
+            .nostrconnect_listings
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(g, _)| g == group)
+    }
+
+    /// Asserts `group` was revoked and rotated since `before`: no clients,
+    /// grants or listings left, and new keys.
+    fn assert_adopted(mobile: &KeepMobile, group: &str, before: &StoredBunkerConfig) {
+        let after = config_of(&mobile.storage, group).unwrap();
+        assert!(after.authorized_clients.is_empty(), "{group}");
+        assert!(after.client_metadata.is_empty(), "{group}");
+        assert_ne!(after.transport_secret, before.transport_secret, "{group}");
+        assert_ne!(after.connect_secret, before.connect_secret, "{group}");
+        assert!(after.transport_secret.is_some() && after.connect_secret.is_some());
+        assert!(
+            grants_of(&mobile.storage, Some(group)).is_empty(),
+            "{group}"
+        );
+        assert!(!lists(mobile, group), "{group}");
+    }
+
+    /// Asserts `group`'s config is as `before`: keys and clients.
+    fn assert_untouched(
+        storage: &Arc<dyn SecureStorage>,
+        group: &str,
+        before: &StoredBunkerConfig,
+    ) {
+        let after = config_of(storage, group).unwrap();
+        assert_eq!(after.transport_secret, before.transport_secret, "{group}");
+        assert_eq!(after.connect_secret, before.connect_secret, "{group}");
+        assert_eq!(
+            after.authorized_clients, before.authorized_clients,
+            "{group}"
+        );
+    }
+
+    /// Seeds each of `groups` with a client, returning their configs.
+    fn seed_all(mobile: &KeepMobile, groups: &[[u8; 32]]) -> Vec<(String, StoredBunkerConfig)> {
+        groups
+            .iter()
+            .map(|g| {
+                seed_account(mobile, *g, &nostr_sdk::Keys::generate().public_key());
+                let hex = hex::encode(g);
+                let config = config_of(&mobile.storage, &hex).unwrap();
+                (hex, config)
+            })
+            .collect()
+    }
+
+    // An owner key that will not decrypt reads as unreadable, as one that
+    // will not parse does, while an absent one is no owner.
+    #[test]
+    fn an_owner_key_that_will_not_decrypt_is_unreadable_and_an_absent_one_is_none() {
+        let (mem, storage, mobile) = mem_mobile();
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(handler.legacy_bunker_owner().unwrap(), None);
+        crate::persistence::persist_group_set(&storage, crate::BUNKER_LEGACY_OWNER_KEY, &[group()])
+            .unwrap();
+        assert_eq!(handler.legacy_bunker_owner().unwrap(), Some(group()));
+        mem.corrupt(crate::BUNKER_LEGACY_OWNER_KEY);
+        assert!(matches!(
+            handler.legacy_bunker_owner(),
+            Err(KeepMobileError::BunkerLegacyOwnerUnreadable)
+        ));
+    }
+
+    // With the owner known, the marks go to it alone: its clients, grants
+    // and listings go, its keys are new, the bunker running for it stops
+    // with its engine's clients revoked, and the owner is forgotten. Another
+    // account is untouched.
+    #[test]
+    fn adopting_marks_applies_them_to_the_known_owner_alone() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        let client = nostr_sdk::Keys::generate().public_key();
+        write_legacy(&storage, &client, Some(GROUP));
+        let b = seed_all(&mobile, &[GROUP_B]);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(handler.legacy_bunker_owner().unwrap(), Some(group()));
+        mobile.nostrconnect_listings.lock().unwrap().insert(
+            (group(), client),
+            NostrconnectListing {
+                id: 7,
+                state: ListingState::Unfinished,
+            },
+        );
+        let before = config_of(&storage, &group()).unwrap();
+        let (engine, permissions) = engine_knowing(&client);
+        let serving = Arc::new(AtomicBool::new(true));
+        handler
+            .publish_server(
+                String::new(),
+                &engine,
+                Arc::clone(&serving),
+                *mobile.live_generation.borrow(),
+                &group(),
+                tokio::sync::oneshot::channel().0,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group()], &[])
+        );
+        assert_adopted(&mobile, &group(), &before);
+        assert!(!serving.load(Ordering::Acquire), "the running bunker stops");
+        assert!(
+            mobile
+                .runtime
+                .block_on(permissions.lock())
+                .get_app(&client)
+                .is_none(),
+            "its engine no longer serves the client"
+        );
+        assert_untouched(&storage, &group_b(), &b[0].1);
+        assert!(lists(&mobile, &group_b()));
+        assert_eq!(grants_of(&storage, Some(&group_b())).len(), 1);
+        assert!(owner_bytes(&mem).is_none());
+        assert!(plan_of(&mem).is_none());
+        assert_eq!(handler.legacy_bunker_owner().unwrap(), None);
+    }
+
+    // A bunker running for an account the marks do not go to keeps running.
+    #[test]
+    fn adopting_marks_leaves_a_bunker_running_for_another_account() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        let client = nostr_sdk::Keys::generate().public_key();
+        write_legacy(&storage, &client, Some(GROUP));
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(handler.legacy_bunker_owner().unwrap(), Some(group()));
+        let other = nostr_sdk::Keys::generate().public_key();
+        let (engine, permissions) = engine_knowing(&other);
+        let serving = Arc::new(AtomicBool::new(true));
+        handler
+            .publish_server(
+                String::new(),
+                &engine,
+                Arc::clone(&serving),
+                *mobile.live_generation.borrow(),
+                &group_b(),
+                tokio::sync::oneshot::channel().0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group()], &[])
+        );
+        assert!(serving.load(Ordering::Acquire));
+        assert!(handler.live_handler(&group_b()).is_some());
+        assert!(mobile
+            .runtime
+            .block_on(permissions.lock())
+            .get_app(&other)
+            .is_some());
+    }
+
+    // A rotation alone gives new keys and keeps the clients listed, and a
+    // revoke alone keeps the transport key.
+    #[test]
+    fn adopting_one_mark_applies_only_that_mark() {
+        for (marks, rotated, revoked) in [
+            (
+                LegacyBunkerMarks {
+                    revoke_all: false,
+                    rotate: true,
+                },
+                true,
+                false,
+            ),
+            (
+                LegacyBunkerMarks {
+                    revoke_all: true,
+                    rotate: false,
+                },
+                false,
+                true,
+            ),
+        ] {
+            let (mem, storage, mobile) = mem_mobile();
+            mem.hold(&[&group()]);
+            let client = nostr_sdk::Keys::generate().public_key();
+            write_legacy(&storage, &client, Some(GROUP));
+            let handler = BunkerHandler::new(Arc::clone(&mobile));
+            assert_eq!(handler.legacy_bunker_owner().unwrap(), Some(group()));
+            let before = config_of(&storage, &group()).unwrap();
+            handler.adopt_legacy_bunker_marks(marks).unwrap();
+            let after = config_of(&storage, &group()).unwrap();
+            assert_eq!(after.transport_secret != before.transport_secret, rotated);
+            assert_ne!(after.connect_secret, before.connect_secret);
+            assert_eq!(after.authorized_clients.is_empty(), revoked);
+        }
+    }
+
+    // An owner no longer held whose account still has bunker state has its
+    // config, grants and listings erased in the one call, rewritten by
+    // nothing and left to erase by nothing. One with no config has nothing
+    // to apply.
+    #[test]
+    fn adopting_marks_for_an_owner_no_longer_held_erases_its_bunker_state() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        seed_all(&mobile, &[GROUP_B]);
+        let key = crate::bunker_config_key(&group_b());
+        let stored = mem.data.lock().unwrap().get(&key).cloned().unwrap();
+        crate::persistence::persist_group_set(
+            &storage,
+            crate::BUNKER_LEGACY_OWNER_KEY,
+            &[group_b()],
+        )
+        .unwrap();
+        assert!(!grants_of(&storage, Some(&group_b())).is_empty());
+        assert!(lists(&mobile, &group_b()));
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            LegacyMarkAdoption::NothingToApply
+        );
+        assert_ne!(mem.data.lock().unwrap().get(&key), Some(&stored));
+        assert!(config_of(&storage, &group_b()).is_none());
+        assert!(grants_of(&storage, Some(&group_b())).is_empty());
+        assert!(!lists(&mobile, &group_b()));
+        assert!(!erase_pending(&mem));
+        assert!(plan_of(&mem).is_none());
+        assert!(owner_bytes(&mem).is_none());
+
+        crate::persistence::persist_group_set(
+            &storage,
+            crate::BUNKER_LEGACY_OWNER_KEY,
+            &[group_c()],
+        )
+        .unwrap();
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            LegacyMarkAdoption::NothingToApply
+        );
+        assert!(config_of(&storage, &group_c()).is_none());
+        assert!(!erase_pending(&mem));
+        assert!(owner_bytes(&mem).is_none());
+    }
+
+    // An account in the plan whose share is gone since has its config,
+    // grants and listings erased in the one call, not rewritten, and leaves
+    // the plan.
+    #[test]
+    fn adopting_marks_for_a_planned_account_gone_since_erases_its_bunker_state() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        let before = seed_all(&mobile, &[GROUP, GROUP_B]);
+        assert!(!grants_of(&storage, Some(&group_b())).is_empty());
+        store_plan(&storage, &[group(), group_b()]);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group()], &[])
+        );
+        assert_adopted(&mobile, &group(), &before[0].1);
+        assert!(config_of(&storage, &group_b()).is_none());
+        assert!(grants_of(&storage, Some(&group_b())).is_empty());
+        assert!(!lists(&mobile, &group_b()));
+        assert!(!erase_pending(&mem));
+        assert!(plan_of(&mem).is_none());
+    }
+
+    /// Makes the erase of `group_b()`'s bunker config fail and the list of
+    /// states left to erase unreadable, or neither.
+    fn erase_and_list_fail(mem: &MemStorage, fail: bool) {
+        *mem.fail_deletes_before.lock().unwrap() =
+            fail.then(|| crate::bunker_config_key(&group_b()));
+        *mem.unreadable.lock().unwrap() = fail.then(|| crate::BUNKER_ERASE_PENDING_KEY.to_owned());
+    }
+
+    /// Asserts `group_b()` imported again starts with no client of its old
+    /// config and a transport key of its own.
+    fn assert_imported_afresh(
+        mobile: &KeepMobile,
+        storage: &Arc<dyn SecureStorage>,
+        old: &StoredBunkerConfig,
+    ) {
+        mobile.erase_pending_before_import(&group_b()).unwrap();
+        assert!(config_of(storage, &group_b()).is_none());
+        load_or_create_bunker_keys(mobile, &group_b()).unwrap();
+        let fresh = config_of(storage, &group_b()).unwrap();
+        assert!(fresh.authorized_clients.is_empty());
+        assert!(fresh.transport_secret.is_some());
+        assert_ne!(fresh.transport_secret, old.transport_secret);
+        assert!(grants_of(storage, Some(&group_b())).is_empty());
+    }
+
+    // An owner no longer held whose erase fails while the list of states
+    // left to erase cannot be read is kept, with an error, so its config is
+    // never left recorded nowhere. Once the faults pass the next call
+    // erases it, and the group imported again starts afresh.
+    #[test]
+    fn an_owner_whose_erase_cannot_be_recorded_is_kept_until_it_erases() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        let before = seed_all(&mobile, &[GROUP_B]);
+        crate::persistence::persist_group_set(
+            &storage,
+            crate::BUNKER_LEGACY_OWNER_KEY,
+            &[group_b()],
+        )
+        .unwrap();
+        let owner = owner_bytes(&mem);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        erase_and_list_fail(&mem, true);
+        let result = handler.adopt_legacy_bunker_marks(BOTH);
+        assert!(
+            matches!(&result, Err(KeepMobileError::StorageError { msg }) if msg == "the record will not decrypt"),
+            "{result:?}"
+        );
+        assert_eq!(owner_bytes(&mem), owner);
+        let kept = config_of(&storage, &group_b()).unwrap();
+        assert_eq!(kept.transport_secret, before[0].1.transport_secret);
+        assert_eq!(kept.authorized_clients, before[0].1.authorized_clients);
+        assert!(plan_of(&mem).is_none());
+
+        erase_and_list_fail(&mem, false);
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            LegacyMarkAdoption::NothingToApply
+        );
+        assert!(config_of(&storage, &group_b()).is_none());
+        assert!(owner_bytes(&mem).is_none());
+        assert_imported_afresh(&mobile, &storage, &before[0].1);
+    }
+
+    // A planned account gone since whose erase fails while the list of
+    // states left to erase cannot be read stays in the plan as `failed`.
+    // Once the faults pass the next call erases it, and the group imported
+    // again starts afresh.
+    #[test]
+    fn a_planned_account_whose_erase_cannot_be_recorded_stays_until_it_erases() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        let before = seed_all(&mobile, &[GROUP, GROUP_B]);
+        store_plan(&storage, &[group(), group_b()]);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        erase_and_list_fail(&mem, true);
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group()], &[group_b()])
+        );
+        assert_adopted(&mobile, &group(), &before[0].1);
+        assert_eq!(plan_of(&mem).unwrap().groups, vec![group_b()]);
+        let kept = config_of(&storage, &group_b()).unwrap();
+        assert_eq!(kept.transport_secret, before[1].1.transport_secret);
+        assert_eq!(kept.authorized_clients, before[1].1.authorized_clients);
+
+        erase_and_list_fail(&mem, false);
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[], &[])
+        );
+        assert!(plan_of(&mem).is_none());
+        assert!(config_of(&storage, &group_b()).is_none());
+        assert_imported_afresh(&mobile, &storage, &before[1].1);
+    }
+
+    // With the owner unreadable, every account held or set aside, the
+    // legacy single share included, gets the marks.
+    #[test]
+    fn adopting_marks_with_the_owner_unreadable_applies_them_to_every_account() {
+        let (mem, _storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        mem.quarantined.lock().unwrap().push(group_b());
+        *mem.legacy.lock().unwrap() = Some(group_c());
+        let before = seed_all(&mobile, &[GROUP, GROUP_B, GROUP_C]);
+        for (g, _) in &before {
+            assert!(lists(&mobile, g));
+        }
+        mem.data
+            .lock()
+            .unwrap()
+            .insert(crate::BUNKER_LEGACY_OWNER_KEY.into(), b"[]".to_vec());
+        mem.corrupt(crate::BUNKER_LEGACY_OWNER_KEY);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group(), group_b(), group_c()], &[])
+        );
+        for (g, before) in &before {
+            assert_adopted(&mobile, g, before);
+        }
+        assert!(owner_bytes(&mem).is_none());
+        assert!(plan_of(&mem).is_none());
+    }
+
+    // A held group that is not a 32-byte key never enters the plan, which
+    // would otherwise be stored in a form no later call can load.
+    #[test]
+    fn adopting_marks_with_the_owner_unreadable_leaves_out_a_malformed_group() {
+        let (mem, _storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        *mem.legacy.lock().unwrap() = Some("ab".repeat(16));
+        let before = seed_all(&mobile, &[GROUP]);
+        mem.data
+            .lock()
+            .unwrap()
+            .insert(crate::BUNKER_LEGACY_OWNER_KEY.into(), b"[]".to_vec());
+        mem.corrupt(crate::BUNKER_LEGACY_OWNER_KEY);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group()], &[])
+        );
+        for (g, before) in &before {
+            assert_adopted(&mobile, g, before);
+        }
+        assert!(plan_of(&mem).is_none());
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            LegacyMarkAdoption::NothingToApply
+        );
+    }
+
+    // A legacy single share reported present whose group does not read
+    // fails the plan, writing nothing, rather than be skipped or guessed.
+    #[test]
+    fn adopting_marks_with_a_legacy_share_whose_group_does_not_read_writes_nothing() {
+        let (mem, _storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        seed_all(&mobile, &[GROUP]);
+        owner_unreadable(&mem);
+        mem.legacy_unreadable.store(true, Ordering::Release);
+        let before = mem.data.lock().unwrap().clone();
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let result = handler.adopt_legacy_bunker_marks(BOTH);
+        assert!(
+            matches!(&result, Err(KeepMobileError::StorageError { msg }) if msg == "The share registry cannot be read"),
+            "{result:?}"
+        );
+        assert_eq!(*mem.data.lock().unwrap(), before);
+    }
+
+    // With the owner unreadable and the accounts held unreadable too,
+    // nothing changes.
+    #[test]
+    fn adopting_marks_with_neither_owner_nor_accounts_readable_changes_nothing() {
+        let (mem, _storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        seed_all(&mobile, &[GROUP]);
+        let before = mem.data.lock().unwrap().clone();
+        mem.corrupt(crate::BUNKER_LEGACY_OWNER_KEY);
+        mem.registry_faults.store(usize::MAX, Ordering::Release);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let result = handler.adopt_legacy_bunker_marks(BOTH);
+        assert!(
+            matches!(&result, Err(KeepMobileError::StorageError { msg }) if msg == "The share registry cannot be read"),
+            "{result:?}"
+        );
+        assert_eq!(*mem.data.lock().unwrap(), before);
+    }
+
+    // While the old record blocks the move, adopting returns that error and
+    // changes nothing.
+    #[test]
+    fn adopting_marks_while_the_move_is_blocked_changes_nothing() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        seed_all(&mobile, &[GROUP_B]);
+        write_legacy(
+            &storage,
+            &nostr_sdk::Keys::generate().public_key(),
+            Some(GROUP),
+        );
+        mem.corrupt(crate::BUNKER_CONFIG_STORAGE_KEY);
+        crate::persistence::persist_group_set(
+            &storage,
+            crate::BUNKER_LEGACY_OWNER_KEY,
+            &[group_b()],
+        )
+        .unwrap();
+        let before = mem.data.lock().unwrap().clone();
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert!(matches!(
+            handler.adopt_legacy_bunker_marks(BOTH),
+            Err(KeepMobileError::BunkerLegacyRecordUnreadable)
+        ));
+        assert_eq!(*mem.data.lock().unwrap(), before);
+
+        // A move blocked on one account holds back an owner named for
+        // another as well.
+        *mem.unreadable.lock().unwrap() = None;
+        let mut legacy = load_bunker_config(&storage, crate::BUNKER_CONFIG_STORAGE_KEY)
+            .unwrap()
+            .unwrap();
+        legacy.migrated_to = Some(group());
+        persist_bunker_config(&storage, crate::BUNKER_CONFIG_STORAGE_KEY, &legacy).unwrap();
+        mem.data
+            .lock()
+            .unwrap()
+            .insert(bunker_key(), b"{}".to_vec());
+        mem.corrupt(&bunker_key());
+        let before = mem.data.lock().unwrap().clone();
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let result = handler.adopt_legacy_bunker_marks(BOTH);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(*mem.data.lock().unwrap(), before);
+    }
+
+    // With no old record and no owner, or with no mark set, there is
+    // nothing to apply and no state changes, and the owner is forgotten.
+    #[test]
+    fn adopting_marks_with_nothing_to_apply_says_so() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        seed_all(&mobile, &[GROUP]);
+        let before = mem.data.lock().unwrap().clone();
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            LegacyMarkAdoption::NothingToApply
+        );
+        assert_eq!(*mem.data.lock().unwrap(), before);
+
+        crate::persistence::persist_group_set(&storage, crate::BUNKER_LEGACY_OWNER_KEY, &[group()])
+            .unwrap();
+        assert_eq!(
+            handler
+                .adopt_legacy_bunker_marks(LegacyBunkerMarks::default())
+                .unwrap(),
+            LegacyMarkAdoption::NothingToApply
+        );
+        assert_eq!(*mem.data.lock().unwrap(), before);
+    }
+
+    // A write that fails for the second account leaves the first done and
+    // the second in the plan. The retry finishes the second without
+    // rotating the first again, and the call after has nothing to apply.
+    #[test]
+    fn adopting_marks_retries_only_the_accounts_whose_write_failed() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        let before = seed_all(&mobile, &[GROUP, GROUP_B]);
+        owner_unreadable(&mem);
+        *mem.fail_writes_to.lock().unwrap() = Some(crate::bunker_config_key(&group_b()));
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group()], &[group_b()])
+        );
+        assert_adopted(&mobile, &group(), &before[0].1);
+        assert_untouched(&storage, &group_b(), &before[1].1);
+        assert!(lists(&mobile, &group_b()));
+        assert_eq!(plan_of(&mem).unwrap().groups, vec![group_b()]);
+        assert!(owner_bytes(&mem).is_none());
+        let first = config_of(&storage, &group()).unwrap();
+
+        *mem.fail_writes_to.lock().unwrap() = None;
+        assert_eq!(
+            handler
+                .adopt_legacy_bunker_marks(LegacyBunkerMarks::default())
+                .unwrap(),
+            applied(&[group_b()], &[]),
+            "the plan's marks apply, whatever the call names"
+        );
+        assert_untouched(&storage, &group(), &first);
+        assert_adopted(&mobile, &group_b(), &before[1].1);
+        assert!(plan_of(&mem).is_none());
+        let done = mem.data.lock().unwrap().clone();
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            LegacyMarkAdoption::NothingToApply
+        );
+        assert_eq!(*mem.data.lock().unwrap(), done);
+    }
+
+    // An account whose config will not load stays failed and in the plan,
+    // without holding back the others.
+    #[test]
+    fn adopting_marks_skips_past_an_account_whose_config_does_not_load() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b(), &group_c()]);
+        let before = seed_all(&mobile, &[GROUP, GROUP_B, GROUP_C]);
+        owner_unreadable(&mem);
+        mem.corrupt(&crate::bunker_config_key(&group_b()));
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group(), group_c()], &[group_b()])
+        );
+        assert_adopted(&mobile, &group(), &before[0].1);
+        assert_adopted(&mobile, &group_c(), &before[2].1);
+        let done = [
+            config_of(&storage, &group()).unwrap(),
+            config_of(&storage, &group_c()).unwrap(),
+        ];
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[], &[group_b()])
+        );
+        assert_untouched(&storage, &group(), &done[0]);
+        assert_untouched(&storage, &group_c(), &done[1]);
+        assert_eq!(plan_of(&mem).unwrap().groups, vec![group_b()]);
+    }
+
+    /// Runs an adoption on `mobile` that a hook cuts short as a crash would,
+    /// and returns an instance started again on the same storage.
+    fn adopt_cut_short(
+        mobile: &Arc<KeepMobile>,
+        storage: &Arc<dyn SecureStorage>,
+    ) -> Arc<KeepMobile> {
+        let handler = BunkerHandler::new(Arc::clone(mobile));
+        let cut_short = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handler.adopt_legacy_bunker_marks(BOTH)
+        }));
+        assert!(cut_short.is_err(), "the hook ran");
+        Arc::new(KeepMobile::new(Arc::clone(storage)).unwrap())
+    }
+
+    // A crash once the plan is stored, before the owner is forgotten,
+    // applies nothing yet, and the next call works from the plan.
+    #[test]
+    fn adopting_marks_cut_short_after_the_plan_is_stored_resumes_it() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        let before = seed_all(&mobile, &[GROUP, GROUP_B]);
+        owner_unreadable(&mem);
+        *mem.before_delete.lock().unwrap() = Some((
+            crate::BUNKER_LEGACY_OWNER_KEY.into(),
+            Box::new(|| panic!("the process exits")),
+        ));
+        let mobile = adopt_cut_short(&mobile, &storage);
+        assert_eq!(plan_of(&mem).unwrap().groups, vec![group(), group_b()]);
+        assert!(owner_bytes(&mem).is_some());
+        for (g, config) in &before {
+            assert_untouched(&storage, g, config);
+        }
+        mem.hold(&[&group(), &group_b(), &group_c()]);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(
+            handler
+                .adopt_legacy_bunker_marks(LegacyBunkerMarks::default())
+                .unwrap(),
+            applied(&[group(), group_b()], &[]),
+            "the stored plan, not the accounts held now"
+        );
+        assert!(config_of(&storage, &group_c()).is_none());
+        assert!(owner_bytes(&mem).is_none());
+        assert!(plan_of(&mem).is_none());
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            LegacyMarkAdoption::NothingToApply
+        );
+    }
+
+    // A crash once the owner is forgotten, before any account is written,
+    // leaves the plan, which the next call finishes.
+    #[test]
+    fn adopting_marks_cut_short_after_the_owner_is_forgotten_resumes_the_plan() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        let before = seed_all(&mobile, &[GROUP]);
+        owner_unreadable(&mem);
+        *mem.on_delete.lock().unwrap() = Some((
+            crate::BUNKER_LEGACY_OWNER_KEY.into(),
+            Box::new(|| panic!("the process exits")),
+        ));
+        let mobile = adopt_cut_short(&mobile, &storage);
+        assert!(owner_bytes(&mem).is_none());
+        assert_eq!(plan_of(&mem).unwrap().groups, vec![group()]);
+        assert_untouched(&storage, &group(), &before[0].1);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group()], &[])
+        );
+        let after = config_of(&storage, &group()).unwrap();
+        assert!(after.authorized_clients.is_empty());
+        assert_ne!(after.transport_secret, before[0].1.transport_secret);
+        assert!(plan_of(&mem).is_none());
+    }
+
+    // A crash in the middle of the accounts leaves those done out of the
+    // plan, so the next call finishes the rest and does not rotate them
+    // again. A plan update that fails after an account's write is returned,
+    // and that account is applied again on the next call.
+    #[test]
+    fn adopting_marks_cut_short_between_accounts_finishes_only_the_rest() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        let before = seed_all(&mobile, &[GROUP, GROUP_B]);
+        owner_unreadable(&mem);
+        *mem.on_load.lock().unwrap() = Some((
+            crate::bunker_config_key(&group_b()),
+            Box::new(|| panic!("the process exits")),
+        ));
+        let mobile = adopt_cut_short(&mobile, &storage);
+        assert_adopted(&mobile, &group(), &before[0].1);
+        assert_untouched(&storage, &group_b(), &before[1].1);
+        assert_eq!(plan_of(&mem).unwrap().groups, vec![group_b()]);
+        let first = config_of(&storage, &group()).unwrap();
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group_b()], &[])
+        );
+        assert_untouched(&storage, &group(), &first);
+        assert_adopted(&mobile, &group_b(), &before[1].1);
+
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        let before = seed_all(&mobile, &[GROUP]);
+        owner_unreadable(&mem);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let failing = Arc::clone(&mem);
+        *mem.on_load.lock().unwrap() = Some((
+            bunker_key(),
+            Box::new(move || {
+                *failing.fail_deletes_before.lock().unwrap() =
+                    Some(crate::BUNKER_LEGACY_MARKS_KEY.into());
+            }),
+        ));
+        assert!(handler.adopt_legacy_bunker_marks(BOTH).is_err());
+        assert_adopted(&mobile, &group(), &before[0].1);
+        assert_eq!(plan_of(&mem).unwrap().groups, vec![group()]);
+        let first = config_of(&storage, &group()).unwrap();
+        *mem.fail_deletes_before.lock().unwrap() = None;
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group()], &[])
+        );
+        assert_ne!(
+            config_of(&storage, &group()).unwrap().transport_secret,
+            first.transport_secret
+        );
+        assert!(plan_of(&mem).is_none());
+    }
+
+    fn bad_plans() -> [Vec<u8>; 2] {
+        [
+            b"not json".to_vec(),
+            serde_json::to_vec(&serde_json::json!({
+                "revoke_all": false, "rotate": false, "groups": ["AB".repeat(32)]
+            }))
+            .unwrap(),
+        ]
+    }
+
+    // A plan that does not load is replaced by both marks over every
+    // account held or set aside, the legacy single share included, which
+    // are then applied. While the accounts held cannot be read it is left
+    // as it is.
+    #[test]
+    fn adopting_marks_with_a_plan_that_does_not_load_widens_it_to_every_account() {
+        for bad in bad_plans() {
+            let (mem, _storage, mobile) = mem_mobile();
+            mem.hold(&[&group()]);
+            mem.quarantined.lock().unwrap().push(group_b());
+            *mem.legacy.lock().unwrap() = Some(group_c());
+            let before = seed_all(&mobile, &[GROUP, GROUP_B, GROUP_C]);
+            mem.data
+                .lock()
+                .unwrap()
+                .insert(crate::BUNKER_LEGACY_MARKS_KEY.into(), bad.clone());
+            let handler = BunkerHandler::new(Arc::clone(&mobile));
+            assert_eq!(
+                handler
+                    .adopt_legacy_bunker_marks(LegacyBunkerMarks::default())
+                    .unwrap(),
+                applied(&[group(), group_b(), group_c()], &[])
+            );
+            for (g, before) in &before {
+                assert_adopted(&mobile, g, before);
+            }
+            assert!(plan_of(&mem).is_none());
+
+            let (mem, _storage, mobile) = mem_mobile();
+            mem.hold(&[&group()]);
+            seed_all(&mobile, &[GROUP]);
+            mem.data
+                .lock()
+                .unwrap()
+                .insert(crate::BUNKER_LEGACY_MARKS_KEY.into(), bad.clone());
+            mem.registry_faults.store(usize::MAX, Ordering::Release);
+            let before = mem.data.lock().unwrap().clone();
+            let result = BunkerHandler::new(Arc::clone(&mobile)).adopt_legacy_bunker_marks(BOTH);
+            assert!(
+                matches!(&result, Err(KeepMobileError::StorageError { msg }) if msg == "The share registry cannot be read"),
+                "{result:?}"
+            );
+            assert_eq!(*mem.data.lock().unwrap(), before);
+        }
+    }
+
+    /// A node live on a held, active account with its bunker turned on,
+    /// with `group_b()` held too, returning the node's group.
+    fn startable(mem: &MemStorage, mobile: &KeepMobile) -> String {
+        let node_group = install_node(mobile);
+        mem.hold(&[&node_group, &group_b()]);
+        mem.set_active_share_key(Some(node_group.clone())).unwrap();
+        save_listed(mobile, &[]);
+        node_group
+    }
+
+    fn store_plan(storage: &Arc<dyn SecureStorage>, groups: &[String]) {
+        crate::persistence::persist_legacy_marks(
+            storage,
+            crate::BUNKER_LEGACY_MARKS_KEY,
+            &crate::persistence::StoredLegacyMarks {
+                revoke_all: true,
+                rotate: true,
+                groups: groups.to_vec(),
+            },
+        )
+        .unwrap();
+    }
+
+    fn start(handler: &BunkerHandler) -> Result<(), KeepMobileError> {
+        handler.start_bunker(
+            vec!["wss://relay.example".into()],
+            Arc::new(RecordsConnects(Mutex::new(Vec::new()))),
+            None,
+        )
+    }
+
+    fn check(
+        handler: &BunkerHandler,
+        account: Option<&str>,
+    ) -> Result<Option<String>, KeepMobileError> {
+        handler
+            .mobile
+            .runtime
+            .block_on(handler.check_start_account(account))
+    }
+
+    // A start of an account the plan names is refused, named or not, and a
+    // start of one it does not name is not.
+    #[test]
+    fn a_start_of_an_account_with_marks_pending_is_refused() {
+        let (mem, storage, mobile) = mem_mobile();
+        let node_group = startable(&mem, &mobile);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        store_plan(&storage, &[group_b(), node_group.clone()]);
+        let result = start(&handler);
+        assert!(
+            matches!(result, Err(KeepMobileError::BunkerLegacyMarksPending)),
+            "{result:?}"
+        );
+        assert!(matches!(handler.get_bunker_status(), BunkerStatus::Stopped));
+        assert!(matches!(
+            check(&handler, Some(&node_group)),
+            Err(KeepMobileError::BunkerLegacyMarksPending)
+        ));
+
+        store_plan(&storage, &[group_b()]);
+        assert_eq!(check(&handler, None).unwrap(), Some(node_group.clone()));
+        assert_eq!(
+            check(&handler, Some(&node_group)).unwrap(),
+            Some(node_group)
+        );
+    }
+
+    // While the plan does not load every start is refused, and once an
+    // adoption widens and finishes it the start goes ahead.
+    #[test]
+    fn a_start_is_refused_while_the_plan_does_not_load() {
+        let (mem, _storage, mobile) = mem_mobile();
+        let node_group = startable(&mem, &mobile);
+        mem.data
+            .lock()
+            .unwrap()
+            .insert(crate::BUNKER_LEGACY_MARKS_KEY.into(), b"not json".to_vec());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let result = start(&handler);
+        assert!(
+            matches!(result, Err(KeepMobileError::BunkerLegacyMarksPending)),
+            "{result:?}"
+        );
+        let mut both = vec![node_group.clone(), group_b()];
+        both.sort();
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&both, &[])
+        );
+        assert_eq!(check(&handler, None).unwrap(), Some(node_group));
+    }
+
+    // After an account's write fails its start is refused, and once a
+    // retry applies the marks it goes ahead.
+    #[test]
+    fn a_start_after_a_failed_adoption_waits_for_the_retry() {
+        let (mem, _storage, mobile) = mem_mobile();
+        let node_group = startable(&mem, &mobile);
+        owner_unreadable(&mem);
+        *mem.fail_writes_to.lock().unwrap() = Some(crate::bunker_config_key(&node_group));
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group_b()], std::slice::from_ref(&node_group))
+        );
+        assert!(matches!(
+            check(&handler, None),
+            Err(KeepMobileError::BunkerLegacyMarksPending)
+        ));
+        *mem.fail_writes_to.lock().unwrap() = None;
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(std::slice::from_ref(&node_group), &[])
+        );
+        assert_eq!(check(&handler, None).unwrap(), Some(node_group));
+    }
+
+    // A share deleted after the plan named it, which erases its config,
+    // leaves the plan with nothing written: no config comes back for it.
+    #[test]
+    fn adopting_marks_for_a_share_deleted_since_the_plan_writes_nothing_for_it() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        seed_all(&mobile, &[GROUP, GROUP_B]);
+        owner_unreadable(&mem);
+        *mem.fail_writes_to.lock().unwrap() = Some(crate::bunker_config_key(&group_b()));
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[group()], &[group_b()])
+        );
+        *mem.fail_writes_to.lock().unwrap() = None;
+        mobile.delete_share_by_key(group_b()).unwrap();
+        assert!(config_of(&storage, &group_b()).is_none());
+        let first = config_of(&storage, &group()).unwrap();
+
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&[], &[])
+        );
+        assert!(config_of(&storage, &group_b()).is_none());
+        assert_untouched(&storage, &group(), &first);
+        assert!(plan_of(&mem).is_none());
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            LegacyMarkAdoption::NothingToApply
+        );
+    }
+
+    // An owner no longer held whose config will not load has that config
+    // erased in the one call, as it is deleted unread.
+    #[test]
+    fn adopting_marks_for_an_owner_gone_with_an_unreadable_config_erases_it() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        let key = crate::bunker_config_key(&group_b());
+        mem.data.lock().unwrap().insert(key.clone(), b"{}".to_vec());
+        mem.corrupt(&key);
+        crate::persistence::persist_group_set(
+            &storage,
+            crate::BUNKER_LEGACY_OWNER_KEY,
+            &[group_b()],
+        )
+        .unwrap();
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            LegacyMarkAdoption::NothingToApply
+        );
+        assert!(!mem.data.lock().unwrap().contains_key(&key));
+        assert!(!erase_pending(&mem));
+        assert!(plan_of(&mem).is_none());
+        assert!(owner_bytes(&mem).is_none());
+    }
+
+    // A plan that will not load, as on a passing keystore fault, refuses
+    // the start and makes adoption fail, writing nothing over it. Once the
+    // fault passes the plan as stored is finished, not widened.
+    #[test]
+    fn a_plan_that_will_not_load_is_not_widened() {
+        let (mem, storage, mobile) = mem_mobile();
+        let node_group = startable(&mem, &mobile);
+        let other = config_of(&storage, &group_b());
+        store_plan(&storage, std::slice::from_ref(&node_group));
+        mem.corrupt(crate::BUNKER_LEGACY_MARKS_KEY);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let result = start(&handler);
+        assert!(
+            matches!(result, Err(KeepMobileError::BunkerLegacyMarksPending)),
+            "{result:?}"
+        );
+        let before = mem.data.lock().unwrap().clone();
+        let result = handler.adopt_legacy_bunker_marks(BOTH);
+        assert!(
+            matches!(&result, Err(KeepMobileError::StorageError { msg }) if msg == "the record will not decrypt"),
+            "{result:?}"
+        );
+        assert_eq!(*mem.data.lock().unwrap(), before);
+
+        *mem.unreadable.lock().unwrap() = None;
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(std::slice::from_ref(&node_group), &[])
+        );
+        assert_eq!(config_of(&storage, &group_b()).is_some(), other.is_some());
+        assert!(plan_of(&mem).is_none());
+        assert_eq!(check(&handler, None).unwrap(), Some(node_group));
+    }
+
+    // The reset refuses, writing nothing, when no plan is stored and when
+    // the plan loads, which adoption finishes instead.
+    #[test]
+    fn resetting_marks_refuses_with_no_plan_or_one_that_loads() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        seed_all(&mobile, &[GROUP]);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let before = mem.data.lock().unwrap().clone();
+        assert!(matches!(
+            handler.reset_unreadable_legacy_marks(),
+            Err(KeepMobileError::StorageNotFound)
+        ));
+        assert_eq!(*mem.data.lock().unwrap(), before);
+
+        store_plan(&storage, &[group()]);
+        let before = mem.data.lock().unwrap().clone();
+        assert!(matches!(
+            handler.reset_unreadable_legacy_marks(),
+            Err(KeepMobileError::InvalidInput { .. })
+        ));
+        assert_eq!(*mem.data.lock().unwrap(), before);
+    }
+
+    // A plan that never loads refuses every start and fails every
+    // adoption. The reset replaces it with both marks over every account
+    // held, applies them, and the start goes ahead.
+    #[test]
+    fn resetting_a_plan_that_never_loads_applies_both_marks_to_every_account() {
+        let (mem, _storage, mobile) = mem_mobile();
+        let node_group = startable(&mem, &mobile);
+        let mut node_bytes = [0u8; 32];
+        node_bytes.copy_from_slice(&hex::decode(&node_group).unwrap());
+        let before = seed_all(&mobile, &[node_bytes, GROUP_B]);
+        mem.data
+            .lock()
+            .unwrap()
+            .insert(crate::BUNKER_LEGACY_MARKS_KEY.into(), b"{}".to_vec());
+        mem.corrupt(crate::BUNKER_LEGACY_MARKS_KEY);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert!(matches!(
+            start(&handler),
+            Err(KeepMobileError::BunkerLegacyMarksPending)
+        ));
+        assert!(matches!(
+            handler.adopt_legacy_bunker_marks(BOTH),
+            Err(KeepMobileError::StorageError { .. })
+        ));
+
+        // The platform's write encrypts afresh, so the record it replaces
+        // loads again.
+        let weak = Arc::downgrade(&mem);
+        *mem.on_write.lock().unwrap() = Some(Box::new(move || {
+            if let Some(mem) = weak.upgrade() {
+                let mut unreadable = mem.unreadable.lock().unwrap();
+                if unreadable.as_deref() == Some(crate::BUNKER_LEGACY_MARKS_KEY) {
+                    *unreadable = None;
+                }
+            }
+        }));
+        let mut both = vec![node_group.clone(), group_b()];
+        both.sort();
+        assert_eq!(
+            handler.reset_unreadable_legacy_marks().unwrap(),
+            applied(&both, &[])
+        );
+        for (group, config) in &before {
+            assert_adopted(&mobile, group, config);
+        }
+        assert!(plan_of(&mem).is_none());
+        assert_eq!(check(&handler, None).unwrap(), Some(node_group));
+    }
+
+    // The reset refuses, writing nothing, when the accounts held cannot be
+    // read, as it cannot say which accounts to revoke.
+    #[test]
+    fn resetting_marks_refuses_while_the_accounts_held_cannot_be_read() {
+        let (mem, _storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        seed_all(&mobile, &[GROUP]);
+        mem.data
+            .lock()
+            .unwrap()
+            .insert(crate::BUNKER_LEGACY_MARKS_KEY.into(), b"not json".to_vec());
+        mem.legacy_unreadable.store(true, Ordering::Release);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let before = mem.data.lock().unwrap().clone();
+        let result = handler.reset_unreadable_legacy_marks();
+        assert!(
+            matches!(&result, Err(KeepMobileError::StorageError { msg }) if msg == "The share registry cannot be read"),
+            "{result:?}"
+        );
+        assert_eq!(*mem.data.lock().unwrap(), before);
+    }
+
+    // A plan that does not parse with a legacy single share whose group
+    // never reads cannot be widened, and every start is refused, by the
+    // shares held not reading before the plan is reached. Deleting
+    // that share, the way out the app already has, lets adoption widen and
+    // finish the plan, and the start goes ahead.
+    #[test]
+    fn deleting_an_unreadable_legacy_share_unblocks_a_plan_that_does_not_parse() {
+        let (mem, _storage, mobile) = mem_mobile();
+        let node_group = startable(&mem, &mobile);
+        mem.data
+            .lock()
+            .unwrap()
+            .insert(crate::BUNKER_LEGACY_MARKS_KEY.into(), b"not json".to_vec());
+        mem.legacy_unreadable.store(true, Ordering::Release);
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        // Refused before the plan is read: the shares held do not read.
+        let result = start(&handler);
+        assert!(
+            matches!(&result, Err(KeepMobileError::StorageError { msg }) if msg == "The share registry cannot be read"),
+            "{result:?}"
+        );
+        assert!(matches!(
+            handler.adopt_legacy_bunker_marks(BOTH),
+            Err(KeepMobileError::StorageError { .. })
+        ));
+
+        let node = mobile
+            .runtime
+            .block_on(async { mobile.node.write().await.take() });
+        mobile.delete_share().unwrap();
+        mobile
+            .runtime
+            .block_on(async { *mobile.node.write().await = node });
+
+        let mut both = vec![node_group.clone(), group_b()];
+        both.sort();
+        assert_eq!(
+            handler.adopt_legacy_bunker_marks(BOTH).unwrap(),
+            applied(&both, &[])
+        );
+        assert_eq!(check(&handler, None).unwrap(), Some(node_group));
+    }
+
+    // A node installed after the start checked its account, with none
+    // named, is checked again where the start reads it, and a plan naming
+    // its group refuses the start there.
+    #[test]
+    fn a_node_installed_after_the_check_is_refused_while_its_marks_are_pending() {
+        let (mem, storage, mobile) = mem_mobile();
+        let node_group = startable(&mem, &mobile);
+        let node = mobile
+            .runtime
+            .block_on(async { mobile.node.write().await.take() });
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert_eq!(check(&handler, None).unwrap(), None);
+        mobile
+            .stage_certificate_pin("relay.example".into(), hex::encode([1u8; 32]))
+            .unwrap();
+        store_plan(&storage, std::slice::from_ref(&node_group));
+        let installing = Arc::clone(&mobile);
+        *mem.on_load.lock().unwrap() = Some((
+            crate::PROXY_CONFIG_STORAGE_KEY.into(),
+            Box::new(move || *installing.node.try_write().unwrap() = node),
+        ));
+        let result = start(&handler);
+        assert!(
+            mem.on_load.lock().unwrap().is_none(),
+            "the node was installed"
+        );
+        assert!(
+            matches!(result, Err(KeepMobileError::BunkerLegacyMarksPending)),
+            "{result:?}"
+        );
+        assert!(handler.live_handler(&node_group).is_none());
     }
 }

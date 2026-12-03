@@ -44,6 +44,9 @@ interface KeepMobileError {
     AlreadyAuthorized();
     BunkerLegacyRecordUnreadable();
     BunkerLegacyOwnerUnreadable();
+    BunkerTurnedOff();
+    BunkerStoppedWhileStarting();
+    BunkerLegacyMarksPending();
 };
 
 dictionary ShareMetadataInfo {

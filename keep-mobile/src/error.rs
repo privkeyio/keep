@@ -130,6 +130,19 @@ pub enum KeepMobileError {
     /// `clear_legacy_bunker_owner` removes it.
     #[error("The account the bunker settings from before accounts moved to cannot be read")]
     BunkerLegacyOwnerUnreadable,
+
+    /// A start found the bunker turned off for the account it would serve.
+    #[error("The bunker is turned off for this account")]
+    BunkerTurnedOff,
+
+    /// A stop came while the bunker was starting, so the start gave up.
+    #[error("The bunker was stopped while it was starting")]
+    BunkerStoppedWhileStarting,
+
+    /// A start of an account whose revoke or rotation from before accounts
+    /// is not applied yet. `adopt_legacy_bunker_marks` applies it.
+    #[error("The bunker changes from before accounts are not applied yet")]
+    BunkerLegacyMarksPending,
 }
 
 impl From<keep_frost_net::FrostNetError> for KeepMobileError {
@@ -207,6 +220,18 @@ mod tests {
         assert_eq!(
             KeepMobileError::BunkerLegacyOwnerUnreadable.to_string(),
             "The account the bunker settings from before accounts moved to cannot be read"
+        );
+        assert_eq!(
+            KeepMobileError::BunkerTurnedOff.to_string(),
+            "The bunker is turned off for this account"
+        );
+        assert_eq!(
+            KeepMobileError::BunkerStoppedWhileStarting.to_string(),
+            "The bunker was stopped while it was starting"
+        );
+        assert_eq!(
+            KeepMobileError::BunkerLegacyMarksPending.to_string(),
+            "The bunker changes from before accounts are not applied yet"
         );
     }
 }
