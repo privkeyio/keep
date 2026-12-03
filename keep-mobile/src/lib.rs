@@ -6029,7 +6029,8 @@ impl KeepMobile {
     /// is none. One that loads but does not parse is replaced by a plan of
     /// both marks over every account held or set aside, since any of them
     /// may be one it named, and is left as it is when those cannot be read.
-    /// One that will not load is an error, as the fault may pass.
+    /// One that will not load is `BunkerLegacyMarksUnreadable`, as the fault
+    /// may pass.
     pub(crate) fn legacy_marks_plan_or_widened(
         &self,
     ) -> Result<Option<persistence::StoredLegacyMarks>, KeepMobileError> {
@@ -6037,10 +6038,14 @@ impl KeepMobile {
             .bunker_config_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        match persistence::load_legacy_marks(&self.storage, BUNKER_LEGACY_MARKS_KEY)? {
-            persistence::LegacyMarksRead::Absent => return Ok(None),
-            persistence::LegacyMarksRead::Plan(plan) => return Ok(Some(plan)),
-            persistence::LegacyMarksRead::Corrupt => {}
+        match persistence::load_legacy_marks(&self.storage, BUNKER_LEGACY_MARKS_KEY) {
+            Ok(persistence::LegacyMarksRead::Absent) => return Ok(None),
+            Ok(persistence::LegacyMarksRead::Plan(plan)) => return Ok(Some(plan)),
+            Ok(persistence::LegacyMarksRead::Corrupt) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "the bunker marks from before accounts still to apply cannot be read");
+                return Err(KeepMobileError::BunkerLegacyMarksUnreadable);
+            }
         }
         let plan = persistence::StoredLegacyMarks {
             revoke_all: true,
@@ -6053,8 +6058,9 @@ impl KeepMobile {
     }
 
     /// `BunkerLegacyMarksPending` while the plan `adopt_legacy_bunker_marks`
-    /// left names `group` or does not load, since its marks may not be in
-    /// force for it yet.
+    /// left names `group` or does not parse, and `BunkerLegacyMarksUnreadable`
+    /// while it does not load, since its marks may not be in force for it
+    /// yet.
     pub(crate) fn refuse_legacy_marks_pending(&self, group: &str) -> Result<(), KeepMobileError> {
         let _bunker = self
             .bunker_config_lock
@@ -6076,7 +6082,7 @@ impl KeepMobile {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "refusing a bunker start: the bunker marks from before accounts still to apply cannot be read");
-                Err(KeepMobileError::BunkerLegacyMarksPending)
+                Err(KeepMobileError::BunkerLegacyMarksUnreadable)
             }
         }
     }
