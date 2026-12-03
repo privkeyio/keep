@@ -209,6 +209,21 @@ pub fn normalize_pin_hostname(input: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
+/// A failed TLS handshake: a certificate or protocol rejection by rustls,
+/// which a retry will not fix, or the connection dropping mid-handshake,
+/// which counts as the relay being unreachable.
+fn handshake_error(hostname: &str, e: std::io::Error) -> FrostNetError {
+    let msg = format!("TLS handshake with {hostname}: {e}");
+    let rejected = e
+        .get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<rustls::Error>().is_some());
+    if rejected {
+        FrostNetError::Transport(msg)
+    } else {
+        FrostNetError::RelayUnreachable(msg)
+    }
+}
+
 /// `require_pinned` is the deployment's strict-mode policy, supplied per call by
 /// the caller (from config) rather than stored on the pin set: strict is a
 /// policy, not pin data, so it can never be silently dropped by a pin-set
@@ -294,15 +309,18 @@ pub async fn verify_relay_certificate(
                     use std::net::ToSocketAddrs;
                     resolve_addr
                         .to_socket_addrs()
-                        .ok()
                         .map(|iter| iter.collect::<Vec<SocketAddr>>())
-                        .filter(|v| !v.is_empty())
                 }),
             )
             .await
             .map_err(|_| FrostNetError::Timeout(format!("DNS resolve {addr}")))?
             .map_err(|e| FrostNetError::Transport(format!("DNS resolve {addr}: {e}")))?
-            .ok_or_else(|| FrostNetError::Transport(format!("No addresses for {addr}")))?;
+            // A resolver that is not up yet returns an error, which std does not
+            // tell apart from NXDOMAIN, so both count as unreachable.
+            .map_err(|e| FrostNetError::RelayUnreachable(format!("DNS resolve {addr}: {e}")))?;
+            if addrs.is_empty() {
+                return Err(FrostNetError::Transport(format!("No addresses for {addr}")));
+            }
 
             let safe_addrs: Vec<SocketAddr> = addrs
                 .into_iter()
@@ -317,7 +335,9 @@ pub async fn verify_relay_certificate(
             tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&safe_addrs[..]))
                 .await
                 .map_err(|_| FrostNetError::Timeout(format!("TCP connect to {addr}")))?
-                .map_err(|e| FrostNetError::Transport(format!("TCP connect to {addr}: {e}")))?
+                .map_err(|e| {
+                    FrostNetError::RelayUnreachable(format!("TCP connect to {addr}: {e}"))
+                })?
         }
     };
 
@@ -325,7 +345,7 @@ pub async fn verify_relay_certificate(
         tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp_stream))
             .await
             .map_err(|_| FrostNetError::Timeout(format!("TLS handshake with {hostname}")))?
-            .map_err(|e| FrostNetError::Transport(format!("TLS handshake with {hostname}: {e}")))?;
+            .map_err(|e| handshake_error(&hostname, e))?;
 
     let (_, server_conn) = tls_stream.get_ref();
     let leaf_cert = server_conn
@@ -406,6 +426,23 @@ pub(crate) fn extract_spki_from_der(cert_der: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rustls_rejection_is_refused_and_a_dropped_handshake_is_unreachable() {
+        let rejected = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Expired),
+        );
+        assert!(matches!(
+            handshake_error("relay.example", rejected),
+            FrostNetError::Transport(_)
+        ));
+        let dropped = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert!(matches!(
+            handshake_error("relay.example", dropped),
+            FrostNetError::RelayUnreachable(_)
+        ));
+    }
 
     #[test]
     fn a_direct_probe_dials_an_ipv6_literal() {

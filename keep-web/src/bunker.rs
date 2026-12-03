@@ -28,6 +28,10 @@ pub enum StartupError {
     /// No report within the timeout. The thread may still be alive and
     /// holding relay connections, so only a process restart reliably stops it.
     TimedOut(String),
+    /// Every relay of a set was skipped by the certificate probe and at least
+    /// one of them was only unreachable, as when the network or a relay is not
+    /// up yet at boot. The thread is gone, and a later start may succeed.
+    Unreachable(String),
     /// The thread reported a failure or ended without reporting; it is gone.
     Failed(String),
 }
@@ -35,7 +39,7 @@ pub enum StartupError {
 impl std::fmt::Display for StartupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TimedOut(e) | Self::Failed(e) => f.write_str(e),
+            Self::TimedOut(e) | Self::Unreachable(e) | Self::Failed(e) => f.write_str(e),
         }
     }
 }
@@ -44,12 +48,12 @@ impl std::fmt::Display for StartupError {
 /// so the thread abandons startup at its next checkpoint, and drops the
 /// receiver so a late `deliver` fails and the thread exits instead of serving.
 fn recv_startup<T>(
-    rx: Receiver<Result<T, String>>,
+    rx: Receiver<Result<T, StartupError>>,
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> Result<T, StartupError> {
     match rx.recv_timeout(timeout) {
-        Ok(res) => res.map_err(StartupError::Failed),
+        Ok(res) => res,
         Err(RecvTimeoutError::Timeout) => {
             cancel.store(true, Ordering::SeqCst);
             Err(StartupError::TimedOut(format!(
@@ -66,7 +70,7 @@ fn recv_startup<T>(
 /// Hands the started bunker to the caller over a rendezvous channel. Returns
 /// false when the caller has given up (timed out and dropped the receiver);
 /// the thread must then shut down rather than start signing unobserved.
-fn deliver<T>(tx: &SyncSender<Result<T, String>>, value: T) -> bool {
+fn deliver<T>(tx: &SyncSender<Result<T, StartupError>>, value: T) -> bool {
     tx.send(Ok(value)).is_ok()
 }
 
@@ -393,20 +397,21 @@ struct RelayPins {
 }
 
 /// Probe every relay once, record a first-use pin, and return the handle the
-/// live handshake enforces. A relay that cannot be reached is skipped so one
-/// relay down at startup does not stop the service. The live handshake still
-/// enforces its pin, and without strict pinning it is probed again until it
-/// answers. A relay whose certificate does not match its pin is refused. A
-/// corrupt pin file, a cleartext or unpinned relay while strict pinning is on,
-/// or no usable relay left in a set, refuses to start.
+/// live handshake enforces. A relay that cannot be reached, or whose TLS
+/// handshake is refused, is skipped so one relay down at startup does not stop
+/// the service. The live handshake still enforces its pin, and without strict
+/// pinning it is probed again until it passes. A relay whose certificate does
+/// not match its pin is refused. A corrupt pin file, a cleartext or unpinned
+/// relay while strict pinning is on, or no usable relay left in a set, refuses
+/// to start.
 async fn relay_pinning(
     pin_dir: &std::path::Path,
     require_pinned: bool,
     frost_relays: &[String],
     bunker_relays: &[String],
-) -> Result<RelayPins, String> {
+) -> Result<RelayPins, StartupError> {
     let store = keep_frost_net::RelayPinStore::open(pin_dir, require_pinned)
-        .map_err(|e| format!("certificate pins: {e}"))?;
+        .map_err(|e| StartupError::Failed(format!("certificate pins: {e}")))?;
     let mut relays = frost_relays.to_vec();
     for relay in bunker_relays {
         if !relays.contains(relay) {
@@ -414,9 +419,9 @@ async fn relay_pinning(
         }
     }
     let skipped = store
-        .probe_tolerant(&relays, None)
+        .probe_skips(&relays, None)
         .await
-        .map_err(|e| format!("certificate pins: {e}"))?;
+        .map_err(|e| StartupError::Failed(format!("certificate pins: {e}")))?;
     let pins = settle_relays(store.pinning(), frost_relays, bunker_relays, &skipped)?;
     for host in &pins.rejected_hosts {
         tracing::error!(relay_host = %host, "relay pin rejected at startup, the relay is not used");
@@ -424,7 +429,8 @@ async fn relay_pinning(
     let unreachable: Vec<String> = skipped
         .into_iter()
         .filter_map(|skip| match skip {
-            keep_frost_net::ProbeSkip::Unreachable { relay, .. } => Some(relay),
+            keep_frost_net::ProbeSkip::Unreachable { relay, .. }
+            | keep_frost_net::ProbeSkip::Refused { relay, .. } => Some(relay),
             keep_frost_net::ProbeSkip::PinMismatch { .. } => None,
         })
         .collect();
@@ -442,43 +448,54 @@ async fn relay_pinning(
 }
 
 /// Drop every relay whose certificate did not match its pin from both sets,
-/// and refuse a set left with no relay the probe did not skip.
+/// and refuse a set left with no relay the probe did not skip. The refusal is
+/// [`StartupError::Unreachable`] only when every relay skipped in every such
+/// set was merely down, since a restart may reach one. A pin mismatch or a
+/// refused handshake in any of them makes it [`StartupError::Failed`], so an
+/// operator sees it instead of a down relay hiding it behind restarts.
 fn settle_relays(
     pinning: keep_frost_net::TlsPinning,
     frost_relays: &[String],
     bunker_relays: &[String],
     skipped: &[keep_frost_net::ProbeSkip],
-) -> Result<RelayPins, String> {
+) -> Result<RelayPins, StartupError> {
+    let failed: Vec<&str> = skipped
+        .iter()
+        .map(keep_frost_net::ProbeSkip::relay)
+        .collect();
     let mut refused: Vec<&str> = Vec::new();
-    let mut failed: Vec<&str> = Vec::new();
     let mut rejected_hosts: Vec<String> = Vec::new();
     for skip in skipped {
-        match skip {
-            keep_frost_net::ProbeSkip::PinMismatch { relay, hostname } => {
-                refused.push(relay);
-                failed.push(relay);
-                if !rejected_hosts.contains(hostname) {
-                    rejected_hosts.push(hostname.clone());
-                }
+        if let keep_frost_net::ProbeSkip::PinMismatch { relay, hostname } = skip {
+            refused.push(relay);
+            if !rejected_hosts.contains(hostname) {
+                rejected_hosts.push(hostname.clone());
             }
-            keep_frost_net::ProbeSkip::Unreachable { relay, .. } => failed.push(relay),
         }
     }
+    let mut unusable: Vec<String> = Vec::new();
+    let mut transient = true;
     for (name, set) in [("FROST", frost_relays), ("bunker", bunker_relays)] {
         if !set.is_empty() && set.iter().all(|r| failed.contains(&r.as_str())) {
-            let reasons: Vec<String> = skipped
+            let in_set: Vec<&keep_frost_net::ProbeSkip> = skipped
                 .iter()
-                .filter(|skip| match skip {
-                    keep_frost_net::ProbeSkip::PinMismatch { relay, .. }
-                    | keep_frost_net::ProbeSkip::Unreachable { relay, .. } => set.contains(relay),
-                })
-                .map(ToString::to_string)
+                .filter(|skip| set.iter().any(|r| r == skip.relay()))
                 .collect();
-            return Err(format!(
-                "certificate pins: no {name} relay passed the certificate probe ({})",
+            transient &= in_set.iter().all(|skip| skip.is_transient());
+            let reasons: Vec<String> = in_set.iter().map(ToString::to_string).collect();
+            unusable.push(format!(
+                "no {name} relay passed the certificate probe ({})",
                 reasons.join("; ")
             ));
         }
+    }
+    if !unusable.is_empty() {
+        let message = format!("certificate pins: {}", unusable.join("; "));
+        return Err(if transient {
+            StartupError::Unreachable(message)
+        } else {
+            StartupError::Failed(message)
+        });
     }
     let keep = |relays: &[String]| -> Vec<String> {
         relays
@@ -506,7 +523,7 @@ pub fn spawn_network_frost(
 ) -> Result<NetworkHandle, StartupError> {
     // Zero-capacity: a send completes only if the caller actually receives it,
     // so a handle can never be accepted after the caller has timed out.
-    let (info_tx, info_rx) = sync_channel::<Result<NetworkHandle, String>>(0);
+    let (info_tx, info_rx) = sync_channel::<Result<NetworkHandle, StartupError>>(0);
     let cancel = Arc::new(AtomicBool::new(false));
     let thread_cancel = cancel.clone();
 
@@ -514,7 +531,7 @@ pub fn spawn_network_frost(
         let rt = match tokio::runtime::Runtime::new() {
             Ok(rt) => rt,
             Err(e) => {
-                let _ = info_tx.send(Err(format!("tokio runtime: {e}")));
+                let _ = info_tx.send(Err(StartupError::Failed(format!("tokio runtime: {e}"))));
                 return;
             }
         };
@@ -547,7 +564,7 @@ pub fn spawn_network_frost(
                 {
                     Ok(n) => Arc::new(n),
                     Err(e) => {
-                        let _ = info_tx.send(Err(format!("frost node: {e}")));
+                        let _ = info_tx.send(Err(StartupError::Failed(format!("frost node: {e}"))));
                         return;
                     }
                 };
@@ -598,7 +615,7 @@ pub fn spawn_network_frost(
                 return;
             }
             if let Err(e) = node.announce().await {
-                let _ = info_tx.send(Err(format!("announce: {e}")));
+                let _ = info_tx.send(Err(StartupError::Failed(format!("announce: {e}"))));
                 return;
             }
 
@@ -641,7 +658,7 @@ pub fn spawn_network_frost(
             {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = info_tx.send(Err(format!("bunker start: {e}")));
+                    let _ = info_tx.send(Err(StartupError::Failed(format!("bunker start: {e}"))));
                     return;
                 }
             };
@@ -697,7 +714,7 @@ pub fn spawn_single_key(
     pin_dir: std::path::PathBuf,
     require_pinned: bool,
 ) -> Result<BunkerInfo, StartupError> {
-    let (info_tx, info_rx) = sync_channel::<Result<BunkerInfo, String>>(0);
+    let (info_tx, info_rx) = sync_channel::<Result<BunkerInfo, StartupError>>(0);
     let cancel = Arc::new(AtomicBool::new(false));
     let thread_cancel = cancel.clone();
 
@@ -705,7 +722,7 @@ pub fn spawn_single_key(
         let rt = match tokio::runtime::Runtime::new() {
             Ok(rt) => rt,
             Err(e) => {
-                let _ = info_tx.send(Err(format!("tokio runtime: {e}")));
+                let _ = info_tx.send(Err(StartupError::Failed(format!("tokio runtime: {e}"))));
                 return;
             }
         };
@@ -750,7 +767,7 @@ pub fn spawn_single_key(
             {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = info_tx.send(Err(format!("bunker start: {e}")));
+                    let _ = info_tx.send(Err(StartupError::Failed(format!("bunker start: {e}"))));
                     return;
                 }
             };
@@ -785,14 +802,14 @@ mod tests {
 
     #[test]
     fn deliver_refuses_once_the_caller_is_gone() {
-        let (tx, rx) = sync_channel::<Result<u32, String>>(0);
+        let (tx, rx) = sync_channel::<Result<u32, StartupError>>(0);
         drop(rx);
         assert!(!deliver(&tx, 7), "no one holds the handle, so do not serve");
     }
 
     #[test]
     fn late_startup_is_cancelled_and_not_delivered() {
-        let (tx, rx) = sync_channel::<Result<u32, String>>(0);
+        let (tx, rx) = sync_channel::<Result<u32, StartupError>>(0);
         let cancel = Arc::new(AtomicBool::new(false));
         let thread_cancel = cancel.clone();
         // Wait for the cancel instead of sleeping, so a slow runner cannot
@@ -818,7 +835,7 @@ mod tests {
 
     #[test]
     fn timely_startup_is_delivered() {
-        let (tx, rx) = sync_channel::<Result<u32, String>>(0);
+        let (tx, rx) = sync_channel::<Result<u32, StartupError>>(0);
         let cancel = AtomicBool::new(false);
         let worker = std::thread::spawn(move || deliver(&tx, 7));
         assert_eq!(recv_startup(rx, &cancel, Duration::from_secs(5)), Ok(7));
@@ -828,9 +845,12 @@ mod tests {
 
     #[test]
     fn a_reported_startup_error_is_a_completed_failure() {
-        let (tx, rx) = sync_channel::<Result<u32, String>>(0);
+        let (tx, rx) = sync_channel::<Result<u32, StartupError>>(0);
         let cancel = AtomicBool::new(false);
-        let worker = std::thread::spawn(move || tx.send(Err("probe rejected".into())).is_ok());
+        let worker = std::thread::spawn(move || {
+            tx.send(Err(StartupError::Failed("probe rejected".into())))
+                .is_ok()
+        });
         assert_eq!(
             recv_startup(rx, &cancel, Duration::from_secs(5)),
             Err(StartupError::Failed("probe rejected".into()))
@@ -840,8 +860,24 @@ mod tests {
     }
 
     #[test]
+    fn an_unreachable_relay_startup_error_passes_through_as_transient() {
+        let (tx, rx) = sync_channel::<Result<u32, StartupError>>(0);
+        let cancel = AtomicBool::new(false);
+        let worker = std::thread::spawn(move || {
+            tx.send(Err(StartupError::Unreachable("relays down".into())))
+                .is_ok()
+        });
+        assert_eq!(
+            recv_startup(rx, &cancel, Duration::from_secs(5)),
+            Err(StartupError::Unreachable("relays down".into()))
+        );
+        assert!(worker.join().unwrap());
+        assert!(!cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn a_thread_that_ends_without_reporting_is_a_completed_failure() {
-        let (tx, rx) = sync_channel::<Result<u32, String>>(0);
+        let (tx, rx) = sync_channel::<Result<u32, StartupError>>(0);
         drop(tx);
         let cancel = AtomicBool::new(false);
         assert!(matches!(
@@ -875,6 +911,13 @@ mod tests {
         ProbeSkip::Unreachable {
             relay: relay.into(),
             error: "DNS".into(),
+        }
+    }
+
+    fn refused(relay: &str) -> ProbeSkip {
+        ProbeSkip::Refused {
+            relay: relay.into(),
+            error: "TLS handshake".into(),
         }
     }
 
@@ -916,8 +959,136 @@ mod tests {
         )
         .err()
         .expect("the FROST set has no relay left");
+        let StartupError::Failed(err) = err else {
+            panic!("a pin mismatch needs an operator, not a retry: {err:?}");
+        };
         assert!(err.contains("no FROST relay passed"), "{err}");
         assert!(err.contains("x.example.com"), "{err}");
+    }
+
+    #[test]
+    fn a_set_failed_only_by_pin_mismatches_is_a_completed_failure() {
+        let err = settle_relays(
+            pinning(),
+            &strings(&["wss://x.example.com", "wss://y.example.com"]),
+            &strings(&["wss://w.example.com"]),
+            &[
+                mismatch("wss://x.example.com"),
+                mismatch("wss://y.example.com"),
+            ],
+        )
+        .err()
+        .expect("every FROST relay failed its pin");
+        assert!(
+            matches!(err, StartupError::Failed(ref e) if e.contains("no FROST relay passed")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_down_relay_does_not_hide_a_mismatch_in_the_same_set() {
+        let err = settle_relays(
+            pinning(),
+            &strings(&["wss://x.example.com", "wss://down.example.com"]),
+            &strings(&["wss://w.example.com"]),
+            &[
+                mismatch("wss://x.example.com"),
+                down("wss://down.example.com"),
+            ],
+        )
+        .err()
+        .expect("no FROST relay is usable");
+        assert!(
+            matches!(err, StartupError::Failed(ref e) if e.contains("no FROST relay passed")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_down_set_does_not_hide_a_mismatch_in_the_other_set() {
+        let err = settle_relays(
+            pinning(),
+            &strings(&["wss://a.example.com", "wss://b.example.com"]),
+            &strings(&["wss://x.example.com"]),
+            &[
+                down("wss://a.example.com"),
+                down("wss://b.example.com"),
+                mismatch("wss://x.example.com"),
+            ],
+        )
+        .err()
+        .expect("neither set is usable");
+        let StartupError::Failed(err) = err else {
+            panic!("a pin mismatch needs an operator, not a retry: {err:?}");
+        };
+        assert!(err.contains("no FROST relay passed"), "{err}");
+        assert!(err.contains("no bunker relay passed"), "{err}");
+    }
+
+    #[test]
+    fn a_mismatch_on_a_relay_both_sets_share_is_not_hidden_by_a_down_one() {
+        let err = settle_relays(
+            pinning(),
+            &strings(&["wss://a.example.com"]),
+            &strings(&["wss://a.example.com", "wss://b.example.com"]),
+            &[mismatch("wss://a.example.com"), down("wss://b.example.com")],
+        )
+        .err()
+        .expect("neither set is usable");
+        assert!(matches!(err, StartupError::Failed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_set_refused_by_its_tls_handshake_is_a_completed_failure() {
+        let err = settle_relays(
+            pinning(),
+            &strings(&["wss://expired.example.com"]),
+            &strings(&["wss://w.example.com"]),
+            &[refused("wss://expired.example.com")],
+        )
+        .err()
+        .expect("the FROST set has no relay left");
+        assert!(
+            matches!(err, StartupError::Failed(ref e) if e.contains("expired.example.com refused")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_relay_stays_in_the_sets_for_the_live_handshake() {
+        let pins = settle_relays(
+            pinning(),
+            &strings(&["wss://a.example.com", "wss://expired.example.com"]),
+            &strings(&["wss://expired.example.com", "wss://c.example.com"]),
+            &[refused("wss://expired.example.com")],
+        )
+        .expect("each set keeps a usable relay");
+        assert_eq!(
+            pins.frost_relays,
+            strings(&["wss://a.example.com", "wss://expired.example.com"])
+        );
+        assert_eq!(
+            pins.bunker_relays,
+            strings(&["wss://expired.example.com", "wss://c.example.com"])
+        );
+        assert!(pins.rejected_hosts.is_empty());
+    }
+
+    #[test]
+    fn every_set_only_down_is_transient() {
+        let err = settle_relays(
+            pinning(),
+            &strings(&["wss://a.example.com"]),
+            &strings(&["wss://a.example.com", "wss://b.example.com"]),
+            &[down("wss://a.example.com"), down("wss://b.example.com")],
+        )
+        .err()
+        .expect("no relay is up");
+        assert!(
+            matches!(err, StartupError::Unreachable(ref e)
+                if e.contains("no FROST relay passed") && e.contains("no bunker relay passed")),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -930,7 +1101,10 @@ mod tests {
         )
         .err()
         .expect("the bunker set has no relay up");
-        assert!(err.contains("no bunker relay passed"), "{err}");
+        assert!(
+            matches!(err, StartupError::Unreachable(ref e) if e.contains("no bunker relay passed")),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -959,12 +1133,18 @@ mod tests {
         .await
         .err()
         .expect("every FROST relay down refuses");
-        assert!(err.contains("no FROST relay passed"), "{err}");
+        assert!(
+            matches!(err, StartupError::Unreachable(ref e) if e.contains("no FROST relay passed")),
+            "{err:?}"
+        );
         let err = relay_pinning(dir.path(), false, &[], &strings(&[DOWN, DOWN2]))
             .await
             .err()
             .expect("every bunker relay down refuses");
-        assert!(err.contains("relay passed the certificate probe"), "{err}");
+        assert!(
+            matches!(err, StartupError::Unreachable(ref e) if e.contains("no bunker relay passed")),
+            "{err:?}"
+        );
         assert!(!dir.path().join("cert-pins.json").exists());
     }
 
@@ -976,7 +1156,10 @@ mod tests {
             .await
             .err()
             .expect("a corrupt pin file refuses");
-        assert!(err.contains("certificate pin store"), "{err}");
+        assert!(
+            matches!(err, StartupError::Failed(ref e) if e.contains("certificate pin store")),
+            "{err:?}"
+        );
         assert_eq!(
             std::fs::read(dir.path().join("cert-pins.json")).unwrap(),
             b"not json"
@@ -990,7 +1173,10 @@ mod tests {
             .await
             .err()
             .expect("strict pinning refuses a cleartext relay");
-        assert!(err.contains("non-wss"), "{err}");
+        assert!(
+            matches!(err, StartupError::Failed(ref e) if e.contains("non-wss")),
+            "{err:?}"
+        );
     }
 
     #[test]

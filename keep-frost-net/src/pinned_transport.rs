@@ -410,7 +410,9 @@ pub(crate) async fn socks_dial(
         .await
         .map(Socks5Stream::into_inner)
         .map_err(|e| {
-            FrostNetError::Transport(format!("SOCKS connect to {host}:{port} via {socks}: {e}"))
+            FrostNetError::RelayUnreachable(format!(
+                "SOCKS connect to {host}:{port} via {socks}: {e}"
+            ))
         })
 }
 
