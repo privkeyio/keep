@@ -37,11 +37,11 @@ The binaries are written to `dist/keep`, `dist/keep-desktop` and `dist/keep-web`
 Verify the release tag with the maintainer's public key, obtained and fingerprint-checked from a source independent of the release, then check it out, build, and compare against the `SHA256SUMS` attached to the release. Release artifacts are renamed, so `dist/keep` corresponds to `keep-linux-x86_64`, `dist/keep-desktop` to `keep-desktop-linux-x86_64`, and `dist/keep-web` to `keep-web-linux-x86_64`.
 
 ```bash
-git verify-tag vX.Y.Z
-git checkout vX.Y.Z
-docker build -f Dockerfile.reproducible -o type=local,dest=./dist .
-sha256sum dist/keep dist/keep-desktop dist/keep-web
-grep linux-x86_64 SHA256SUMS
+git verify-tag vX.Y.Z &&
+  git checkout vX.Y.Z &&
+  docker build -f Dockerfile.reproducible -o type=local,dest=./dist . &&
+  sha256sum dist/keep dist/keep-desktop dist/keep-web &&
+  grep linux-x86_64 SHA256SUMS
 ```
 
 ### Verify two builds match
@@ -68,7 +68,7 @@ Reproducibility is achieved through:
 4. **Single codegen unit** ensuring consistent compilation order
 5. **Fixed `SOURCE_DATE_EPOCH`** for deterministic embedded timestamps
 
-The Debian packages are built by `contrib/debian/Dockerfile`, whose compile stage mirrors `Dockerfile.reproducible` (same base image, flags and epoch 0), so the `keep` and `keep-web` binaries inside them are meant to be bit-identical to the published Linux binaries. Only the package metadata uses the tagged commit's time as `SOURCE_DATE_EPOCH`.
+The Debian packages are built by `contrib/debian/Dockerfile`, whose compile stage mirrors `Dockerfile.reproducible` (same base image, flags and epoch 0), so the `keep` and `keep-web` binaries inside them are meant to be bit-identical to the published Linux binaries. Only the package metadata differs. The release workflow passes the tagged commit's time as `SOURCE_DATE_EPOCH` for it, and a build that does not pass it stamps the current time instead.
 
 ## CI Verification
 
