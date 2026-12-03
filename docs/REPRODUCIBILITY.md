@@ -34,19 +34,21 @@ The binaries are written to `dist/keep`, `dist/keep-desktop` and `dist/keep-web`
 
 ### Verify a release
 
-Verify the release tag with the maintainer's public key, obtained and fingerprint-checked from a source independent of the release, then check it out, build, and compare against the `SHA256SUMS` attached to the release. Release artifacts are renamed, so `dist/keep` corresponds to `keep-linux-x86_64`, `dist/keep-desktop` to `keep-desktop-linux-x86_64`, and `dist/keep-web` to `keep-web-linux-x86_64`. Set `FPR` to the fingerprint you checked, so a tag signed by any other key in your keyring fails. Run it with `SHA256SUMS` in the repository root. It stops at the first failure and prints the final line only when the tag signature and all three binaries check out.
+Verify the release tag with the maintainer's public key, obtained and fingerprint-checked from a source independent of the release, then check it out, build, and compare against the `SHA256SUMS` attached to the release. Release artifacts are renamed, so `dist/keep` corresponds to `keep-linux-x86_64`, `dist/keep-desktop` to `keep-desktop-linux-x86_64`, and `dist/keep-web` to `keep-web-linux-x86_64`. Set `FPR` to the fingerprint you checked, so a tag signed by any other key in your keyring fails. Run it with `SHA256SUMS` and the three downloaded Linux release binaries in the repository root, so each release binary and its rebuild are both checked against the manifest. It stops at the first failure and prints the final line only when the tag signature and all six files check out.
 
 ```bash
 (
   set -e
   FPR=<maintainer key fingerprint>
+  [ ${#FPR} -eq 40 ]
   git verify-tag --raw vX.Y.Z 2>&1 | grep -q "^\[GNUPG:\] VALIDSIG .*$FPR"
   git checkout --detach refs/tags/vX.Y.Z
   docker build -f Dockerfile.reproducible -o type=local,dest=./dist .
   for f in keep keep-desktop keep-web; do
     grep -qx "$(sha256sum < "dist/$f" | cut -d' ' -f1)  $f-linux-x86_64" SHA256SUMS
+    grep -x "[0-9a-f]\{64\}  $f-linux-x86_64" SHA256SUMS | sha256sum --quiet -c
   done
-  echo "Tag signed by $FPR and all three binaries match the release"
+  echo "Tag signed by $FPR and all three rebuilds match the release binaries"
 )
 ```
 
