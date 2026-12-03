@@ -12,27 +12,50 @@ use crate::pinned_transport::TlsPinning;
 
 const FILE_NAME: &str = "cert-pins.json";
 
-/// Longest [`RelayPinStore::probe_tolerant`] waits on any one relay, from DNS
+/// Longest [`RelayPinStore::probe_skips`] waits on any one relay, from DNS
 /// through the TLS handshake, so a service's startup stays bounded however
 /// many relays are down.
 pub const TOLERANT_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 type Verdict = Result<(SpkiHash, Option<(String, SpkiHash)>)>;
 
-/// A relay [`RelayPinStore::probe_tolerant`] did not pin or confirm.
+/// A relay [`RelayPinStore::probe_skips`] did not pin or confirm.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeSkip {
-    /// The relay could not be reached. Its pin, if any, is unchanged and the
-    /// live handshake still enforces it.
+    /// The relay could not be connected to, or did not answer within the
+    /// budget. Its pin, if any, is unchanged and the live handshake still
+    /// enforces it. A later probe may reach it.
     Unreachable { relay: String, error: String },
+    /// The relay was reached but the probe refused it: the TLS handshake
+    /// failed (an expired, self-signed or wrong-name certificate), its name
+    /// resolves to internal addresses only, or its certificate does not
+    /// parse. Its pin, if any, is unchanged. Retrying alone does not fix it.
+    Refused { relay: String, error: String },
     /// The relay presented a certificate that does not match its pin.
     PinMismatch { relay: String, hostname: String },
+}
+
+impl ProbeSkip {
+    pub fn relay(&self) -> &str {
+        match self {
+            Self::Unreachable { relay, .. }
+            | Self::Refused { relay, .. }
+            | Self::PinMismatch { relay, .. } => relay,
+        }
+    }
+
+    /// Whether a later probe may pass without anyone changing the relay or
+    /// its pin.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Unreachable { .. })
+    }
 }
 
 impl std::fmt::Display for ProbeSkip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unreachable { relay, error } => write!(f, "{relay} unreachable: {error}"),
+            Self::Refused { relay, error } => write!(f, "{relay} refused: {error}"),
             Self::PinMismatch { relay, .. } => {
                 write!(f, "{relay} certificate does not match its pin")
             }
@@ -122,9 +145,9 @@ impl RelayPinStore {
 
     /// Like [`probe`](Self::probe), for a long-running service that must not
     /// stop because one relay is down. Relays are probed concurrently, each
-    /// within [`TOLERANT_PROBE_BUDGET`]. A relay that cannot be reached is
-    /// skipped, and the live pinned handshake still enforces its pin when it
-    /// connects later. A relay whose certificate does not match its pin is
+    /// within [`TOLERANT_PROBE_BUDGET`]. A relay that cannot be reached, or
+    /// whose TLS handshake is refused, is skipped, and the live pinned
+    /// handshake still enforces its pin when it connects later. A relay whose certificate does not match its pin is
     /// returned so the caller can refuse it. Still fatal are a URL the probe
     /// refuses, a cleartext or unpinned relay under strict pinning, a pin
     /// store that cannot be saved, and every relay failing. A cleartext relay,
@@ -142,12 +165,31 @@ impl RelayPinStore {
         .await
     }
 
-    /// Probe relays [`probe_tolerant`](Self::probe_tolerant) skipped as
-    /// unreachable until each one answers, so a relay that was down at
-    /// startup gets its first-use pin from a verified probe once it is back.
-    /// The live handshake shares this pin set, so it enforces the pin from
-    /// then on. Returns once no relay is left unreachable, or with the error
-    /// that makes another round pointless.
+    /// Like [`probe_tolerant`](Self::probe_tolerant), but returns the skipped
+    /// relays even when every relay was skipped, so the caller can tell relays
+    /// that are only down, which a later retry may reach, from relays that
+    /// were refused or whose certificate no longer matches its pin, which need
+    /// an operator.
+    pub async fn probe_skips(
+        &self,
+        relays: &[String],
+        proxy: Option<SocketAddr>,
+    ) -> Result<Vec<ProbeSkip>> {
+        let require_pinned = self.require_pinned;
+        self.probe_each(relays, &move |relay, snapshot| async move {
+            verify_relay_certificate(&relay, &snapshot, require_pinned, proxy).await
+        })
+        .await
+    }
+
+    /// Probe relays [`probe_skips`](Self::probe_skips) skipped as unreachable
+    /// or refused until each one passes, so a relay that was down at startup
+    /// gets its first-use pin from a verified probe once it is back. A
+    /// refused relay is probed again too, since a renewed certificate fixes
+    /// an expired one. The live handshake shares this pin set, so it enforces
+    /// the pin from then on. A relay whose certificate does not match its pin
+    /// is dropped. Returns once no relay is left, or with the error that makes
+    /// another round pointless.
     pub async fn pin_when_reachable(
         &self,
         relays: Vec<String>,
@@ -178,7 +220,9 @@ impl RelayPinStore {
                 .await?
                 .into_iter()
                 .filter_map(|skip| match skip {
-                    ProbeSkip::Unreachable { relay, .. } => Some(relay),
+                    ProbeSkip::Unreachable { relay, .. } | ProbeSkip::Refused { relay, .. } => {
+                        Some(relay)
+                    }
                     ProbeSkip::PinMismatch { .. } => None,
                 })
                 .collect();
@@ -259,9 +303,16 @@ impl RelayPinStore {
                         hostname,
                     });
                 }
-                Err(e @ (FrostNetError::Transport(_) | FrostNetError::Timeout(_))) => {
+                Err(e @ (FrostNetError::RelayUnreachable(_) | FrostNetError::Timeout(_))) => {
                     tracing::warn!(relay = %relay, error = %e, "relay unreachable for the certificate probe, skipping it");
                     skipped.push(ProbeSkip::Unreachable {
+                        relay: relay.clone(),
+                        error: e.to_string(),
+                    });
+                }
+                Err(e @ FrostNetError::Transport(_)) => {
+                    tracing::error!(relay = %relay, error = %e, "relay refused by the certificate probe, skipping it");
+                    skipped.push(ProbeSkip::Refused {
                         relay: relay.clone(),
                         error: e.to_string(),
                     });
@@ -511,7 +562,8 @@ mod tests {
 
     // Stands in for the TLS probe: a CA-valid relay cannot be served locally.
     // `good` learns a pin on first use, `bad` presents a key that does not
-    // match its pin, and anything else cannot be reached.
+    // match its pin, `expired` fails the TLS handshake, and anything else
+    // cannot be reached.
     fn fake(relay: String, pins: CertificatePinSet) -> std::future::Ready<Verdict> {
         let host = url::Url::parse(&relay)
             .unwrap()
@@ -530,7 +582,12 @@ mod tests {
             }),
             "slow.example.com" => Err(FrostNetError::Timeout(format!("TLS handshake with {host}"))),
             "strict.example.com" => Err(FrostNetError::CertificatePinMissing { hostname: host }),
-            _ => Err(FrostNetError::Transport(format!("DNS resolve {host}:443"))),
+            "expired.example.com" => Err(FrostNetError::Transport(format!(
+                "TLS handshake with {host}: invalid peer certificate: Expired"
+            ))),
+            _ => Err(FrostNetError::RelayUnreachable(format!(
+                "TCP connect to {host}:443: Connection refused"
+            ))),
         })
     }
 
@@ -558,6 +615,59 @@ mod tests {
         let saved = saved(dir.path());
         assert_eq!(saved.len(), 1);
         assert!(saved.contains_key("good.example.com"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_handshake_is_not_transient_and_a_failed_connect_is() {
+        let dir = dir();
+        let store = RelayPinStore::open(dir.path(), false).unwrap();
+        let relays = vec![
+            "wss://expired.example.com".to_string(),
+            "wss://down.example.com".to_string(),
+            "wss://slow.example.com".to_string(),
+        ];
+        let skipped = store.probe_each(&relays, &fake).await.unwrap();
+        assert!(
+            matches!(&skipped[..], [
+                ProbeSkip::Refused { relay: a, error },
+                ProbeSkip::Unreachable { relay: b, .. },
+                ProbeSkip::Unreachable { relay: c, .. },
+            ] if a == "wss://expired.example.com"
+                && error.contains("TLS handshake")
+                && b == "wss://down.example.com"
+                && c == "wss://slow.example.com"),
+            "{skipped:?}"
+        );
+        assert!(!skipped[0].is_transient());
+        assert!(skipped[1].is_transient() && skipped[2].is_transient());
+        assert!(!dir.path().join(FILE_NAME).exists());
+    }
+
+    #[tokio::test]
+    async fn a_refused_relay_is_probed_again_until_it_passes() {
+        let dir = dir();
+        let store = RelayPinStore::open(dir.path(), false).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        store
+            .pin_when_reachable_with(
+                vec!["wss://renewed.example.com".into()],
+                std::time::Duration::from_millis(1),
+                move |_relay: String, _pins: CertificatePinSet| {
+                    let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::future::ready(if n == 0 {
+                        Err(FrostNetError::Transport(
+                            "TLS handshake with renewed.example.com: expired".into(),
+                        ))
+                    } else {
+                        Ok(([6u8; 32], Some(("renewed.example.com".into(), [6u8; 32]))))
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(store.is_pinned("renewed.example.com").unwrap());
     }
 
     #[tokio::test]
@@ -613,6 +723,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no relay passed"), "{err}");
+        assert!(!dir.path().join(FILE_NAME).exists());
+    }
+
+    #[tokio::test]
+    async fn probe_skips_reports_every_relay_when_none_is_reachable() {
+        let dir = dir();
+        let store = RelayPinStore::open(dir.path(), false).unwrap();
+        let skipped = store
+            .probe_skips(&["wss://relay.keep-probe-test.invalid".into()], None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&skipped[..], [ProbeSkip::Unreachable { relay, .. }] if relay == "wss://relay.keep-probe-test.invalid"),
+            "{skipped:?}"
+        );
         assert!(!dir.path().join(FILE_NAME).exists());
     }
 

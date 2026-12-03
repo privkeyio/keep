@@ -505,8 +505,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // A timed-out startup thread may still be alive, so exit and
                     // let the supervisor's restart tear it down and retry
-                    // (timeouts are usually transient).
-                    Err(bunker::StartupError::TimedOut(e)) => {
+                    // (timeouts are usually transient). Relays that were only
+                    // unreachable (network not up yet at boot, a relay outage)
+                    // also exit, since serving failed mode would never retry;
+                    // the supervisor's restart delay paces the retries.
+                    Err(
+                        bunker::StartupError::TimedOut(e) | bunker::StartupError::Unreachable(e),
+                    ) => {
                         return Err(format!("failed to start co-signer: {e}").into());
                     }
                     // A completed failure (e.g. a rejected certificate probe)

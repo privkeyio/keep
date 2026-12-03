@@ -45,6 +45,12 @@ pub enum FrostNetError {
     #[error("Timeout: {0}")]
     Timeout(String),
 
+    /// A relay could not be connected to: the resolver failed, the TCP
+    /// connect failed, or the SOCKS proxy did. A later attempt may succeed,
+    /// unlike a failed TLS handshake or a refused address.
+    #[error("Relay unreachable: {0}")]
+    RelayUnreachable(String),
+
     #[error("Not enough peers online: need {needed}, have {available}")]
     InsufficientPeers { needed: usize, available: usize },
 

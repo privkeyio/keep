@@ -85,7 +85,7 @@ Unauthenticated:
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/health` | Health status (for StartOS/Docker; do not restart on failure); 503 `co-signer-failed` when a share is loaded but the co-signer could not start |
+| GET | `/api/health` | Health status (for StartOS/Docker; do not restart on failure); 503 `co-signer-failed` when a share is loaded but the co-signer could not start for a reason a restart will not fix by itself, such as a relay certificate pin mismatch or a rejected certificate; restart once it is resolved |
 | GET | `/api/events` | WebSocket upgrade for real-time events (ticket-gated) |
 
 Requests and responses are JSON; keep-core errors map to standard HTTP status codes.
