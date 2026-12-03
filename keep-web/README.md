@@ -80,15 +80,16 @@ Authenticated (`Bearer` token):
 | GET/POST | `/api/killswitch` | Read / toggle the co-signing kill switch |
 | POST | `/api/approvals/{id}` | Resolve a pending approval request |
 | GET | `/api/relay-pins` | Each configured `wss` relay host with its certificate (SPKI SHA-256) pins, and whether strict pinning is on |
-| POST | `/api/relay-pins/probe` | `{host}`: the key each configured relay of the host presents now next to its pins; records nothing |
-| POST | `/api/relay-pins/replace` | `{host, hash}`: trust `hash` in place of the host's pins; refused (409) unless a fresh probe of every relay of the host still sees `hash` |
+| POST | `/api/relay-pins/probe` | `{host}`: the key each configured relay of the host presents now next to its pins; records nothing; 502 if a relay's certificate cannot be read |
+| POST | `/api/relay-pins/replace` | `{host, hash}`: trust `hash` in place of the host's pins; a fresh probe of every relay of the host must still see `hash`: 409 if a relay presents a different key, 502 if a relay's certificate cannot be read |
 | POST | `/api/relay-pins/clear` | `{host}`: drop the host's pins and probe its relays at once to pin the key they present now; refused (409) under strict pinning |
 | POST | `/api/ws-ticket` | Mint a single-use WebSocket ticket |
 
 The relay-pin routes accept only the host of a `wss` relay this node is
 configured with and would use (404 otherwise), keyed as pins are
 (`relay.example.com`, no scheme or port). Probe, replace and clear each dial the
-relay, so at most two run at once (429 otherwise). A change answers
+relay, so at most two run at once (429 otherwise), and only one replace or clear
+runs at a time (429 while another pin change is running). A change answers
 `restart_required: true` when the co-signer is not using that host's relays now
 (it failed to start, or refused the relay at startup). A relay the running
 co-signer uses checks a replaced pin on its next connection; connections already

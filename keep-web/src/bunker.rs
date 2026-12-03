@@ -397,8 +397,8 @@ struct RelayPins {
 
 /// The FROST relays then the bunker relays, each once, in order.
 pub fn merged_relays(frost_relays: &[String], bunker_relays: &[String]) -> Vec<String> {
-    let mut relays = frost_relays.to_vec();
-    for relay in bunker_relays {
+    let mut relays: Vec<String> = Vec::new();
+    for relay in frost_relays.iter().chain(bunker_relays) {
         if !relays.contains(relay) {
             relays.push(relay.clone());
         }
@@ -808,6 +808,24 @@ pub fn spawn_single_key(
 mod tests {
     use super::*;
     use keep_frost_net::ProbeSkip;
+
+    #[test]
+    fn merged_relays_lists_each_relay_once_in_order() {
+        let s = |v: &[&str]| v.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            merged_relays(
+                &s(&["wss://a", "wss://b", "wss://a", "wss://a:444"]),
+                &s(&["wss://b", "wss://c", "wss://c/path", "wss://c"]),
+            ),
+            s(&[
+                "wss://a",
+                "wss://b",
+                "wss://a:444",
+                "wss://c",
+                "wss://c/path"
+            ])
+        );
+    }
 
     #[test]
     fn deliver_refuses_once_the_caller_is_gone() {

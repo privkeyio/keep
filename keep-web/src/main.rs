@@ -532,7 +532,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // admin UI anyway: nothing signs and /api/health reports it.
                     Err(bunker::StartupError::Failed(e)) => {
                         tracing::error!(error = %e, "failed to start co-signer; serving the admin UI without it");
-                        BunkerInfo::cosigner_failed(group_npub, e)
+                        BunkerInfo::cosigner_failed(Some(group_npub), e)
                     }
                 }
             }
@@ -553,15 +553,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let pin_store = pin_store
             .clone()
             .map_err(|e| format!("failed to start bunker: {e}"))?;
-        bunker::spawn_single_key(
+        match bunker::spawn_single_key(
             keyring,
             bunker_relays,
             bunker_secret,
             events.clone(),
             approvals.clone(),
             pin_store,
-        )
-        .map_err(|e| format!("failed to start bunker: {e}"))?
+        ) {
+            Ok(info) => info,
+            // As for the network co-signer: retry a transient failure by
+            // exiting, and serve the admin UI on a completed one (e.g. a pin
+            // mismatch) so the operator can repair it.
+            Err(bunker::StartupError::TimedOut(e) | bunker::StartupError::Unreachable(e)) => {
+                return Err(format!("failed to start bunker: {e}").into());
+            }
+            Err(bunker::StartupError::Failed(e)) => {
+                tracing::error!(error = %e, "failed to start bunker; serving the admin UI without it");
+                BunkerInfo::cosigner_failed(None, e)
+            }
+        }
     } else {
         // Nothing to sign with yet: serve the admin UI so the operator can
         // import a share, then restart the service to start the co-signer.
@@ -981,7 +992,7 @@ mod tests {
         assert_eq!(*setup.relays, *all);
         assert!(setup.active_relays.is_empty());
 
-        let failed = BunkerInfo::cosigner_failed("npub1group".into(), "refused".into());
+        let failed = BunkerInfo::cosigner_failed(Some("npub1group".into()), "refused".into());
         let failed = api(pin_relays(&frost, &bunker_relays, false), &failed);
         assert_eq!(*failed.relays, *all);
         assert!(
@@ -1000,6 +1011,14 @@ mod tests {
             "a single-key bunker uses no FROST relay"
         );
         assert_eq!(*single.active_relays, *bunker_relays);
+
+        let single_failed = BunkerInfo::cosigner_failed(None, "refused".into());
+        let single_failed = api(pin_relays(&frost, &bunker_relays, true), &single_failed);
+        assert_eq!(
+            *single_failed.relays, *bunker_relays,
+            "a failed single-key bunker's relays can still be repaired"
+        );
+        assert!(single_failed.active_relays.is_empty());
 
         let network = BunkerInfo {
             mode: "network-frost".into(),

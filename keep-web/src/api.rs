@@ -538,6 +538,9 @@ pub struct RelayPinApi {
     pub active_relays: Arc<[String]>,
     pub events: broadcast::Sender<Event>,
     probes: Arc<Semaphore>,
+    /// Held by a replace or clear for its whole run, so one cannot see or
+    /// undo the other's pin.
+    changes: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub fn relay_pin_routes(pins: RelayPinApi) -> axum::Router {
@@ -636,6 +639,7 @@ impl RelayPinApi {
             active_relays: active_relays.into(),
             events,
             probes: Arc::new(Semaphore::new(PIN_PROBES_AT_ONCE)),
+            changes: Arc::default(),
         }
     }
 
@@ -645,11 +649,20 @@ impl RelayPinApi {
             .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
     }
 
-    fn permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, PinError> {
-        self.probes.try_acquire().map_err(|_| {
+    fn permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, PinError> {
+        self.probes.clone().try_acquire_owned().map_err(|_| {
             (
                 StatusCode::TOO_MANY_REQUESTS,
                 "another relay certificate check is running; try again shortly".into(),
+            )
+        })
+    }
+
+    fn change_lock(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, PinError> {
+        self.changes.clone().try_lock_owned().map_err(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "another relay pin change is running; try again shortly".into(),
             )
         })
     }
@@ -887,6 +900,7 @@ where
 {
     keep_frost_net::parse_spki_hash(confirmed)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _change = pins.change_lock()?;
     let (relays, seen) = observe_host(pins, host, observe).await?;
     if let Some(differs) = seen.iter().find(|o| o.observed != confirmed) {
         return Err((
@@ -916,8 +930,8 @@ async fn clear_pin<R, F>(
     repin: R,
 ) -> Result<RelayPinChange, PinError>
 where
-    R: FnOnce(Arc<RelayPinStore>, Vec<String>) -> F,
-    F: std::future::Future<Output = keep_frost_net::Result<Vec<ProbeSkip>>>,
+    R: FnOnce(Arc<RelayPinStore>, Vec<String>) -> F + Send + 'static,
+    F: std::future::Future<Output = keep_frost_net::Result<Vec<ProbeSkip>>> + Send + 'static,
 {
     let store = pins.store()?.clone();
     let relays = pins.configured(host)?;
@@ -928,48 +942,57 @@ where
                 .into(),
         ));
     }
-    let _permit = pins.permit()?;
-    let h = host.to_string();
-    let old = blocking(store.clone(), move |s| s.clear_pin(&h)).await?;
-    let skipped = repin(store.clone(), relays.clone()).await;
-    let now = pins.pins(&store, host)?;
-    let mut problems: Vec<String> = match &skipped {
-        Ok(skips) => skips.iter().map(ToString::to_string).collect(),
-        Err(e) => vec![e.to_string()],
-    };
-    let detail = match now.first() {
-        None => {
-            if problems.is_empty() {
-                problems.push("no relay was pinned".into());
-            }
-            format!(
-                "Pin for {host} cleared, but it could not be pinned again ({}). It is checked \
-                 against its CA only until you check it and trust its key here, or the service \
-                 restarts.",
-                problems.join("; ")
-            )
-        }
-        Some(hash) => {
-            let mut detail = format!(
-                "Pin for {host} cleared and pinned again to the key it presents now, {hash}."
-            );
-            if !problems.is_empty() {
-                detail.push_str(&format!(
-                    " Not every relay passed: {}.",
+    let change = pins.change_lock()?;
+    let permit = pins.permit()?;
+    // Detached so a client that disconnects cannot leave the host cleared but
+    // never pinned again.
+    let (pins, host) = (pins.clone(), host.to_string());
+    tokio::spawn(async move {
+        let _held = (change, permit);
+        let h = host.clone();
+        let old = blocking(store.clone(), move |s| s.clear_pin(&h)).await?;
+        let skipped = repin(store.clone(), relays.clone()).await;
+        let now = pins.pins(&store, &host)?;
+        let mut problems: Vec<String> = match &skipped {
+            Ok(skips) => skips.iter().map(ToString::to_string).collect(),
+            Err(e) => vec![e.to_string()],
+        };
+        let detail = match now.first() {
+            None => {
+                if problems.is_empty() {
+                    problems.push("no relay was pinned".into());
+                }
+                format!(
+                    "Pin for {host} cleared, but it could not be pinned again ({}). It is \
+                     checked against its CA only until you check it and trust its key here, or \
+                     the service restarts.",
                     problems.join("; ")
-                ));
+                )
             }
-            detail
-        }
-    };
-    Ok(pins.changed(
-        "cleared",
-        host,
-        old,
-        now.into_iter().next(),
-        &relays,
-        detail,
-    ))
+            Some(hash) => {
+                let mut detail = format!(
+                    "Pin for {host} cleared and pinned again to the key it presents now, {hash}."
+                );
+                if !problems.is_empty() {
+                    detail.push_str(&format!(
+                        " Not every relay passed: {}.",
+                        problems.join("; ")
+                    ));
+                }
+                detail
+            }
+        };
+        Ok(pins.changed(
+            "cleared",
+            &host,
+            old,
+            now.into_iter().next(),
+            &relays,
+            detail,
+        ))
+    })
+    .await
+    .map_err(|e| internal(format!("pin clear task: {e}")))?
 }
 
 #[cfg(test)]
@@ -982,7 +1005,7 @@ mod tests {
         assert_eq!(health_status(&BunkerInfo::setup()), (StatusCode::OK, "ok"));
         assert_eq!(
             health_status(&BunkerInfo::cosigner_failed(
-                "npub1g".into(),
+                Some("npub1g".into()),
                 "no relay".into()
             )),
             (StatusCode::SERVICE_UNAVAILABLE, "co-signer-failed")
@@ -1203,6 +1226,26 @@ mod tests {
         };
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(saved(dir.path()).contains(OLD));
+    }
+
+    #[tokio::test]
+    async fn a_pin_change_while_another_runs_is_refused_before_dialing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = pin_api(dir.path(), false, &[]);
+        let _busy = pins.change_lock().unwrap();
+        let Err((status, _)) = replace_pin(&pins, "relay.example.com", NEW, never_dialed).await
+        else {
+            panic!("replaced during another change");
+        };
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let Err((status, _)) = clear_pin(&pins, "relay.example.com", never_repinned).await else {
+            panic!("cleared during another change");
+        };
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(saved(dir.path()).contains(OLD));
+        probe_pin(&pins, "relay.example.com", presents([1u8; 32]))
+            .await
+            .expect("a probe changes nothing, so it does not wait");
     }
 
     #[tokio::test]

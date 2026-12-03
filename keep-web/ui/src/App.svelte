@@ -334,17 +334,28 @@
   let pinBusy = $state<string | null>(null)
   let pinMsg = $state<string | null>(null)
   let pinErr = $state<string | null>(null)
+  // Only the latest list request is applied, so a slower older one cannot
+  // overwrite it.
+  let pinListGen = 0
 
   function refreshRelayPins() {
+    const gen = ++pinListGen
     getRelayPins()
       .then((p) => {
+        if (gen !== pinListGen) return
         relayPins = p
         pinErr = null
       })
       .catch((e) => {
+        if (gen !== pinListGen) return
         relayPins = null
         if (!handleUnauthorized(e)) pinErr = friendlyError(e)
       })
+  }
+
+  // Whether the host's pins are exactly the one key its relays now present.
+  function pinnedTo(pins: string[], observed: string): boolean {
+    return pins.length === 1 && pins[0] === observed
   }
 
   // Runs one pin action for `host` with the controls disabled. A change
@@ -981,6 +992,10 @@
               <span>pinned</span>
               {#if h.pins.length}
                 <span class="pin-hash">{h.pins.map(hashGroups).join(', ')}</span>
+              {:else if relayPins.strict}
+                <span class="muted"
+                  >none; strict pinning refuses it until you check the relay and trust its key</span
+                >
               {:else}
                 <span class="muted">none yet; pinned on first use</span>
               {/if}
@@ -990,8 +1005,8 @@
                 <div class="kv">
                   <span>{o.relay}</span>
                   <span class="pin-hash">{hashGroups(o.observed)}</span>
-                  <span class="verify {probe.pins.includes(o.observed) ? 'ok' : 'fail'}">
-                    {probe.pins.includes(o.observed) ? '✓ matches' : '✗ differs'}
+                  <span class="verify {h.pins.includes(o.observed) ? 'ok' : 'fail'}">
+                    {h.pins.includes(o.observed) ? '✓ matches' : '✗ differs'}
                   </span>
                 </div>
               {/each}
@@ -1001,7 +1016,7 @@
                   of them.
                 </p>
               {/if}
-              {#if probe.observed && !probe.matches}
+              {#if probe.observed && !pinnedTo(h.pins, probe.observed)}
                 <div class="row">
                   <button
                     class="ok"
