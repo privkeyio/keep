@@ -1,4 +1,5 @@
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -8,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use keep_core::error::KeepError;
 use keep_core::frost::ShareExport;
+use keep_frost_net::{ProbeSkip, RelayPinStore, SpkiHash};
+use tokio::sync::{broadcast, Semaphore};
 
 use crate::state::{AppState, Event};
 
@@ -516,6 +519,459 @@ pub async fn resolve_approval(
     }
 }
 
+/// Probes, replaces and clears dial relays for up to the probe budget each,
+/// so only this many run at once; another is answered 429.
+const PIN_PROBES_AT_ONCE: usize = 2;
+/// Longest part of a requested host echoed back in an error.
+const SHOWN_HOST_LEN: usize = 256;
+
+/// What the relay-pin routes work on: the pin store the co-signer enforces,
+/// and the relays this node is configured with, which are the only hosts whose
+/// pins can be read, probed or changed, so the routes cannot dial anything else.
+#[derive(Clone)]
+pub struct RelayPinApi {
+    /// The shared store, or why it could not be opened.
+    pub store: Result<Arc<RelayPinStore>, Arc<str>>,
+    /// Every relay this node is configured with.
+    pub relays: Arc<[String]>,
+    /// The relays the running co-signer uses. Empty when none is running.
+    pub active_relays: Arc<[String]>,
+    pub events: broadcast::Sender<Event>,
+    probes: Arc<Semaphore>,
+}
+
+pub fn relay_pin_routes(pins: RelayPinApi) -> axum::Router {
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route("/api/relay-pins", get(relay_pins))
+        .route("/api/relay-pins/probe", post(probe_relay_pin))
+        .route("/api/relay-pins/replace", post(replace_relay_pin))
+        .route("/api/relay-pins/clear", post(clear_relay_pin))
+        .with_state(pins)
+}
+
+#[derive(Serialize)]
+pub struct RelayPinsResponse {
+    strict: bool,
+    hosts: Vec<RelayPinHost>,
+}
+
+#[derive(Serialize)]
+pub struct RelayPinHost {
+    host: String,
+    pins: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RelayPinRequest {
+    pub host: String,
+}
+
+#[derive(Deserialize)]
+pub struct ReplaceRelayPinRequest {
+    pub host: String,
+    /// The SPKI hash the operator saw and confirmed out of band.
+    pub hash: String,
+}
+
+#[derive(Serialize)]
+pub struct RelayObservation {
+    relay: String,
+    observed: String,
+}
+
+#[derive(Serialize)]
+pub struct RelayPinProbe {
+    host: String,
+    /// The key each configured relay of the host presents now.
+    relays: Vec<RelayObservation>,
+    /// The key every one of them presents, or `None` when they differ.
+    observed: Option<String>,
+    pins: Vec<String>,
+    /// Every relay presents a key on record.
+    matches: bool,
+}
+
+#[derive(Serialize)]
+pub struct RelayPinChange {
+    host: String,
+    old: Vec<String>,
+    /// The pin on record for the host after the change, if any.
+    new: Option<String>,
+    /// The co-signer does not enforce a pin on this host's relays until it
+    /// restarts: it is not using them now (it failed to start or refused
+    /// them at startup), or a cleared host could not be pinned again.
+    restart_required: bool,
+    /// What happened, for the operator.
+    message: String,
+}
+
+type PinError = (StatusCode, String);
+
+fn internal(e: impl std::fmt::Display) -> PinError {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+// Store edits write and fsync the pin file, so they run off the async workers.
+async fn blocking<T: Send + 'static>(
+    store: Arc<RelayPinStore>,
+    edit: impl FnOnce(&RelayPinStore) -> keep_frost_net::Result<T> + Send + 'static,
+) -> Result<T, PinError> {
+    tokio::task::spawn_blocking(move || edit(&store))
+        .await
+        .map_err(|e| internal(format!("pin store task: {e}")))?
+        .map_err(internal)
+}
+
+impl RelayPinApi {
+    pub fn new(
+        store: Result<Arc<RelayPinStore>, String>,
+        relays: Vec<String>,
+        active_relays: Vec<String>,
+        events: broadcast::Sender<Event>,
+    ) -> Self {
+        Self {
+            store: store.map_err(Arc::from),
+            relays: relays.into(),
+            active_relays: active_relays.into(),
+            events,
+            probes: Arc::new(Semaphore::new(PIN_PROBES_AT_ONCE)),
+        }
+    }
+
+    fn store(&self) -> Result<&Arc<RelayPinStore>, PinError> {
+        self.store
+            .as_ref()
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
+    }
+
+    fn permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, PinError> {
+        self.probes.try_acquire().map_err(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "another relay certificate check is running; try again shortly".into(),
+            )
+        })
+    }
+
+    /// The configured relays the co-signer would use, each with the host its
+    /// pin is keyed by: `wss` relays that pass the same URL check the probe
+    /// applies before dialing.
+    fn usable(&self) -> impl Iterator<Item = (&String, String)> {
+        self.relays
+            .iter()
+            .filter_map(|r| keep_frost_net::pin_host_of(r).map(|host| (r, host)))
+    }
+
+    fn configured(&self, host: &str) -> Result<Vec<String>, PinError> {
+        let relays: Vec<String> = self
+            .usable()
+            .filter(|(_, h)| h == host)
+            .map(|(r, _)| r.clone())
+            .collect();
+        if relays.is_empty() {
+            let shown: String = host.chars().take(SHOWN_HOST_LEN).collect();
+            let more = if shown.len() < host.len() { "…" } else { "" };
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("{shown:?}{more} is not the host of a configured wss relay"),
+            ));
+        }
+        Ok(relays)
+    }
+
+    fn pins(&self, store: &RelayPinStore, host: &str) -> Result<Vec<String>, PinError> {
+        store
+            .pins_for(host)
+            .map(|pins| pins.iter().map(hex::encode).collect())
+            .map_err(internal)
+    }
+
+    fn applies_live(&self, relays: &[String]) -> bool {
+        relays.iter().all(|r| self.active_relays.contains(r))
+    }
+
+    /// The answer to an operator's change to `host`'s pins, logged. A host
+    /// left without a pin, or one whose relays the running co-signer does not
+    /// use, needs a restart before a pin is enforced on it; otherwise the live
+    /// handshake, which shares the pins, applies `new` on its next connection.
+    fn changed(
+        &self,
+        action: &str,
+        host: &str,
+        old: Vec<SpkiHash>,
+        new: Option<String>,
+        relays: &[String],
+        detail: String,
+    ) -> RelayPinChange {
+        let restart_required = new.is_none() || !self.applies_live(relays);
+        let mut message = detail;
+        if new.is_some() {
+            message.push_str(if restart_required {
+                " Restart the service to apply it."
+            } else {
+                " The co-signer checks it on its next connection to the relay; connections \
+                 already open stay up until they reconnect."
+            });
+        }
+        let old: Vec<String> = old.iter().map(hex::encode).collect();
+        let shown_new = new.as_deref().unwrap_or("none");
+        tracing::warn!(host = %host, old = ?old, new = %shown_new, "relay certificate pin {action} by the operator");
+        let _ = self.events.send(Event::Log {
+            app: "relay pins".into(),
+            action: format!("pin {action}"),
+            success: true,
+            detail: Some(format!("{host}: [{}] -> {shown_new}", old.join(", "))),
+        });
+        RelayPinChange {
+            host: host.to_string(),
+            old,
+            new,
+            restart_required,
+            message,
+        }
+    }
+}
+
+/// Lists each configured `wss` relay host with the pins on record for it.
+pub async fn relay_pins(
+    State(pins): State<RelayPinApi>,
+) -> Result<Json<RelayPinsResponse>, PinError> {
+    list_pins(&pins).map(Json)
+}
+
+fn list_pins(pins: &RelayPinApi) -> Result<RelayPinsResponse, PinError> {
+    let store = pins.store()?;
+    let mut hosts: Vec<RelayPinHost> = Vec::new();
+    for (_, host) in pins.usable() {
+        if hosts.iter().any(|h| h.host == host) {
+            continue;
+        }
+        hosts.push(RelayPinHost {
+            pins: pins.pins(store, &host)?,
+            host,
+        });
+    }
+    Ok(RelayPinsResponse {
+        strict: store.require_pinned(),
+        hosts,
+    })
+}
+
+/// Connects to every configured relay of a host and reports the key each
+/// presents now next to the pins on record. Nothing is recorded.
+pub async fn probe_relay_pin(
+    State(pins): State<RelayPinApi>,
+    Json(body): Json<RelayPinRequest>,
+) -> Result<Json<RelayPinProbe>, PinError> {
+    probe_pin(&pins, &body.host, observe).await.map(Json)
+}
+
+/// Trusts the key a host's configured relays present, in place of its pins,
+/// once a fresh probe shows every one of them still presents the key the
+/// operator confirmed.
+pub async fn replace_relay_pin(
+    State(pins): State<RelayPinApi>,
+    Json(body): Json<ReplaceRelayPinRequest>,
+) -> Result<Json<RelayPinChange>, PinError> {
+    replace_pin(&pins, &body.host, &body.hash, observe)
+        .await
+        .map(Json)
+}
+
+/// Drops a configured relay host's pins, then probes its relays at once so
+/// the key they present now is pinned on first use. The live handshake never
+/// records a pin, so a relay the probe cannot reach stays unpinned until it is
+/// trusted here or the service restarts, which the answer says. Refused under
+/// strict pinning, which would refuse the host from then on.
+pub async fn clear_relay_pin(
+    State(pins): State<RelayPinApi>,
+    Json(body): Json<RelayPinRequest>,
+) -> Result<Json<RelayPinChange>, PinError> {
+    clear_pin(&pins, &body.host, repin).await.map(Json)
+}
+
+// keep-web dials relays directly, so the probes do too.
+async fn observe(store: Arc<RelayPinStore>, relay: String) -> keep_frost_net::Result<SpkiHash> {
+    store.observe(&relay, None).await
+}
+
+// The probe records first-use pins, which writes and fsyncs the pin file, so
+// it runs on a blocking thread like every other store edit.
+async fn repin(
+    store: Arc<RelayPinStore>,
+    relays: Vec<String>,
+) -> keep_frost_net::Result<Vec<ProbeSkip>> {
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || handle.block_on(store.probe_skips(&relays, None)))
+        .await
+        .map_err(|e| keep_frost_net::FrostNetError::Transport(format!("pin store task: {e}")))?
+}
+
+/// The configured relays of `host` and what each presents now, in configured
+/// order. Fails, naming the relay, if any one cannot be read.
+async fn observe_host<O, F>(
+    pins: &RelayPinApi,
+    host: &str,
+    observe: O,
+) -> Result<(Vec<String>, Vec<RelayObservation>), PinError>
+where
+    O: Fn(Arc<RelayPinStore>, String) -> F,
+    F: std::future::Future<Output = keep_frost_net::Result<SpkiHash>> + Send + 'static,
+{
+    let store = pins.store()?.clone();
+    let relays = pins.configured(host)?;
+    let _permit = pins.permit()?;
+    let mut probes = tokio::task::JoinSet::new();
+    for (i, relay) in relays.iter().enumerate() {
+        let probe = observe(store.clone(), relay.clone());
+        probes.spawn(async move { (i, probe.await) });
+    }
+    let mut seen = Vec::with_capacity(relays.len());
+    while let Some(joined) = probes.join_next().await {
+        seen.push(joined.map_err(|e| internal(format!("certificate probe task: {e}")))?);
+    }
+    seen.sort_by_key(|(i, _)| *i);
+    let seen = seen
+        .into_iter()
+        .map(|(i, verdict)| {
+            let relay = relays[i].clone();
+            match verdict {
+                Ok(hash) => Ok(RelayObservation {
+                    relay,
+                    observed: hex::encode(hash),
+                }),
+                Err(e) => Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("could not read the certificate of {relay}: {e}"),
+                )),
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((relays, seen))
+}
+
+async fn probe_pin<O, F>(
+    pins: &RelayPinApi,
+    host: &str,
+    observe: O,
+) -> Result<RelayPinProbe, PinError>
+where
+    O: Fn(Arc<RelayPinStore>, String) -> F,
+    F: std::future::Future<Output = keep_frost_net::Result<SpkiHash>> + Send + 'static,
+{
+    let (_, seen) = observe_host(pins, host, observe).await?;
+    let current = pins.pins(pins.store()?, host)?;
+    let observed = seen
+        .first()
+        .map(|o| o.observed.clone())
+        .filter(|first| seen.iter().all(|o| &o.observed == first));
+    Ok(RelayPinProbe {
+        host: host.to_string(),
+        matches: seen.iter().all(|o| current.contains(&o.observed)),
+        relays: seen,
+        observed,
+        pins: current,
+    })
+}
+
+async fn replace_pin<O, F>(
+    pins: &RelayPinApi,
+    host: &str,
+    confirmed: &str,
+    observe: O,
+) -> Result<RelayPinChange, PinError>
+where
+    O: Fn(Arc<RelayPinStore>, String) -> F,
+    F: std::future::Future<Output = keep_frost_net::Result<SpkiHash>> + Send + 'static,
+{
+    keep_frost_net::parse_spki_hash(confirmed)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let (relays, seen) = observe_host(pins, host, observe).await?;
+    if let Some(differs) = seen.iter().find(|o| o.observed != confirmed) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "{} now presents {}, not the key you confirmed; check it again",
+                differs.relay, differs.observed
+            ),
+        ));
+    }
+    let store = pins.store()?.clone();
+    let (h, hash) = (host.to_string(), confirmed.to_string());
+    let old = blocking(store, move |s| s.replace_pin(&h, &hash)).await?;
+    Ok(pins.changed(
+        "replaced",
+        host,
+        old,
+        Some(confirmed.to_string()),
+        &relays,
+        format!("Pin for {host} replaced."),
+    ))
+}
+
+async fn clear_pin<R, F>(
+    pins: &RelayPinApi,
+    host: &str,
+    repin: R,
+) -> Result<RelayPinChange, PinError>
+where
+    R: FnOnce(Arc<RelayPinStore>, Vec<String>) -> F,
+    F: std::future::Future<Output = keep_frost_net::Result<Vec<ProbeSkip>>>,
+{
+    let store = pins.store()?.clone();
+    let relays = pins.configured(host)?;
+    if store.require_pinned() {
+        return Err((
+            StatusCode::CONFLICT,
+            "strict pinning is on, so a host without a pin is refused; replace its pin instead"
+                .into(),
+        ));
+    }
+    let _permit = pins.permit()?;
+    let h = host.to_string();
+    let old = blocking(store.clone(), move |s| s.clear_pin(&h)).await?;
+    let skipped = repin(store.clone(), relays.clone()).await;
+    let now = pins.pins(&store, host)?;
+    let mut problems: Vec<String> = match &skipped {
+        Ok(skips) => skips.iter().map(ToString::to_string).collect(),
+        Err(e) => vec![e.to_string()],
+    };
+    let detail = match now.first() {
+        None => {
+            if problems.is_empty() {
+                problems.push("no relay was pinned".into());
+            }
+            format!(
+                "Pin for {host} cleared, but it could not be pinned again ({}). It is checked \
+                 against its CA only until you check it and trust its key here, or the service \
+                 restarts.",
+                problems.join("; ")
+            )
+        }
+        Some(hash) => {
+            let mut detail = format!(
+                "Pin for {host} cleared and pinned again to the key it presents now, {hash}."
+            );
+            if !problems.is_empty() {
+                detail.push_str(&format!(
+                    " Not every relay passed: {}.",
+                    problems.join("; ")
+                ));
+            }
+            detail
+        }
+    };
+    Ok(pins.changed(
+        "cleared",
+        host,
+        old,
+        now.into_iter().next(),
+        &relays,
+        detail,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,5 +987,344 @@ mod tests {
             )),
             (StatusCode::SERVICE_UNAVAILABLE, "co-signer-failed")
         );
+    }
+
+    const OLD: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+    const NEW: &str = "0202020202020202020202020202020202020202020202020202020202020202";
+
+    fn pin_api_with(
+        dir: &std::path::Path,
+        strict: bool,
+        relays: &[&str],
+        active: &[&str],
+    ) -> RelayPinApi {
+        std::fs::write(
+            dir.join("cert-pins.json"),
+            format!(r#"{{"relay.example.com":["{OLD}"]}}"#),
+        )
+        .unwrap();
+        RelayPinApi::new(
+            crate::bunker::open_pin_store(dir, strict),
+            relays.iter().map(|r| r.to_string()).collect(),
+            active.iter().map(|r| r.to_string()).collect(),
+            broadcast::channel(8).0,
+        )
+    }
+
+    fn pin_api(dir: &std::path::Path, strict: bool, active: &[&str]) -> RelayPinApi {
+        pin_api_with(
+            dir,
+            strict,
+            &[
+                "wss://relay.example.com",
+                "ws://cleartext.example.com",
+                "wss://other.example.com:444",
+                "wss://dot2.example.com..",
+                "wss://user@userinfo.example.com",
+            ],
+            active,
+        )
+    }
+
+    fn presents(
+        hash: SpkiHash,
+    ) -> impl Fn(Arc<RelayPinStore>, String) -> std::future::Ready<keep_frost_net::Result<SpkiHash>>
+    {
+        move |_, _| std::future::ready(Ok(hash))
+    }
+
+    fn never_dialed(
+        _: Arc<RelayPinStore>,
+        relay: String,
+    ) -> std::future::Ready<keep_frost_net::Result<SpkiHash>> {
+        panic!("{relay} must not be dialed")
+    }
+
+    fn never_repinned(
+        _: Arc<RelayPinStore>,
+        relays: Vec<String>,
+    ) -> std::future::Ready<keep_frost_net::Result<Vec<ProbeSkip>>> {
+        panic!("{relays:?} must not be dialed")
+    }
+
+    // Stands in for the startup probe recording a first-use pin.
+    fn repins_to(
+        hash: &'static str,
+    ) -> impl FnOnce(
+        Arc<RelayPinStore>,
+        Vec<String>,
+    ) -> std::future::Ready<keep_frost_net::Result<Vec<ProbeSkip>>> {
+        move |store, _| {
+            std::future::ready(
+                store
+                    .replace_pin("relay.example.com", hash)
+                    .map(|_| Vec::new()),
+            )
+        }
+    }
+
+    fn saved(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join("cert-pins.json")).unwrap()
+    }
+
+    #[test]
+    fn relay_pins_lists_each_usable_configured_wss_host_with_its_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let listed = list_pins(&pin_api(dir.path(), false, &[])).unwrap();
+        let json = serde_json::to_value(&listed).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "strict": false,
+                "hosts": [
+                    {"host": "relay.example.com", "pins": [OLD]},
+                    {"host": "other.example.com", "pins": []},
+                ]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_that_is_not_a_usable_configured_relay_is_refused_before_dialing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = pin_api(dir.path(), false, &[]);
+        let before = saved(dir.path());
+        for host in [
+            "evil.example.com",
+            "127.0.0.1",
+            "cleartext.example.com",
+            "RELAY.example.com",
+            "wss://relay.example.com",
+            "relay.example.com:443",
+            "dot2.example.com..",
+            "dot2.example.com",
+            "userinfo.example.com",
+        ] {
+            let Err((status, _)) = probe_pin(&pins, host, never_dialed).await else {
+                panic!("{host} probed");
+            };
+            assert_eq!(status, StatusCode::NOT_FOUND, "{host}");
+            let Err((status, _)) = replace_pin(&pins, host, NEW, never_dialed).await else {
+                panic!("{host} replaced");
+            };
+            assert_eq!(status, StatusCode::NOT_FOUND, "{host}");
+            let Err((status, _)) = clear_pin(&pins, host, never_repinned).await else {
+                panic!("{host} cleared");
+            };
+            assert_eq!(status, StatusCode::NOT_FOUND, "{host}");
+        }
+        assert_eq!(saved(dir.path()), before);
+    }
+
+    #[tokio::test]
+    async fn a_huge_unknown_host_is_not_echoed_back_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = pin_api(dir.path(), false, &[]);
+        let host = "a".repeat(2 << 20);
+        let Err((status, message)) = probe_pin(&pins, &host, never_dialed).await else {
+            panic!("probed");
+        };
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(message.len() < SHOWN_HOST_LEN + 100, "{}", message.len());
+    }
+
+    #[tokio::test]
+    async fn probe_reports_the_observed_key_next_to_the_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = pin_api(dir.path(), false, &[]);
+        let probe = probe_pin(&pins, "relay.example.com", presents([2u8; 32]))
+            .await
+            .unwrap();
+        assert_eq!(probe.relays.len(), 1);
+        assert_eq!(probe.relays[0].relay, "wss://relay.example.com");
+        assert_eq!(probe.observed.as_deref(), Some(NEW));
+        assert_eq!(probe.pins, vec![OLD.to_string()]);
+        assert!(!probe.matches);
+        let probe = probe_pin(&pins, "relay.example.com", presents([1u8; 32]))
+            .await
+            .unwrap();
+        assert!(probe.matches);
+    }
+
+    fn by_relay(
+        _: Arc<RelayPinStore>,
+        relay: String,
+    ) -> std::future::Ready<keep_frost_net::Result<SpkiHash>> {
+        let hash = if relay.ends_with(":444") {
+            [3u8; 32]
+        } else {
+            [2u8; 32]
+        };
+        std::future::ready(Ok(hash))
+    }
+
+    #[tokio::test]
+    async fn every_relay_of_a_host_is_probed_and_must_present_the_confirmed_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = pin_api_with(
+            dir.path(),
+            false,
+            &["wss://relay.example.com", "wss://relay.example.com:444"],
+            &[],
+        );
+        let probe = probe_pin(&pins, "relay.example.com", by_relay)
+            .await
+            .unwrap();
+        assert_eq!(probe.relays.len(), 2);
+        assert_eq!(probe.relays[1].relay, "wss://relay.example.com:444");
+        assert_eq!(probe.relays[1].observed, hex::encode([3u8; 32]));
+        assert_eq!(probe.observed, None, "the relays disagree");
+        assert!(!probe.matches);
+
+        let before = saved(dir.path());
+        let Err((status, message)) = replace_pin(&pins, "relay.example.com", NEW, by_relay).await
+        else {
+            panic!("a key one relay does not present was trusted");
+        };
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(message.contains("wss://relay.example.com:444"), "{message}");
+        assert_eq!(saved(dir.path()), before);
+    }
+
+    #[tokio::test]
+    async fn probes_past_the_limit_are_refused_before_dialing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = pin_api(dir.path(), false, &[]);
+        let _busy = pins
+            .probes
+            .try_acquire_many(PIN_PROBES_AT_ONCE as u32)
+            .unwrap();
+        let Err((status, _)) = probe_pin(&pins, "relay.example.com", never_dialed).await else {
+            panic!("probed past the limit");
+        };
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let Err((status, _)) = clear_pin(&pins, "relay.example.com", never_repinned).await else {
+            panic!("cleared past the limit");
+        };
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(saved(dir.path()).contains(OLD));
+    }
+
+    #[tokio::test]
+    async fn replace_refuses_a_key_other_than_the_one_presented_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = pin_api(dir.path(), false, &[]);
+        let before = saved(dir.path());
+        let Err((status, _)) =
+            replace_pin(&pins, "relay.example.com", NEW, presents([3u8; 32])).await
+        else {
+            panic!("a key the relay no longer presents was trusted");
+        };
+        assert_eq!(status, StatusCode::CONFLICT);
+        let Err((status, _)) =
+            replace_pin(&pins, "relay.example.com", &"AB".repeat(32), never_dialed).await
+        else {
+            panic!("a malformed key was accepted");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(saved(dir.path()), before);
+    }
+
+    #[tokio::test]
+    async fn replace_trusts_the_confirmed_key_and_says_when_a_restart_applies_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = pin_api(dir.path(), false, &[]);
+        let mut events = pins.events.subscribe();
+        let change = replace_pin(&pins, "relay.example.com", NEW, presents([2u8; 32]))
+            .await
+            .unwrap();
+        assert_eq!(change.old, vec![OLD.to_string()]);
+        assert_eq!(change.new.as_deref(), Some(NEW));
+        assert!(change.restart_required, "no co-signer uses the relay");
+        assert!(saved(dir.path()).contains(NEW) && !saved(dir.path()).contains(OLD));
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Log { action, .. }) if action == "pin replaced")
+        );
+
+        let running = pin_api(dir.path(), false, &["wss://relay.example.com"]);
+        let change = replace_pin(&running, "relay.example.com", NEW, presents([2u8; 32]))
+            .await
+            .unwrap();
+        assert!(
+            !change.restart_required,
+            "the live handshake shares the pins"
+        );
+        assert!(change.message.contains("stay up until they reconnect"));
+        let live = running.store.as_ref().unwrap().pinning();
+        assert_eq!(
+            live.pins().lock().unwrap().get_pins("relay.example.com"),
+            &[[2u8; 32]]
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_is_refused_under_strict_pinning() {
+        let dir = tempfile::tempdir().unwrap();
+        let strict = pin_api(dir.path(), true, &["wss://relay.example.com"]);
+        let before = saved(dir.path());
+        let Err((status, _)) = clear_pin(&strict, "relay.example.com", never_repinned).await else {
+            panic!("strict pinning cleared a pin");
+        };
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(saved(dir.path()), before);
+    }
+
+    #[tokio::test]
+    async fn a_cleared_relay_in_use_is_pinned_again_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = pin_api(dir.path(), false, &["wss://relay.example.com"]);
+        let change = clear_pin(&pins, "relay.example.com", repins_to(NEW))
+            .await
+            .unwrap();
+        assert_eq!(change.old, vec![OLD.to_string()]);
+        assert_eq!(change.new.as_deref(), Some(NEW));
+        assert!(!change.restart_required, "{}", change.message);
+        let live = pins.store.as_ref().unwrap().pinning();
+        assert_eq!(
+            live.pins().lock().unwrap().get_pins("relay.example.com"),
+            &[[2u8; 32]]
+        );
+        assert!(saved(dir.path()).contains(NEW) && !saved(dir.path()).contains(OLD));
+    }
+
+    #[tokio::test]
+    async fn a_cleared_relay_that_cannot_be_reached_is_reported_unpinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = pin_api(dir.path(), false, &["wss://relay.example.com"]);
+        let change = clear_pin(&pins, "relay.example.com", |_, relays: Vec<String>| {
+            std::future::ready(Ok(relays
+                .into_iter()
+                .map(|relay| ProbeSkip::Unreachable {
+                    relay,
+                    error: "connection refused".into(),
+                })
+                .collect()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(change.new, None);
+        assert!(change.restart_required, "nothing enforces a pin on it now");
+        assert!(
+            change.message.contains("could not be pinned again")
+                && change.message.contains("connection refused"),
+            "{}",
+            change.message
+        );
+        assert!(!saved(dir.path()).contains("relay.example.com"));
+    }
+
+    #[test]
+    fn a_pin_store_that_did_not_open_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cert-pins.json"), b"not json").unwrap();
+        let pins = RelayPinApi {
+            store: crate::bunker::open_pin_store(dir.path(), false).map_err(Arc::from),
+            ..pin_api(tempfile::tempdir().unwrap().path(), false, &[])
+        };
+        let Err((status, message)) = list_pins(&pins) else {
+            panic!("listed a corrupt pin store");
+        };
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(message.contains("certificate pin store"), "{message}");
     }
 }

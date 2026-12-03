@@ -6,11 +6,16 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::cert_pin::{verify_relay_certificate, CertificatePinSet, SpkiHash};
+use crate::cert_pin::{
+    normalize_pin_hostname, verify_relay_certificate, CertificatePinSet, SpkiHash,
+};
 use crate::error::{FrostNetError, Result};
 use crate::pinned_transport::TlsPinning;
 
 const FILE_NAME: &str = "cert-pins.json";
+
+/// Longest host name a pin can be keyed by (RFC 1035).
+const MAX_PIN_HOST_LEN: usize = 253;
 
 /// Longest [`RelayPinStore::probe_skips`] waits on any one relay, from DNS
 /// through the TLS handshake, so a service's startup stays bounded however
@@ -68,7 +73,12 @@ impl std::fmt::Display for ProbeSkip {
 /// probe below is what records a trust-on-first-use pin.
 pub struct RelayPinStore {
     path: PathBuf,
+    /// Locked by the live handshake on every connection, so it is held only
+    /// to clone or swap the set, never across file IO.
     pins: Arc<Mutex<CertificatePinSet>>,
+    /// Held by every writer from its snapshot through its save and swap, so
+    /// writers run one at a time and each starts from the last one's result.
+    writer: Mutex<()>,
     require_pinned: bool,
 }
 
@@ -108,6 +118,7 @@ impl RelayPinStore {
         Ok(Self {
             path,
             pins: Arc::new(Mutex::new(pins)),
+            writer: Mutex::new(()),
             require_pinned,
         })
     }
@@ -120,6 +131,92 @@ impl RelayPinStore {
 
     pub fn is_pinned(&self, hostname: &str) -> Result<bool> {
         Ok(self.lock()?.is_pinned(hostname))
+    }
+
+    pub fn require_pinned(&self) -> bool {
+        self.require_pinned
+    }
+
+    pub fn pins_for(&self, hostname: &str) -> Result<Vec<SpkiHash>> {
+        Ok(self.lock()?.get_pins(hostname).to_vec())
+    }
+
+    /// The SPKI hash `relay` presents now, after the same webpki validation
+    /// the probe does. It is neither checked against nor recorded in this
+    /// store, so an operator can see a rotated key before trusting it.
+    pub async fn observe(&self, relay: &str, proxy: Option<SocketAddr>) -> Result<SpkiHash> {
+        self.observe_with(relay, move |relay, pins| async move {
+            verify_relay_certificate(&relay, &pins, false, proxy).await
+        })
+        .await
+    }
+
+    async fn observe_with<F, Fut>(&self, relay: &str, verify: F) -> Result<SpkiHash>
+    where
+        F: FnOnce(String, CertificatePinSet) -> Fut,
+        Fut: std::future::Future<Output = Verdict>,
+    {
+        crate::install_default_crypto_provider();
+        wss_pin_host(relay)?;
+        let probe = verify(relay.to_string(), CertificatePinSet::new());
+        let (hash, _) = tokio::time::timeout(TOLERANT_PROBE_BUDGET, probe)
+            .await
+            .map_err(|_| FrostNetError::Timeout("certificate probe budget".into()))??;
+        Ok(hash)
+    }
+
+    /// Trust only `hash` for `hostname` from now on, in place of every pin it
+    /// had, and return the pins it replaced. For an operator who confirmed a
+    /// relay's new key out of band. `hostname` must be keyed the way pins are
+    /// and `hash` must be 64 lowercase hex characters.
+    pub fn replace_pin(&self, hostname: &str, hash: &str) -> Result<Vec<SpkiHash>> {
+        let hostname = pin_host(hostname)?;
+        let hash = parse_spki_hash(hash)?;
+        self.edit(|pins| {
+            let old = pins.remove_pin(hostname).unwrap_or_default();
+            pins.add_pin(hostname.to_string(), hash);
+            Some(old)
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    /// Drop every pin for `hostname` and return them. The live handshake never
+    /// records a pin, so the host stays unpinned until a probe
+    /// ([`probe_skips`](Self::probe_skips) or a restart's startup probe) pins
+    /// it on first use. Refused under strict pinning, which would refuse the
+    /// host from then on; [`replace_pin`](Self::replace_pin) is the path there.
+    pub fn clear_pin(&self, hostname: &str) -> Result<Vec<SpkiHash>> {
+        let hostname = pin_host(hostname)?;
+        if self.require_pinned {
+            return Err(FrostNetError::Transport(format!(
+                "strict pinning refuses to clear the pin for {hostname}; replace it instead"
+            )));
+        }
+        self.edit(|pins| Some(pins.remove_pin(hostname).unwrap_or_default()))
+            .map(Option::unwrap_or_default)
+    }
+
+    // Every change to the shared set goes through here under `writer`, so
+    // the set cannot change between the snapshot and the swap: swapping in
+    // the saved copy is the same as applying the change to the live set. A
+    // failed save returns before the swap and changes nothing, and the next
+    // writer snapshots after this swap, so its save keeps this edit. The pin
+    // lock is held only to clone and to swap, never across the file IO.
+    fn edit<T>(
+        &self,
+        change: impl FnOnce(&mut CertificatePinSet) -> Option<T>,
+    ) -> Result<Option<T>> {
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| FrostNetError::Transport("certificate pin writer lock poisoned".into()))?;
+        let mut next = self.lock()?.clone();
+        let Some(out) = change(&mut next) else {
+            return Ok(None);
+        };
+        self.save(&next)?;
+        *self.lock()? = next;
+        Ok(Some(out))
     }
 
     /// Learn or enforce a pin for every `wss://` relay, and persist any pin
@@ -330,17 +427,13 @@ impl RelayPinStore {
     fn check_relays(&self, relays: &[String]) -> Result<()> {
         crate::install_default_crypto_provider();
         for relay in relays {
-            if !relay.starts_with("wss://") {
-                if self.require_pinned {
-                    return Err(FrostNetError::Transport(format!(
-                        "strict pinning refuses non-wss relay {relay}"
-                    )));
-                }
-                continue;
+            if relay.starts_with("wss://") {
+                wss_pin_host(relay)?;
+            } else if self.require_pinned {
+                return Err(FrostNetError::Transport(format!(
+                    "strict pinning refuses non-wss relay {relay}"
+                )));
             }
-            keep_core::relay::validate_relay_url_allow_internal(relay).map_err(|e| {
-                FrostNetError::Transport(format!("Rejected relay URL {relay}: {e}"))
-            })?;
         }
         // Checked before dialing so strict pinning refuses an unpinned relay
         // even when it cannot be reached. Keyed the way
@@ -366,20 +459,22 @@ impl RelayPinStore {
     /// mismatch: the probes compare against one snapshot taken before either
     /// pinned it.
     fn record(&self, learned: Option<(String, SpkiHash)>) -> Result<Option<String>> {
-        if let Some((hostname, hash)) = learned {
-            let mut pins = self.lock()?;
+        let Some((hostname, hash)) = learned else {
+            return Ok(None);
+        };
+        let mut mismatch = false;
+        let recorded = self.edit(|pins| {
             if pins.is_pinned(&hostname) {
-                if !pins.get_pins(&hostname).contains(&hash) {
-                    return Ok(Some(hostname));
-                }
-            } else {
-                pins.add_pin(hostname.clone(), hash);
-                drop(pins);
-                self.persist()?;
-                tracing::info!(hostname = %hostname, "recorded relay certificate pin");
+                mismatch = !pins.get_pins(&hostname).contains(&hash);
+                return None;
             }
+            pins.add_pin(hostname.clone(), hash);
+            Some(())
+        })?;
+        if recorded.is_some() {
+            tracing::info!(hostname = %hostname, "recorded relay certificate pin");
         }
-        Ok(None)
+        Ok(mismatch.then_some(hostname))
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, CertificatePinSet>> {
@@ -388,17 +483,62 @@ impl RelayPinStore {
             .map_err(|_| FrostNetError::Transport("certificate pin lock poisoned".into()))
     }
 
-    fn persist(&self) -> Result<()> {
+    fn save(&self, pins: &CertificatePinSet) -> Result<()> {
         if let Some(reasons) = corruption(&self.path)? {
             return Err(FrostNetError::Transport(format!(
                 "refusing to overwrite corrupt certificate pin store ({})",
                 reasons.join("; ")
             )));
         }
-        let json = serde_json::to_string_pretty(&self.lock()?.to_hex_map())
+        let json = serde_json::to_string_pretty(&pins.to_hex_map())
             .map_err(|e| FrostNetError::Transport(format!("serialize certificate pins: {e}")))?;
         write_private(&self.path, json.as_bytes())
     }
+}
+
+/// The host `relay`'s pin is keyed by, for a `wss://` relay that passes the
+/// URL check the probe applies before dialing, or `None` for any other relay.
+pub fn pin_host_of(relay: &str) -> Option<String> {
+    wss_pin_host(relay).ok()
+}
+
+fn wss_pin_host(relay: &str) -> Result<String> {
+    if !relay.starts_with("wss://") {
+        return Err(FrostNetError::Transport(format!(
+            "{relay} is not a wss relay, so it has no certificate to check"
+        )));
+    }
+    keep_core::relay::validate_relay_url_allow_internal(relay)
+        .map_err(|e| FrostNetError::Transport(format!("Rejected relay URL {relay}: {e}")))?;
+    normalize_pin_hostname(relay)
+        .ok_or_else(|| FrostNetError::Transport(format!("Rejected relay URL {relay}: no host")))
+}
+
+fn pin_host(hostname: &str) -> Result<&str> {
+    if hostname.len() > MAX_PIN_HOST_LEN {
+        return Err(FrostNetError::Transport(format!(
+            "a host name longer than {MAX_PIN_HOST_LEN} bytes is not a host name as pins are keyed"
+        )));
+    }
+    match normalize_pin_hostname(hostname) {
+        Some(key) if key == hostname => Ok(hostname),
+        _ => Err(FrostNetError::Transport(format!(
+            "{hostname:?} is not a host name as pins are keyed"
+        ))),
+    }
+}
+
+/// Parse an SPKI pin as pins are written: 64 lowercase hex characters.
+pub fn parse_spki_hash(hash: &str) -> Result<SpkiHash> {
+    let mut out = [0u8; 32];
+    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(FrostNetError::Transport(
+            "an SPKI pin is 64 lowercase hex characters".into(),
+        ));
+    }
+    hex::decode_to_slice(hash, &mut out)
+        .map_err(|e| FrostNetError::Transport(format!("SPKI pin: {e}")))?;
+    Ok(out)
 }
 
 /// `KEEP_STRICT_CERT_PINNING=1` or `true` turns strict pinning on for a
@@ -426,10 +566,20 @@ fn corruption(path: &Path) -> Result<Option<Vec<String>>> {
     }
 }
 
+// Writes a temp file in the same directory, created exclusively (so a file or
+// symlink planted at its name is never followed or reused) and private from
+// the start, then renames it over `path` and syncs the directory so the
+// rename itself survives a crash.
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_file_name(".cert-pins.json.tmp");
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{FILE_NAME}.{}.{nonce}.{:x}.tmp",
+        std::process::id(),
+        ::rand::random::<u64>()
+    ));
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -438,12 +588,28 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = opts
         .open(&tmp)
         .map_err(|e| FrostNetError::Transport(format!("write {}: {e}", tmp.display())))?;
-    file.write_all(data)
-        .map_err(|e| FrostNetError::Transport(format!("write {}: {e}", tmp.display())))?;
-    file.sync_all()
-        .map_err(|e| FrostNetError::Transport(format!("sync {}: {e}", tmp.display())))?;
-    std::fs::rename(&tmp, path)
-        .map_err(|e| FrostNetError::Transport(format!("replace {}: {e}", path.display())))?;
+    let written = file
+        .write_all(data)
+        .map_err(|e| FrostNetError::Transport(format!("write {}: {e}", tmp.display())))
+        .and_then(|()| {
+            file.sync_all()
+                .map_err(|e| FrostNetError::Transport(format!("sync {}: {e}", tmp.display())))
+        })
+        .and_then(|()| {
+            std::fs::rename(&tmp, path)
+                .map_err(|e| FrostNetError::Transport(format!("replace {}: {e}", path.display())))
+        });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // The rename already replaced the file, so this save has happened:
+    // failing it now would leave the live set behind the file, and the next
+    // save would silently undo this change. Only durability across a crash is
+    // at stake, so warn and report success.
+    if let Err(e) = keep_core::fsync_dir(path) {
+        tracing::warn!(path = %path.display(), error = %e, "could not sync the pin directory after saving");
+    }
     Ok(())
 }
 
@@ -467,11 +633,12 @@ mod tests {
     fn a_recorded_pin_survives_reopen_and_strict_mode_is_on_the_handle() {
         let dir = dir();
         let store = RelayPinStore::open(dir.path(), false).unwrap();
-        {
-            let mut pins = store.lock().unwrap();
-            pins.add_pin("relay.example.com".into(), [9u8; 32]);
-        }
-        store.persist().unwrap();
+        store
+            .edit(|pins| {
+                pins.add_pin("relay.example.com".into(), [9u8; 32]);
+                Some(())
+            })
+            .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1026,6 +1193,237 @@ mod tests {
             "stuck relays are probed concurrently"
         );
         assert!(store.is_pinned("good.example.com").unwrap());
+    }
+
+    const NEW: &str = "0202020202020202020202020202020202020202020202020202020202020202";
+
+    #[test]
+    fn a_replaced_pin_is_saved_and_enforced_live() {
+        let dir = dir();
+        let store = pinned_store(
+            dir.path(),
+            &["good.example.com", "other.example.com"],
+            false,
+        );
+        let live = store.pinning();
+        let old = store.replace_pin("good.example.com", NEW).unwrap();
+        assert_eq!(old, vec![[1u8; 32]]);
+        assert_eq!(
+            live.pins().lock().unwrap().get_pins("good.example.com"),
+            &[[2u8; 32]]
+        );
+        let saved = saved(dir.path());
+        assert_eq!(saved["good.example.com"], vec![NEW.to_string()]);
+        assert_eq!(saved["other.example.com"], vec![hex::encode([1u8; 32])]);
+        let again = RelayPinStore::open(dir.path(), false).unwrap();
+        assert_eq!(again.pins_for("good.example.com").unwrap(), vec![[2u8; 32]]);
+    }
+
+    #[test]
+    fn a_cleared_pin_is_saved_and_gone_live() {
+        let dir = dir();
+        let store = pinned_store(
+            dir.path(),
+            &["good.example.com", "other.example.com"],
+            false,
+        );
+        let live = store.pinning();
+        assert_eq!(
+            store.clear_pin("good.example.com").unwrap(),
+            vec![[1u8; 32]]
+        );
+        assert!(!live.pins().lock().unwrap().is_pinned("good.example.com"));
+        let saved = saved(dir.path());
+        assert!(!saved.contains_key("good.example.com"));
+        assert!(saved.contains_key("other.example.com"));
+    }
+
+    #[test]
+    fn strict_pinning_refuses_to_clear_a_pin() {
+        let dir = dir();
+        let store = pinned_store(dir.path(), &["good.example.com"], true);
+        assert!(store.clear_pin("good.example.com").is_err());
+        assert!(store.is_pinned("good.example.com").unwrap());
+        store.replace_pin("good.example.com", NEW).unwrap();
+        assert_eq!(store.pins_for("good.example.com").unwrap(), vec![[2u8; 32]]);
+    }
+
+    #[tokio::test]
+    async fn a_later_probe_save_keeps_a_reset() {
+        let dir = dir();
+        let store = pinned_store(dir.path(), &["bad.example.com", "gone.example.com"], false);
+        store.replace_pin("bad.example.com", NEW).unwrap();
+        store.clear_pin("gone.example.com").unwrap();
+        store
+            .pin_when_reachable_with(
+                vec!["wss://good.example.com".into()],
+                std::time::Duration::from_millis(1),
+                fake,
+            )
+            .await
+            .unwrap();
+        let saved = saved(dir.path());
+        assert_eq!(saved["bad.example.com"], vec![NEW.to_string()]);
+        assert!(!saved.contains_key("gone.example.com"));
+        assert!(saved.contains_key("good.example.com"));
+    }
+
+    #[test]
+    fn a_bad_host_or_hash_is_refused_and_nothing_is_written() {
+        let dir = dir();
+        let store = RelayPinStore::open(dir.path(), false).unwrap();
+        for host in [
+            "",
+            "Relay.Example.com",
+            "relay.example.com.",
+            "relay.example.com:443",
+            "wss://relay.example.com",
+            "relay.example.com/path",
+            "user@relay.example.com",
+        ] {
+            assert!(store.replace_pin(host, NEW).is_err(), "{host:?}");
+            assert!(store.clear_pin(host).is_err(), "{host:?}");
+        }
+        for hash in [
+            "",
+            "02",
+            &"AB".repeat(32),
+            &format!("{NEW}00"),
+            &format!("{}zz", &NEW[..62]),
+            &format!(" {}", &NEW[1..]),
+        ] {
+            assert!(
+                store.replace_pin("relay.example.com", hash).is_err(),
+                "{hash:?}"
+            );
+        }
+        assert!(!dir.path().join(FILE_NAME).exists());
+        assert!(store.pinning().pins().lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_leaves_the_live_pins_alone() {
+        let dir = dir();
+        let store = pinned_store(dir.path(), &["good.example.com"], false);
+        std::fs::write(dir.path().join(FILE_NAME), b"not json").unwrap();
+        assert!(store.replace_pin("good.example.com", NEW).is_err());
+        assert!(store.clear_pin("good.example.com").is_err());
+        assert_eq!(store.pins_for("good.example.com").unwrap(), vec![[1u8; 32]]);
+    }
+
+    #[tokio::test]
+    async fn observing_a_relay_records_nothing() {
+        let dir = dir();
+        let store = pinned_store(dir.path(), &["good.example.com"], true);
+        let before = std::fs::read(dir.path().join(FILE_NAME)).unwrap();
+        let hash = store
+            .observe_with(
+                "wss://new.example.com",
+                |relay: String, pins: CertificatePinSet| {
+                    assert!(pins.is_empty(), "observing compares against no pin");
+                    let host = normalize_pin_hostname(&relay).unwrap();
+                    std::future::ready(Ok(([7u8; 32], Some((host, [7u8; 32])))))
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hash, [7u8; 32]);
+        assert!(!store.is_pinned("new.example.com").unwrap());
+        assert_eq!(std::fs::read(dir.path().join(FILE_NAME)).unwrap(), before);
+
+        let err = store
+            .observe_with("wss://down.example.com", fake)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FrostNetError::RelayUnreachable(_)), "{err}");
+        for relay in [
+            "ws://relay.example.com",
+            "wss://relay.damus.io@evil.example",
+        ] {
+            assert!(
+                store
+                    .observe_with(
+                        relay,
+                        |_: String, _: CertificatePinSet| -> std::future::Ready<Verdict> {
+                            panic!("{relay} must be refused before it is dialed")
+                        }
+                    )
+                    .await
+                    .is_err(),
+                "{relay}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_edits_and_records_leave_the_file_equal_to_the_live_set() {
+        let dir = dir();
+        let store = RelayPinStore::open(dir.path(), false).unwrap();
+        let hosts = ["a.example.com", "b.example.com", "c.example.com"];
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let store = &store;
+                s.spawn(move || {
+                    let mut x = ::rand::random::<u64>() | 1;
+                    for _ in 0..60 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let host = hosts[(x % 3) as usize];
+                        let key = [((x >> 8) % 4) as u8 + 1; 32];
+                        match (x >> 16) % 3 {
+                            0 => {
+                                store.replace_pin(host, &hex::encode(key)).unwrap();
+                            }
+                            1 => {
+                                store.clear_pin(host).unwrap();
+                            }
+                            _ => {
+                                store.record(Some((host.to_string(), key))).unwrap();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let live = store.pinning().pins().lock().unwrap().to_hex_map();
+        let on_disk: std::collections::BTreeMap<_, _> = saved(dir.path()).into_iter().collect();
+        assert_eq!(on_disk, live);
+        assert!(live.values().all(|pins| pins.len() <= 1), "{live:?}");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(
+            names.iter().all(|n| n == FILE_NAME),
+            "no temp file is left behind: {names:?}"
+        );
+    }
+
+    #[test]
+    fn a_save_never_reuses_a_file_planted_at_a_temp_name() {
+        let dir = dir();
+        let store = RelayPinStore::open(dir.path(), false).unwrap();
+        let planted = dir.path().join(format!(".{FILE_NAME}.tmp"));
+        std::fs::write(&planted, b"planted").unwrap();
+        store.replace_pin("good.example.com", NEW).unwrap();
+        assert_eq!(std::fs::read(&planted).unwrap(), b"planted");
+        assert_eq!(saved(dir.path())["good.example.com"], vec![NEW.to_string()]);
+    }
+
+    #[test]
+    fn an_overlong_host_is_refused() {
+        let dir = dir();
+        let store = RelayPinStore::open(dir.path(), false).unwrap();
+        let host = format!("{}.example.com", "a".repeat(2 << 20));
+        let err = store.replace_pin(&host, NEW).unwrap_err().to_string();
+        assert!(
+            err.len() < 200,
+            "the host is not echoed back: {}",
+            err.len()
+        );
+        assert!(store.clear_pin(&host).is_err());
+        assert!(!dir.path().join(FILE_NAME).exists());
     }
 
     #[test]

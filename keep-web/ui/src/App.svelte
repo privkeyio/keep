@@ -13,6 +13,11 @@
     getKillswitch,
     setKillswitch,
     getPeers,
+    getRelayPins,
+    probeRelayPin,
+    replaceRelayPin,
+    clearRelayPin,
+    HttpError,
     resolveApproval,
     connectEvents,
     hasAuthToken,
@@ -24,6 +29,8 @@
     type LogEvent,
     type ApprovalEvent,
     type PeerInfo,
+    type RelayPins,
+    type RelayPinProbe,
   } from './lib/api'
 
   let bunker = $state<BunkerInfo | null>(null)
@@ -320,6 +327,83 @@
       : String(e)
   }
 
+  // Relay certificate pins: the observed key per host from the last "Check",
+  // so "Trust this certificate" sends exactly the hash the operator saw.
+  let relayPins = $state<RelayPins | null>(null)
+  let pinProbes = $state<Record<string, RelayPinProbe>>({})
+  let pinBusy = $state<string | null>(null)
+  let pinMsg = $state<string | null>(null)
+  let pinErr = $state<string | null>(null)
+
+  function refreshRelayPins() {
+    getRelayPins()
+      .then((p) => {
+        relayPins = p
+        pinErr = null
+      })
+      .catch((e) => {
+        relayPins = null
+        if (!handleUnauthorized(e)) pinErr = friendlyError(e)
+      })
+  }
+
+  // Runs one pin action for `host` with the controls disabled. A change
+  // (`action` returns its message) drops the host's stale probe and reloads the pins.
+  async function runPin(host: string, action: () => Promise<string | void>) {
+    pinBusy = host
+    pinErr = null
+    pinMsg = null
+    try {
+      const message = await action()
+      if (typeof message === 'string') {
+        pinMsg = message
+        const { [host]: _, ...rest } = pinProbes
+        pinProbes = rest
+        refreshRelayPins()
+      }
+    } catch (e) {
+      if (!handleUnauthorized(e)) pinErr = friendlyError(e)
+    } finally {
+      pinBusy = null
+    }
+  }
+
+  function checkPin(host: string) {
+    return runPin(host, async () => {
+      pinProbes = { ...pinProbes, [host]: await probeRelayPin(host) }
+    })
+  }
+
+  // Groups a hash into blocks of 8 so the operator compares the whole value.
+  function hashGroups(hash: string): string {
+    return (hash.match(/.{1,8}/g) ?? [hash]).join(' ')
+  }
+
+  async function trustPin(host: string) {
+    const observed = pinProbes[host]?.observed
+    if (!observed) return
+    if (
+      !confirm(
+        `Trust this certificate for ${host}?\n\nNew SPKI SHA-256:\n${hashGroups(observed)}\n\n` +
+          'Only continue if you confirmed this exact hash out of band (from another network, ' +
+          'or with the relay operator). It replaces every pin on record for this host.',
+      )
+    )
+      return
+    return runPin(host, async () => (await replaceRelayPin(host, observed)).message)
+  }
+
+  async function clearPin(host: string) {
+    if (
+      !confirm(
+        `Clear the pin for ${host}? Keep then connects to the relay and pins whatever key ` +
+          'it presents now, so prefer checking it and trusting the key you confirmed.',
+      )
+    )
+      return
+    return runPin(host, async () => (await clearRelayPin(host)).message)
+  }
+
   function refreshShares() {
     getShares()
       .then((s) => (shares = s))
@@ -426,7 +510,7 @@
   }
 
   function handleUnauthorized(e: unknown): boolean {
-    if (String(e).includes('401')) {
+    if (e instanceof HttpError && e.status === 401) {
       authed = false
       stopStream?.()
       stopStream = undefined
@@ -449,6 +533,7 @@
         if (!handleUnauthorized(e)) error = friendlyError(e)
       })
     refreshShares()
+    refreshRelayPins()
     getKillswitch()
       .then((s) => {
         signingEnabled = s.enabled
@@ -699,11 +784,10 @@
         This node will <strong>not sign</strong> until it does.
         <p class="muted">{bunker.error}</p>
         <p>
-          If a relay's certificate no longer matches its pin, confirm the relay's
-          new key out of band (compare the SPKI hash from another network, or with
-          the relay operator) before updating its pin in
-          <span class="token">cert-pins.json</span> in the vault directory, then
-          <strong>restart the service</strong>.
+          If a relay's certificate no longer matches its pin, check it under
+          <a href="#relay-pins">Relay certificate pins</a> below. Confirm the relay's new
+          key out of band (compare the SPKI hash from another network, or with the relay
+          operator) before trusting it, then <strong>restart the service</strong>.
         </p>
       </div>
     </div>
@@ -862,6 +946,78 @@
       <p class="muted">Connecting…</p>
     {/if}
   </div>
+
+  {#if relayPins?.hosts.length || pinErr || shares.length || bunker?.mode === 'co-signer-failed'}
+    <h2 id="relay-pins">Relay certificate pins</h2>
+    <div class="panel">
+      {#if relayPins}
+        <p class="muted pin-intro">
+          The TLS key each relay presented when it was first used. A relay whose key
+          no longer matches is refused.{#if relayPins.strict}
+            Strict pinning is on, so a pin can be replaced but not cleared.{/if}
+        </p>
+        {#if !relayPins.hosts.length}
+          <p class="muted">No configured <span class="token">wss</span> relay to pin.</p>
+        {/if}
+        {#each relayPins.hosts as h (h.host)}
+          {@const probe = pinProbes[h.host]}
+          <div class="pin-host">
+            <div class="pin-head">
+              <strong>{h.host}</strong>
+              <span class="share-actions">
+                <button disabled={pinBusy !== null} onclick={() => checkPin(h.host)}>
+                  {pinBusy === h.host ? 'Checking…' : 'Check'}
+                </button>
+                {#if !relayPins.strict && h.pins.length}
+                  <button
+                    class="no"
+                    disabled={pinBusy !== null}
+                    onclick={() => clearPin(h.host)}>Clear</button
+                  >
+                {/if}
+              </span>
+            </div>
+            <div class="kv">
+              <span>pinned</span>
+              {#if h.pins.length}
+                <span class="pin-hash">{h.pins.map(hashGroups).join(', ')}</span>
+              {:else}
+                <span class="muted">none yet; pinned on first use</span>
+              {/if}
+            </div>
+            {#if probe}
+              {#each probe.relays as o (o.relay)}
+                <div class="kv">
+                  <span>{o.relay}</span>
+                  <span class="pin-hash">{hashGroups(o.observed)}</span>
+                  <span class="verify {probe.pins.includes(o.observed) ? 'ok' : 'fail'}">
+                    {probe.pins.includes(o.observed) ? '✓ matches' : '✗ differs'}
+                  </span>
+                </div>
+              {/each}
+              {#if !probe.observed}
+                <p class="fail">
+                  This host's relays present different keys, so none can be trusted for all
+                  of them.
+                </p>
+              {/if}
+              {#if probe.observed && !probe.matches}
+                <div class="row">
+                  <button
+                    class="ok"
+                    disabled={pinBusy !== null}
+                    onclick={() => trustPin(h.host)}>Trust this certificate</button
+                  >
+                </div>
+              {/if}
+            {/if}
+          </div>
+        {/each}
+      {/if}
+      {#if pinMsg}<p class="note">{pinMsg}</p>{/if}
+      {#if pinErr}<p class="fail">{pinErr}</p>{/if}
+    </div>
+  {/if}
 
   <h2>Shares</h2>
   {#each groupedShares as g (g.group)}

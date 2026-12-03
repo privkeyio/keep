@@ -460,6 +460,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let single_key = allow_single_key && single_key_ack;
 
+    let require_pinned = keep_frost_net::env_requests_strict_pinning();
+    let pin_store = bunker::open_pin_store(&vault_path, require_pinned);
+    let frost_relays = parse_relays(&env_or("KEEP_FROST_RELAY", ""));
+    let frost_relays = if frost_relays.is_empty() {
+        bunker_relays.clone()
+    } else {
+        frost_relays
+    };
+    let pin_relays = pin_relays(
+        &frost_relays,
+        &bunker_relays,
+        single_key && resolved_group.is_none(),
+    );
+
     let mut node = None;
     let mut active_identifier = None;
     let (learned_tx, mut learned_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -470,35 +484,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match keep.frost_get_share(&group_pubkey) {
             Ok(share) => {
                 active_identifier = Some(share.metadata.identifier);
-                let frost_relays = parse_relays(&env_or("KEEP_FROST_RELAY", ""));
-                let frost_relays = if frost_relays.is_empty() {
-                    bunker_relays.clone()
-                } else {
-                    frost_relays
-                };
                 let (key_spend, key_spend_window) =
                     key_spend_policy(|k| std::env::var(k).ok(), &group_pubkey)?;
                 let (key_spend, key_spend_window) =
                     active_only(standby, key_spend, key_spend_window);
-                match bunker::spawn_network_frost(
-                    bunker::NetworkConfig {
-                        share,
-                        group_pubkey,
-                        group_npub: group_npub.clone(),
-                        frost_relays,
-                        bunker_relays,
-                        enabled: signing_enabled.clone(),
-                        bunker_secret: state::load_or_create_bunker_secret(&vault_path)?,
-                        transport_key: state::load_or_create_transport_key(&vault_path)?,
-                        learned_verifying_shares: learned_tx,
-                        pin_dir: vault_path.clone(),
-                        require_pinned: keep_frost_net::env_requests_strict_pinning(),
-                        key_spend,
-                        key_spend_window,
-                    },
-                    events.clone(),
-                    approvals.clone(),
-                ) {
+                let bunker_secret = state::load_or_create_bunker_secret(&vault_path)?;
+                let transport_key = state::load_or_create_transport_key(&vault_path)?;
+                let started = match pin_store.clone() {
+                    Ok(pin_store) => bunker::spawn_network_frost(
+                        bunker::NetworkConfig {
+                            share,
+                            group_pubkey,
+                            group_npub: group_npub.clone(),
+                            frost_relays,
+                            bunker_relays,
+                            enabled: signing_enabled.clone(),
+                            bunker_secret,
+                            transport_key,
+                            learned_verifying_shares: learned_tx,
+                            pin_store,
+                            key_spend,
+                            key_spend_window,
+                        },
+                        events.clone(),
+                        approvals.clone(),
+                    ),
+                    Err(e) => Err(bunker::StartupError::Failed(e)),
+                };
+                match started {
                     Ok(handle) => {
                         node = Some(handle.node);
                         handle.info
@@ -537,14 +550,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // only thing that signs in this mode; don't read keep.keyring() below).
         let keyring = Arc::new(Mutex::new(std::mem::take(keep.keyring_mut())));
         let bunker_secret = state::load_or_create_bunker_secret(&vault_path)?;
+        let pin_store = pin_store
+            .clone()
+            .map_err(|e| format!("failed to start bunker: {e}"))?;
         bunker::spawn_single_key(
             keyring,
             bunker_relays,
             bunker_secret,
             events.clone(),
             approvals.clone(),
-            vault_path.clone(),
-            keep_frost_net::env_requests_strict_pinning(),
+            pin_store,
         )
         .map_err(|e| format!("failed to start bunker: {e}"))?
     } else {
@@ -583,6 +598,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     tracing::info!(mode = %bunker_info.mode, "started");
+
+    let relay_pins = relay_pin_api(pin_store, pin_relays, &bunker_info, events.clone());
 
     let state = AppState {
         keep,
@@ -651,27 +668,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let authed = Router::new()
-        .route("/api/bunker", get(api::bunker))
-        .route("/api/shares", get(api::shares))
-        .route("/api/shares/import", post(api::import_share))
-        .route("/api/shares/export", post(api::export_share))
-        .route("/api/shares/delete", post(api::delete_share))
-        .route("/api/shares/rename", post(api::rename_share))
-        .route("/api/active-group", post(api::set_active_group))
-        .route("/api/signing-log", get(api::signing_log))
-        .route("/api/peers", get(api::peers))
-        .route(
-            "/api/killswitch",
-            get(api::killswitch_status).post(api::set_killswitch),
-        )
-        .route("/api/approvals/{id}", post(api::resolve_approval))
-        .route("/api/ws-ticket", post(api::ws_ticket))
-        .with_state(state.clone())
-        .layer(axum::middleware::from_fn_with_state(
-            auth_token,
-            auth::require_auth,
-        ));
+    let authed = authed_router(state.clone(), relay_pins, auth_token);
 
     // Unauthenticated: health for StartOS/Docker probes; the WS upgrade gates
     // itself on a single-use ticket (minted via the authed /api/ws-ticket) so
@@ -687,6 +684,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// The relays whose pins the admin API may read or change. A single-key
+/// bunker uses no FROST relay.
+fn pin_relays(frost_relays: &[String], bunker_relays: &[String], single_key: bool) -> Vec<String> {
+    if single_key {
+        bunker::merged_relays(&[], bunker_relays)
+    } else {
+        bunker::merged_relays(frost_relays, bunker_relays)
+    }
+}
+
+/// The admin API's view of the pins: every configured relay may be read or
+/// changed, and the ones the running co-signer uses apply a change live.
+fn relay_pin_api(
+    store: Result<Arc<keep_frost_net::RelayPinStore>, String>,
+    pin_relays: Vec<String>,
+    bunker_info: &BunkerInfo,
+    events: broadcast::Sender<state::Event>,
+) -> api::RelayPinApi {
+    let active = bunker::merged_relays(&bunker_info.frost_relays, &bunker_info.bunker_relays);
+    api::RelayPinApi::new(store, pin_relays, active, events)
+}
+
+/// Every route behind the bearer token.
+fn authed_router(
+    state: AppState,
+    relay_pins: api::RelayPinApi,
+    auth_token: auth::AuthToken,
+) -> Router {
+    Router::new()
+        .route("/api/bunker", get(api::bunker))
+        .route("/api/shares", get(api::shares))
+        .route("/api/shares/import", post(api::import_share))
+        .route("/api/shares/export", post(api::export_share))
+        .route("/api/shares/delete", post(api::delete_share))
+        .route("/api/shares/rename", post(api::rename_share))
+        .route("/api/active-group", post(api::set_active_group))
+        .route("/api/signing-log", get(api::signing_log))
+        .route("/api/peers", get(api::peers))
+        .route(
+            "/api/killswitch",
+            get(api::killswitch_status).post(api::set_killswitch),
+        )
+        .route("/api/approvals/{id}", post(api::resolve_approval))
+        .route("/api/ws-ticket", post(api::ws_ticket))
+        .with_state(state)
+        .merge(api::relay_pin_routes(relay_pins))
+        .layer(axum::middleware::from_fn_with_state(
+            auth_token,
+            auth::require_auth,
+        ))
 }
 
 /// The UI loads only its own bundled script, stylesheet and images and talks
@@ -902,6 +951,130 @@ mod tests {
             assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{path}");
             assert_eq!(h[header::REFERRER_POLICY], "no-referrer", "{path}");
         }
+    }
+
+    #[test]
+    fn each_mode_sets_the_pin_allow_list_and_the_active_relays() {
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let frost = strings(&["wss://frost.example.com", "wss://both.example.com"]);
+        let bunker_relays = strings(&["wss://both.example.com", "wss://bunker.example.com"]);
+        let all = strings(&[
+            "wss://frost.example.com",
+            "wss://both.example.com",
+            "wss://bunker.example.com",
+        ]);
+        let dir = tempdir().unwrap();
+        let (events, _) = broadcast::channel(8);
+        let api = |relays: Vec<String>, info: &BunkerInfo| {
+            relay_pin_api(
+                bunker::open_pin_store(dir.path(), false),
+                relays,
+                info,
+                events.clone(),
+            )
+        };
+
+        let setup = api(
+            pin_relays(&frost, &bunker_relays, false),
+            &BunkerInfo::setup(),
+        );
+        assert_eq!(*setup.relays, *all);
+        assert!(setup.active_relays.is_empty());
+
+        let failed = BunkerInfo::cosigner_failed("npub1group".into(), "refused".into());
+        let failed = api(pin_relays(&frost, &bunker_relays, false), &failed);
+        assert_eq!(*failed.relays, *all);
+        assert!(
+            failed.active_relays.is_empty(),
+            "nothing runs to apply a change"
+        );
+
+        let single = BunkerInfo {
+            mode: "single-key".into(),
+            bunker_relays: bunker_relays.clone(),
+            ..BunkerInfo::setup()
+        };
+        let single = api(pin_relays(&frost, &bunker_relays, true), &single);
+        assert_eq!(
+            *single.relays, *bunker_relays,
+            "a single-key bunker uses no FROST relay"
+        );
+        assert_eq!(*single.active_relays, *bunker_relays);
+
+        let network = BunkerInfo {
+            mode: "network-frost".into(),
+            frost_relays: strings(&["wss://both.example.com"]),
+            bunker_relays: bunker_relays.clone(),
+            ..BunkerInfo::setup()
+        };
+        let network = api(pin_relays(&frost, &bunker_relays, false), &network);
+        assert_eq!(*network.relays, *all, "a refused relay can still be reset");
+        assert_eq!(*network.active_relays, *bunker_relays);
+    }
+
+    #[tokio::test]
+    async fn the_relay_pin_routes_are_behind_the_token() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        let dir = tempdir().unwrap();
+        let (events, _) = broadcast::channel(8);
+        let state = AppState {
+            keep: Arc::new(Mutex::new(unlocked_keep(dir.path()))),
+            bunker: BunkerInfo::setup(),
+            active_identifier: None,
+            events: events.clone(),
+            approvals: Arc::new(StdMutex::new(HashMap::new())),
+            ws_tickets: state::TicketStore::default(),
+            signing_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            signer_retired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            signing_flag_path: dir.path().join("signing_enabled"),
+            node: None,
+            switching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let pins = api::RelayPinApi::new(
+            bunker::open_pin_store(dir.path(), false),
+            vec!["wss://relay.example.com".into()],
+            Vec::new(),
+            events,
+        );
+        let token = "a-token-for-the-relay-pin-route-test";
+        let app = authed_router(state, pins, auth::AuthToken::new(token));
+        let body = r#"{"host":"relay.example.com","hash":"0202020202020202020202020202020202020202020202020202020202020202"}"#;
+        for (method, path) in [
+            ("GET", "/api/relay-pins"),
+            ("POST", "/api/relay-pins/probe"),
+            ("POST", "/api/relay-pins/replace"),
+            ("POST", "/api/relay-pins/clear"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+        assert!(!dir.path().join("cert-pins.json").exists());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/relay-pins")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[test]

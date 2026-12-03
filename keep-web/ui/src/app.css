@@ -944,3 +944,27 @@ ol.tasks li {
 .fail {
   color: var(--no);
 }
+
+/* ---- Relay certificate pins ---- */
+.pin-intro {
+  margin: 0 0 0.6rem;
+  font-size: 0.85rem;
+}
+
+.pin-host {
+  padding: 0.6rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.pin-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.pin-hash {
+  font-family: 'SF Mono', ui-monospace, monospace;
+  font-size: 0.8rem;
+  word-break: break-all;
+}

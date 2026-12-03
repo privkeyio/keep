@@ -80,15 +80,34 @@ async function api(input: string, init: RequestInit = {}): Promise<Response> {
   return fetch(input, { ...init, headers })
 }
 
+/** A failed request that carries its HTTP status, so callers decide on the
+ * status rather than on text the server echoed (a hash or URL can contain
+ * "401"). */
+export class HttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+  }
+}
+
+/** The error for a failed response: the server's message when `body` is set
+ * and it sent one, else `what` and the status. */
+async function fail(r: Response, what: string, body = true): Promise<HttpError> {
+  const text = body ? await r.text() : ''
+  return new HttpError(text || `${what}: ${r.status}`, r.status)
+}
+
 export async function getBunker(): Promise<BunkerInfo> {
   const r = await api('/api/bunker')
-  if (!r.ok) throw new Error(`bunker: ${r.status}`)
+  if (!r.ok) throw await fail(r, 'bunker', false)
   return r.json()
 }
 
 export async function getShares(): Promise<Share[]> {
   const r = await api('/api/shares')
-  if (!r.ok) throw new Error(`shares: ${r.status}`)
+  if (!r.ok) throw await fail(r, 'shares', false)
   return r.json()
 }
 
@@ -103,7 +122,7 @@ export async function importShare(
     body: JSON.stringify({ data, passphrase, name: name || null }),
   })
   if (!r.ok && r.status !== 204) {
-    throw new Error((await r.text()) || `import failed: ${r.status}`)
+    throw await fail(r, 'import failed')
   }
 }
 
@@ -117,7 +136,7 @@ export async function exportShare(
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ group, identifier, passphrase }),
   })
-  if (!r.ok) throw new Error((await r.text()) || `export failed: ${r.status}`)
+  if (!r.ok) throw await fail(r, 'export failed')
   return (await r.json()).export
 }
 
@@ -132,7 +151,7 @@ export async function renameShare(
     body: JSON.stringify({ group, identifier, name }),
   })
   if (!r.ok && r.status !== 204) {
-    throw new Error((await r.text()) || `rename failed: ${r.status}`)
+    throw await fail(r, 'rename failed')
   }
 }
 
@@ -143,7 +162,7 @@ export async function deleteShare(group: string, identifier: number): Promise<vo
     body: JSON.stringify({ group, identifier }),
   })
   if (!r.ok && r.status !== 204) {
-    throw new Error((await r.text()) || `delete failed: ${r.status}`)
+    throw await fail(r, 'delete failed')
   }
 }
 
@@ -154,7 +173,7 @@ export async function setActiveGroup(group: string): Promise<{ restarting: boole
     body: JSON.stringify({ group }),
   })
   if (!r.ok) {
-    throw new Error((await r.text()) || `switch group failed: ${r.status}`)
+    throw await fail(r, 'switch group failed')
   }
   return r.json()
 }
@@ -165,7 +184,7 @@ export async function getSigningLog(): Promise<{
   pin_rejections: PinRejectionEntry[]
 }> {
   const r = await api('/api/signing-log')
-  if (!r.ok) throw new Error(`signing log: ${r.status}`)
+  if (!r.ok) throw await fail(r, 'signing log', false)
   return r.json()
 }
 
@@ -182,7 +201,7 @@ export interface PeersResponse {
 
 export async function getPeers(): Promise<PeersResponse> {
   const r = await api('/api/peers')
-  if (!r.ok) throw new Error(`peers: ${r.status}`)
+  if (!r.ok) throw await fail(r, 'peers', false)
   return r.json()
 }
 
@@ -193,7 +212,7 @@ export interface KillswitchStatus {
 
 export async function getKillswitch(): Promise<KillswitchStatus> {
   const r = await api('/api/killswitch')
-  if (!r.ok) throw new Error(`killswitch: ${r.status}`)
+  if (!r.ok) throw await fail(r, 'killswitch', false)
   return r.json()
 }
 
@@ -203,14 +222,86 @@ export async function setKillswitch(enabled: boolean): Promise<KillswitchStatus>
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ enabled }),
   })
-  if (!r.ok) throw new Error(`killswitch: ${r.status}`)
+  if (!r.ok) throw await fail(r, 'killswitch', false)
   return r.json()
+}
+
+export interface RelayPinHost {
+  host: string
+  pins: string[]
+}
+
+export interface RelayPins {
+  strict: boolean
+  hosts: RelayPinHost[]
+}
+
+export interface RelayObservation {
+  relay: string
+  observed: string
+}
+
+export interface RelayPinProbe {
+  host: string
+  /** The key each configured relay of the host presents now. */
+  relays: RelayObservation[]
+  /** The key every one of them presents, or null when they differ. */
+  observed: string | null
+  pins: string[]
+  /** Every relay presents a key on record. */
+  matches: boolean
+}
+
+export interface RelayPinChange {
+  host: string
+  old: string[]
+  new: string | null
+  restart_required: boolean
+  /** What happened, for the operator. */
+  message: string
+}
+
+export async function getRelayPins(): Promise<RelayPins> {
+  const r = await api('/api/relay-pins')
+  if (!r.ok) throw await fail(r, 'relay pins')
+  return r.json()
+}
+
+async function relayPinAction<T>(path: string, body: object): Promise<T> {
+  const r = await api(`/api/relay-pins/${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!r.ok) throw await fail(r, `relay pin ${path}`)
+  return r.json()
+}
+
+/** Reads the key each configured relay of `host` presents now, without trusting it. */
+export function probeRelayPin(host: string): Promise<RelayPinProbe> {
+  return relayPinAction('probe', { host })
+}
+
+/**
+ * Trusts `hash` for `host` in place of its pins. The server probes again and
+ * refuses unless every relay of the host still presents exactly this key.
+ */
+export function replaceRelayPin(host: string, hash: string): Promise<RelayPinChange> {
+  return relayPinAction('replace', { host, hash })
+}
+
+/**
+ * Drops the pins for `host`, and the server probes its relays at once to pin
+ * the key they present now. `message` says whether that worked.
+ */
+export function clearRelayPin(host: string): Promise<RelayPinChange> {
+  return relayPinAction('clear', { host })
 }
 
 /** Mints a single-use ticket authorizing one WebSocket upgrade. */
 export async function getWsTicket(): Promise<string> {
   const r = await api('/api/ws-ticket', { method: 'POST' })
-  if (!r.ok) throw new Error(`ws-ticket: ${r.status}`)
+  if (!r.ok) throw await fail(r, 'ws-ticket', false)
   return (await r.json()).ticket
 }
 
@@ -220,7 +311,7 @@ export async function resolveApproval(id: number, approve: boolean): Promise<voi
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ approve }),
   })
-  if (!r.ok && r.status !== 204) throw new Error(`approval: ${r.status}`)
+  if (!r.ok && r.status !== 204) throw await fail(r, 'approval', false)
 }
 
 export interface EventStream {
