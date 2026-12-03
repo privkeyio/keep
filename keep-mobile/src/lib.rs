@@ -5971,9 +5971,11 @@ impl KeepMobile {
     }
 
     /// The accounts `adopt_legacy_bunker_marks` applies to, sorted: the
-    /// recorded owner while it is held or set aside or still has a bunker
-    /// config of its own, or every account held or set aside, the legacy
-    /// single share included, when the owner cannot be read. Empty when
+    /// recorded owner while it is held or set aside, or every account held
+    /// or set aside, the legacy single share included, when the owner cannot
+    /// be read. An owner no longer held has its bunker state erased instead,
+    /// and an error when that erase fails and it cannot be marked to erase
+    /// either. Callers hold the share locks. Empty when
     /// there is nothing to apply to. The blocking error while the move is
     /// blocked, and an error when the accounts held cannot be read, which
     /// includes a legacy single share reported present whose group does not
@@ -5986,68 +5988,171 @@ impl KeepMobile {
         if let Err(blocked) = self.run_bunker_migration() {
             return Err(blocked.error);
         }
+        self.finish_pending_erases_locked();
         match self.read_legacy_bunker_owner() {
             Ok(Some(owner)) => match self.held_account(owner.clone())? {
                 BunkerAccount::Held(group) | BunkerAccount::SetAside(group) => Ok(vec![group]),
                 BunkerAccount::NotHeld | BunkerAccount::None => {
-                    // A share removed some other way may have left its
-                    // config. One that cannot be read may be there too.
-                    match self.storage.load_share_by_key(bunker_config_key(&owner)) {
-                        Ok(data) => {
-                            drop(Zeroizing::new(data));
-                            Ok(vec![owner])
-                        }
-                        Err(KeepMobileError::StorageNotFound) => Ok(Vec::new()),
-                        Err(_) => Ok(vec![owner]),
-                    }
+                    self.erase_unowned_bunker_config(&owner)?;
+                    Ok(Vec::new())
                 }
             },
             Ok(None) => Ok(Vec::new()),
-            Err(KeepMobileError::BunkerLegacyOwnerUnreadable) => {
-                let mut held = self.held_groups_with_legacy().ok_or_else(|| {
-                    KeepMobileError::StorageError {
-                        msg: "The share registry cannot be read".into(),
-                    }
-                })?;
-                for key in self.storage.list_quarantined_share_keys()? {
-                    if validate_hex_pubkey(&key).is_ok() {
-                        held.insert(key.to_ascii_lowercase());
-                    }
-                }
-                let mut held: Vec<String> = held
-                    .into_iter()
-                    .filter(|group| validate_hex_pubkey(group).is_ok())
-                    .collect();
-                held.sort();
-                Ok(held)
-            }
+            Err(KeepMobileError::BunkerLegacyOwnerUnreadable) => self.every_bunker_account(),
             Err(e) => Err(e),
         }
     }
 
+    /// Every account held or set aside, the legacy single share included,
+    /// sorted. An error when they cannot all be read, which includes a
+    /// legacy single share reported present whose group does not read.
+    fn every_bunker_account(&self) -> Result<Vec<String>, KeepMobileError> {
+        let mut held =
+            self.held_groups_with_legacy()
+                .ok_or_else(|| KeepMobileError::StorageError {
+                    msg: "The share registry cannot be read".into(),
+                })?;
+        for key in self.storage.list_quarantined_share_keys()? {
+            if validate_hex_pubkey(&key).is_ok() {
+                held.insert(key.to_ascii_lowercase());
+            }
+        }
+        let mut held: Vec<String> = held
+            .into_iter()
+            .filter(|group| validate_hex_pubkey(group).is_ok())
+            .collect();
+        held.sort();
+        Ok(held)
+    }
+
     /// The plan `adopt_legacy_bunker_marks` left to finish, `None` when there
-    /// is none, and an error when it cannot be read.
-    pub(crate) fn legacy_marks_plan(
+    /// is none. One that loads but does not parse is replaced by a plan of
+    /// both marks over every account held or set aside, since any of them
+    /// may be one it named, and is left as it is when those cannot be read.
+    /// One that will not load is an error, as the fault may pass.
+    pub(crate) fn legacy_marks_plan_or_widened(
         &self,
     ) -> Result<Option<persistence::StoredLegacyMarks>, KeepMobileError> {
         let _bunker = self
             .bunker_config_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        persistence::load_legacy_marks(&self.storage, BUNKER_LEGACY_MARKS_KEY)
+        match persistence::load_legacy_marks(&self.storage, BUNKER_LEGACY_MARKS_KEY)? {
+            persistence::LegacyMarksRead::Absent => return Ok(None),
+            persistence::LegacyMarksRead::Plan(plan) => return Ok(Some(plan)),
+            persistence::LegacyMarksRead::Corrupt => {}
+        }
+        let plan = persistence::StoredLegacyMarks {
+            revoke_all: true,
+            rotate: true,
+            groups: self.every_bunker_account()?,
+        };
+        tracing::warn!("the bunker marks from before accounts still to apply do not parse; revoking and rotating every account instead");
+        persistence::persist_legacy_marks(&self.storage, BUNKER_LEGACY_MARKS_KEY, &plan)?;
+        Ok(Some(plan))
+    }
+
+    /// `BunkerLegacyMarksPending` while the plan `adopt_legacy_bunker_marks`
+    /// left names `group` or does not load, since its marks may not be in
+    /// force for it yet.
+    pub(crate) fn refuse_legacy_marks_pending(&self, group: &str) -> Result<(), KeepMobileError> {
+        let _bunker = self
+            .bunker_config_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match persistence::load_legacy_marks(&self.storage, BUNKER_LEGACY_MARKS_KEY) {
+            Ok(persistence::LegacyMarksRead::Absent) => Ok(()),
+            Ok(persistence::LegacyMarksRead::Plan(plan))
+                if !plan.groups.iter().any(|g| g == group) =>
+            {
+                Ok(())
+            }
+            Ok(persistence::LegacyMarksRead::Plan(_)) => {
+                Err(KeepMobileError::BunkerLegacyMarksPending)
+            }
+            Ok(persistence::LegacyMarksRead::Corrupt) => {
+                tracing::warn!("refusing a bunker start: the bunker marks from before accounts still to apply do not parse");
+                Err(KeepMobileError::BunkerLegacyMarksPending)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "refusing a bunker start: the bunker marks from before accounts still to apply cannot be read");
+                Err(KeepMobileError::BunkerLegacyMarksPending)
+            }
+        }
+    }
+
+    /// Erases the bunker state of `group`, whose share is confirmed gone, as
+    /// a delete does: no account owns it, so an import or restore of the
+    /// group starts afresh whatever becomes of the plan. An erase that fails
+    /// leaves the group marked to erase, and an error when that mark cannot
+    /// be written either. Callers hold the share locks and
+    /// `bunker_config_lock`.
+    fn erase_unowned_bunker_config(&self, group: &str) -> Result<(), KeepMobileError> {
+        let Err(e) = self.erase_bunker_state_locked(group) else {
+            return Ok(());
+        };
+        tracing::warn!(error = %e, "the bunker state of an account no longer held is not erased yet; it is left to erase");
+        self.mark_erase_pending_strict(group)
+    }
+
+    /// `mark_erase_pending`, but an error, writing nothing, when the list
+    /// cannot be read or does not parse, so the caller keeps what would
+    /// otherwise be the only record of the group. Callers hold
+    /// `bunker_config_lock`.
+    fn mark_erase_pending_strict(&self, group: &str) -> Result<(), KeepMobileError> {
+        self.bunker_erase_pending_none
+            .store(false, std::sync::atomic::Ordering::Release);
+        let mut pending = persistence::load_group_set(&self.storage, BUNKER_ERASE_PENDING_KEY)?
+            .ok_or_else(|| KeepMobileError::StorageError {
+                msg: "The list of bunker states left to erase cannot be parsed".into(),
+            })?;
+        if !pending.iter().any(|g| g == group) {
+            pending.push(group.to_owned());
+        }
+        persistence::persist_group_set(&self.storage, BUNKER_ERASE_PENDING_KEY, &pending)
+    }
+
+    /// For `reset_unreadable_legacy_marks`, the user's explicit reset:
+    /// replaces a plan that is stored but will not load or parse with both
+    /// marks over every account held or set aside. `StorageNotFound` when no
+    /// plan is stored, and `InvalidInput` when it loads, writing nothing,
+    /// as with an error reading the accounts held.
+    pub(crate) fn reset_unreadable_legacy_marks_plan(&self) -> Result<(), KeepMobileError> {
+        let _bunker = self
+            .bunker_config_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match persistence::load_legacy_marks(&self.storage, BUNKER_LEGACY_MARKS_KEY) {
+            Ok(persistence::LegacyMarksRead::Absent) => {
+                return Err(KeepMobileError::StorageNotFound)
+            }
+            Ok(persistence::LegacyMarksRead::Plan(_)) => {
+                return Err(KeepMobileError::InvalidInput {
+                    msg: "The bunker changes from before accounts load; adopt them instead".into(),
+                })
+            }
+            Ok(persistence::LegacyMarksRead::Corrupt) | Err(_) => {}
+        }
+        let plan = persistence::StoredLegacyMarks {
+            revoke_all: true,
+            rotate: true,
+            groups: self.every_bunker_account()?,
+        };
+        tracing::warn!("resetting the bunker marks from before accounts that cannot be read: revoking and rotating every account");
+        persistence::persist_legacy_marks(&self.storage, BUNKER_LEGACY_MARKS_KEY, &plan)
     }
 
     /// Whether `adopt_legacy_bunker_marks` writes its marks to `group`, an
-    /// account in its plan: `true` while the share is held or set aside, or
-    /// gone with a config that loads. A share gone with no config left
-    /// needs nothing, and one gone with a config that will not load has it
-    /// marked to erase, as a delete does, so both are `false`. An error
-    /// when that cannot be told or the mark cannot be written.
+    /// account in its plan: `true` while the share is held or set aside. A
+    /// share gone has its bunker state erased, as a delete does, and is
+    /// `false`. An error when that cannot be told, or the erase fails and it
+    /// cannot be marked to erase either. Callers hold the share locks.
     pub(crate) fn legacy_mark_writes_to(&self, group: &str) -> Result<bool, KeepMobileError> {
         let _bunker = self
             .bunker_config_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.finish_pending_erases_locked();
         match self.share_gone(group) {
             Some(false) => return Ok(true),
             Some(true) => {}
@@ -6057,18 +6162,8 @@ impl KeepMobile {
                 })
             }
         }
-        match self.storage.load_share_by_key(bunker_config_key(group)) {
-            Ok(data) => {
-                drop(Zeroizing::new(data));
-                Ok(true)
-            }
-            Err(KeepMobileError::StorageNotFound) => Ok(false),
-            Err(e) => {
-                tracing::warn!(error = %e, "the bunker config of an account no longer held cannot be read; it is left to erase");
-                self.mark_erase_pending(group)?;
-                Ok(false)
-            }
-        }
+        self.erase_unowned_bunker_config(group)?;
+        Ok(false)
     }
 
     /// Stores `plan`, deleting it once no account is left in it.
@@ -6473,18 +6568,6 @@ impl KeepMobile {
             Ok(()) | Err(KeepMobileError::StorageNotFound) => Ok(()),
             Err(e) => Err(e),
         };
-        let owner = match persistence::load_group_set(&self.storage, BUNKER_LEGACY_OWNER_KEY) {
-            Ok(Some(owners)) if owners.contains(&group) => {
-                persistence::persist_group_set(&self.storage, BUNKER_LEGACY_OWNER_KEY, &[])
-            }
-            Ok(Some(_)) => Ok(()),
-            // A key that does not parse cannot say whether it names `group`.
-            // It is kept, since deleting it would turn the error
-            // `legacy_bunker_owner` reports into a `None` that drops the
-            // app's markers.
-            Ok(None) => Ok(()),
-            Err(e) => Err(e),
-        };
         let key = relay_config_key(Some(&group));
         let cleared = match persistence::load_relay_config(&self.storage, &key) {
             Ok(Some(mut stored))
@@ -6502,7 +6585,21 @@ impl KeepMobile {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(listed_under, _), _| *listed_under != group);
-        result.and(deleted).and(owner).and(cleared)
+        result.and(deleted).and(cleared)?;
+        // Last, and only once the rest is erased: while an erase that failed
+        // is not marked anywhere, the owner key is what still names it.
+        match persistence::load_group_set(&self.storage, BUNKER_LEGACY_OWNER_KEY) {
+            Ok(Some(owners)) if owners.contains(&group) => {
+                persistence::persist_group_set(&self.storage, BUNKER_LEGACY_OWNER_KEY, &[])
+            }
+            Ok(Some(_)) => Ok(()),
+            // A key that does not parse cannot say whether it names `group`.
+            // It is kept, since deleting it would turn the error
+            // `legacy_bunker_owner` reports into a `None` that drops the
+            // app's markers.
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Copies the global relay config's grants and their scope into

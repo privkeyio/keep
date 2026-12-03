@@ -46,6 +46,7 @@ interface KeepMobileError {
     BunkerLegacyOwnerUnreadable();
     BunkerTurnedOff();
     BunkerStoppedWhileStarting();
+    BunkerLegacyMarksPending();
 };
 
 dictionary ShareMetadataInfo {

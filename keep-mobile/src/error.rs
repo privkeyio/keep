@@ -138,6 +138,11 @@ pub enum KeepMobileError {
     /// A stop came while the bunker was starting, so the start gave up.
     #[error("The bunker was stopped while it was starting")]
     BunkerStoppedWhileStarting,
+
+    /// A start of an account whose revoke or rotation from before accounts
+    /// is not applied yet. `adopt_legacy_bunker_marks` applies it.
+    #[error("The bunker changes from before accounts are not applied yet")]
+    BunkerLegacyMarksPending,
 }
 
 impl From<keep_frost_net::FrostNetError> for KeepMobileError {
@@ -223,6 +228,10 @@ mod tests {
         assert_eq!(
             KeepMobileError::BunkerStoppedWhileStarting.to_string(),
             "The bunker was stopped while it was starting"
+        );
+        assert_eq!(
+            KeepMobileError::BunkerLegacyMarksPending.to_string(),
+            "The bunker changes from before accounts are not applied yet"
         );
     }
 }

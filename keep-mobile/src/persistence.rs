@@ -1406,25 +1406,30 @@ pub(crate) struct StoredLegacyMarks {
     pub(crate) groups: Vec<String>,
 }
 
-/// The plan under `key`, `None` when none is stored. A record that will not
-/// load, does not parse or names anything other than a group is an error,
-/// so it is never written over.
+/// What `load_legacy_marks` found.
+pub(crate) enum LegacyMarksRead {
+    Absent,
+    Plan(StoredLegacyMarks),
+    /// The record loads but does not parse or names anything other than a
+    /// group.
+    Corrupt,
+}
+
+/// The plan under `key`. An error when the record is there but will not
+/// load, which may pass, so a caller writes nothing over it.
 pub(crate) fn load_legacy_marks(
     storage: &Arc<dyn SecureStorage>,
     key: &str,
-) -> Result<Option<StoredLegacyMarks>, KeepMobileError> {
+) -> Result<LegacyMarksRead, KeepMobileError> {
     let data = match storage.load_share_by_key(key.into()) {
         Ok(data) => data,
-        Err(KeepMobileError::StorageNotFound) => return Ok(None),
+        Err(KeepMobileError::StorageNotFound) => return Ok(LegacyMarksRead::Absent),
         Err(e) => return Err(e),
     };
-    serde_json::from_slice::<StoredLegacyMarks>(&data)
+    Ok(serde_json::from_slice::<StoredLegacyMarks>(&data)
         .ok()
         .filter(|plan| plan.groups.iter().all(|g| is_group_hex(g)))
-        .map(Some)
-        .ok_or_else(|| KeepMobileError::StorageError {
-            msg: "The bunker marks from before accounts still to apply cannot be read".into(),
-        })
+        .map_or(LegacyMarksRead::Corrupt, LegacyMarksRead::Plan))
 }
 
 /// Stores `plan` under `key`, deleting the record once no group is left.
