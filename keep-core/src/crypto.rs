@@ -940,19 +940,20 @@ pub mod nip44 {
     /// NIP-44 ECDH shared secret: the x-coordinate of `secret * peer`, with the peer
     /// x-only pubkey reconstructed using even parity. This is the raw input to
     /// [`encrypt_v3`] / [`decrypt_v3`] (which apply their own HKDF).
-    pub fn shared_secret(secret: &[u8; 32], peer_x_only: &[u8; 32]) -> Result<[u8; 32]> {
+    pub fn shared_secret(secret: &[u8; 32], peer_x_only: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
         use bitcoin::secp256k1::{
             ecdh::shared_secret_point, Parity, PublicKey, SecretKey, XOnlyPublicKey,
         };
-        let sk = SecretKey::from_slice(secret)
-            .map_err(|e| CryptoError::invalid_key(format!("nip44 ecdh secret: {e}")))?;
         let xonly = XOnlyPublicKey::from_slice(peer_x_only)
             .map_err(|e| CryptoError::invalid_key(format!("nip44 ecdh pubkey: {e}")))?;
         let full = PublicKey::from_x_only_public_key(xonly, Parity::Even);
-        let point = shared_secret_point(&full, &sk);
-        Ok(point[..32]
-            .try_into()
-            .expect("shared_secret_point returns 64 bytes"))
+        let mut sk = SecretKey::from_slice(secret)
+            .map_err(|e| CryptoError::invalid_key(format!("nip44 ecdh secret: {e}")))?;
+        let point = Zeroizing::new(shared_secret_point(&full, &sk));
+        sk.non_secure_erase();
+        let mut x = Zeroizing::new([0u8; 32]);
+        x.copy_from_slice(&point[..32]);
+        Ok(x)
     }
 
     #[cfg(test)]
@@ -988,7 +989,7 @@ pub mod nip44 {
         // pubkey reconstructed from its x-only form using EVEN parity.
         fn ecdh_x(secret_hex: &str, peer: &XOnlyPublicKey) -> [u8; 32] {
             let sk_bytes = unhex32(secret_hex);
-            super::shared_secret(&sk_bytes, &peer.serialize()).unwrap()
+            *super::shared_secret(&sk_bytes, &peer.serialize()).unwrap()
         }
 
         fn shared_from_pair(secret1: &str, secret2: &str) -> [u8; 32] {

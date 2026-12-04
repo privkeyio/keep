@@ -1631,7 +1631,7 @@ impl KfpNode {
         let resolved_session_timeout = session_timeout.unwrap_or(Duration::from_secs(30));
 
         let audit_hmac_key = derive_audit_hmac_key(&keys, &group_pubkey);
-        let audit_log = Arc::new(SigningAuditLog::new(audit_hmac_key));
+        let audit_log = Arc::new(SigningAuditLog::new(*audit_hmac_key));
 
         Ok(Self {
             keys,
@@ -3782,12 +3782,13 @@ pub(crate) fn rendezvous_address(group_pubkey: &[u8; 32], identifier: u16) -> Re
     ))
 }
 
-fn derive_audit_hmac_key(keys: &Keys, group_pubkey: &[u8; 32]) -> [u8; 32] {
+fn derive_audit_hmac_key(keys: &Keys, group_pubkey: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let secret = Zeroizing::new(keys.secret_key().secret_bytes());
     let mut hasher = Sha256::new();
     hasher.update(b"keep-frost-audit-hmac-v1");
-    hasher.update(keys.secret_key().secret_bytes());
+    hasher.update(secret.as_slice());
     hasher.update(group_pubkey);
-    hasher.finalize().into()
+    Zeroizing::new(hasher.finalize().into())
 }
 
 #[cfg(test)]

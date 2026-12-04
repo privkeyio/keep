@@ -14,7 +14,7 @@ use k256::schnorr::SigningKey;
 use sha2::{Digest, Sha256};
 use signature::Signer;
 use std::collections::{BTreeMap, HashMap};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[path = "../../../keep-core/src/frost/checked_rng.rs"]
 mod checked_rng;
@@ -67,7 +67,7 @@ impl EnclaveSigner {
         getrandom(&mut ephemeral_secret)?;
 
         let audit_hmac_key = derive_audit_hmac_key(&ephemeral_secret);
-        let audit_log = SigningAuditLog::new(audit_hmac_key);
+        let audit_log = SigningAuditLog::new(*audit_hmac_key);
 
         Ok(Self {
             keys: HashMap::new(),
@@ -80,7 +80,7 @@ impl EnclaveSigner {
 
     pub fn with_ephemeral_secret(mut ephemeral_secret: [u8; 32]) -> Self {
         let audit_hmac_key = derive_audit_hmac_key(&ephemeral_secret);
-        let audit_log = SigningAuditLog::new(audit_hmac_key);
+        let audit_log = SigningAuditLog::new(*audit_hmac_key);
 
         Self {
             keys: HashMap::new(),
@@ -406,11 +406,11 @@ impl Default for EnclaveSigner {
     }
 }
 
-fn derive_audit_hmac_key(ephemeral_secret: &[u8; 32]) -> [u8; 32] {
+fn derive_audit_hmac_key(ephemeral_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let mut hasher = Sha256::new();
     hasher.update(b"keep-enclave-audit-hmac-v1");
     hasher.update(ephemeral_secret);
-    hasher.finalize().into()
+    Zeroizing::new(hasher.finalize().into())
 }
 
 #[cfg(target_os = "linux")]

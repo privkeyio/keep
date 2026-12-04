@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use secrecy::ExposeSecret;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use keep_core::error::{KeepError, Result};
 use keep_core::Keep;
@@ -358,7 +358,11 @@ pub fn cmd_enclave_import_key(
     out.newline();
     out.header("Import Key to Enclave");
 
-    let mut secret = if let Some(vault_key) = from_vault {
+    if local {
+        check_local_gate()?;
+    }
+
+    let mut secret = Zeroizing::new(if let Some(vault_key) = from_vault {
         out.field("Source", &format!("vault key '{vault_key}'"));
 
         let mut keep = Keep::open(path)?;
@@ -387,16 +391,15 @@ pub fn cmd_enclave_import_key(
             hex::decode(input.trim()).map_err(|_| KeepError::InvalidInput("invalid hex".into()))?;
         input.zeroize();
         decoded
-    };
+    });
 
     if local {
-        check_local_gate()?;
         out.field("Mode", "Local (Mock)");
         let client = keep_enclave_host::MockEnclaveClient::new();
 
         let request = keep_enclave_host::EnclaveRequest::ImportKey {
             name: name.to_string(),
-            secret: std::mem::take(&mut secret),
+            secret: std::mem::take(&mut *secret),
         };
 
         match client.process_request(request) {
@@ -428,7 +431,6 @@ pub fn cmd_enclave_import_key(
 
         let spinner = out.spinner("Importing key to enclave...");
         let result = client.import_key(name, &secret);
-        secret.zeroize();
         let pubkey = result.map_err(|e| {
             KeepError::NetworkErr(keep_core::error::NetworkError::connection(format!(
                 "enclave import: {e}"
@@ -450,7 +452,6 @@ pub fn cmd_enclave_import_key(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (name, cid);
-        secret.zeroize();
         out.warn("Enclave operations only available on Linux with Nitro");
     }
 

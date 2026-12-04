@@ -25,9 +25,6 @@ pub fn derive_nostr_key(
 
     let seed = Zeroizing::new(parsed.to_seed(passphrase));
 
-    let mut master = Xpriv::new_master(Network::Bitcoin, &*seed)
-        .map_err(|e| KeepError::InvalidMnemonic(format!("master key derivation failed: {e}")))?;
-
     let path: DerivationPath =
         format!("m/44'/1237'/{account}'/0/0")
             .parse()
@@ -35,14 +32,18 @@ pub fn derive_nostr_key(
                 KeepError::InvalidMnemonic(format!("invalid derivation path: {e}"))
             })?;
 
+    let mut master = Xpriv::new_master(Network::Bitcoin, &*seed)
+        .map_err(|e| KeepError::InvalidMnemonic(format!("master key derivation failed: {e}")))?;
+
     let secp = bitcoin::secp256k1::Secp256k1::signing_only();
-    let mut derived = master
-        .derive_priv(&secp, &path)
-        .map_err(|e| KeepError::InvalidMnemonic(format!("key derivation failed: {e}")))?;
-
-    let result = Zeroizing::new(derived.private_key.secret_bytes());
-
+    let derived = master.derive_priv(&secp, &path);
     erase_xpriv(&mut master);
+    let mut derived =
+        derived.map_err(|e| KeepError::InvalidMnemonic(format!("key derivation failed: {e}")))?;
+
+    let mut result = Zeroizing::new([0u8; 32]);
+    result.copy_from_slice(&derived.private_key[..]);
+
     erase_xpriv(&mut derived);
 
     Ok(result)
