@@ -14,7 +14,8 @@ use crate::storage::{SecureStorage, ShareMetadataInfo};
 use crate::types::{DeviceRegistrationInfo, KeyHealthStatusInfo, WalletDescriptorInfo};
 use crate::velocity::{VelocityTracker, MAX_TRACKED_TRANSACTIONS};
 use crate::{
-    CERT_PINS_STORAGE_KEY, CLOCK_FLOOR_STORAGE_KEY, DESCRIPTOR_INDEX_KEY, DESCRIPTOR_KEY_PREFIX,
+    CERT_PINS_STORAGE_KEY, CLOCK_FLOOR_STORAGE_KEY, DESCRIPTOR_HISTORY_INDEX_KEY,
+    DESCRIPTOR_HISTORY_KEY_PREFIX, DESCRIPTOR_INDEX_KEY, DESCRIPTOR_KEY_PREFIX,
     HEALTH_STATUS_INDEX_KEY, HEALTH_STATUS_KEY_PREFIX, PIN_HOLDS_STORAGE_KEY,
     PIN_STORE_STORAGE_KEY, POLICY_STORAGE_KEY, TRUSTED_WARDENS_KEY, VELOCITY_STORAGE_KEY,
 };
@@ -527,6 +528,206 @@ fn descriptor_key(group_pubkey_hex: &str) -> String {
     format!("{DESCRIPTOR_KEY_PREFIX}{group_pubkey_hex}")
 }
 
+fn descriptor_history_key(group_pubkey_hex: &str) -> String {
+    format!("{DESCRIPTOR_HISTORY_KEY_PREFIX}{group_pubkey_hex}")
+}
+
+/// The most replaced versions kept per group. A save that would archive one
+/// more is refused, so the history every sign request parses stays bounded.
+pub(crate) const MAX_DESCRIPTOR_HISTORY: usize = 64;
+
+fn unreadable_history(group_pubkey_hex: &str, why: impl std::fmt::Display) -> KeepMobileError {
+    KeepMobileError::StorageError {
+        msg: format!(
+            "The descriptor history record of group {group_pubkey_hex} cannot be read ({why}), \
+             so the versions it replaced are unknown. wallet_descriptor_delete resets it."
+        ),
+    }
+}
+
+/// The groups that have a descriptor history record. It tells a history that
+/// reads as absent but was written, which a backend that reports a record it
+/// cannot decrypt as absent produces, from one that was never written. Like
+/// the descriptor index, an index that reads as absent is taken as a first
+/// run, since nothing on this side can tell that case apart.
+///
+/// It only sharpens that one check, so it never fails: an index that cannot
+/// be read or parsed is rebuilt, in memory, from the history records present
+/// for the groups the descriptor index lists, and taken as empty when that
+/// index cannot be read either. The next save or delete that changes it
+/// writes the rebuilt list back. What the rebuild cannot recover is a record
+/// that itself reads as absent, which loses the check until it is written
+/// again. The flag is set when the list was rebuilt rather than read.
+fn load_descriptor_history_index(storage: &Arc<dyn SecureStorage>) -> (Vec<String>, bool) {
+    let why = match storage.load_share_by_key(DESCRIPTOR_HISTORY_INDEX_KEY.into()) {
+        Ok(data) => match serde_json::from_slice(&data) {
+            Ok(index) => return (index, false),
+            Err(e) => e.to_string(),
+        },
+        Err(KeepMobileError::StorageNotFound) => return (Vec::new(), false),
+        Err(e) => e.to_string(),
+    };
+    (rebuild_descriptor_history_index(storage, &why), true)
+}
+
+fn rebuild_descriptor_history_index(storage: &Arc<dyn SecureStorage>, why: &str) -> Vec<String> {
+    match load_descriptor_index(storage) {
+        Ok(groups) => {
+            let rebuilt: Vec<String> = groups
+                .into_iter()
+                .filter(|g| storage.load_share_by_key(descriptor_history_key(g)).is_ok())
+                .collect();
+            tracing::warn!(
+                error = %why,
+                groups = rebuilt.len(),
+                "The descriptor history index cannot be read; rebuilt from the history records"
+            );
+            rebuilt
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %why,
+                index_error = %e,
+                "The descriptor history index cannot be read or rebuilt; taken as empty"
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn persist_descriptor_history_index(
+    storage: &Arc<dyn SecureStorage>,
+    index: &[String],
+) -> Result<(), KeepMobileError> {
+    let data = serde_json::to_vec(index).map_err(|e| KeepMobileError::StorageError {
+        msg: format!("Failed to serialize descriptor history index: {e}"),
+    })?;
+    storage.store_share_by_key(
+        DESCRIPTOR_HISTORY_INDEX_KEY.into(),
+        data,
+        storage_metadata("descriptor_history_index"),
+    )
+}
+
+/// The versions of a group's descriptor that a later version replaced, oldest
+/// first. Empty when none was ever replaced. A history the history index lists
+/// but that reads as absent is unreadable, not empty.
+fn load_descriptor_history(
+    storage: &Arc<dyn SecureStorage>,
+    group_pubkey_hex: &str,
+) -> Result<Vec<StoredDescriptor>, KeepMobileError> {
+    match storage.load_share_by_key(descriptor_history_key(group_pubkey_hex)) {
+        Ok(data) => {
+            serde_json::from_slice(&data).map_err(|e| unreadable_history(group_pubkey_hex, e))
+        }
+        Err(KeepMobileError::StorageNotFound) => {
+            if load_descriptor_history_index(storage)
+                .0
+                .iter()
+                .any(|g| g == group_pubkey_hex)
+            {
+                Err(unreadable_history(
+                    group_pubkey_hex,
+                    "it is recorded but reads as absent",
+                ))
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        Err(e) => Err(unreadable_history(group_pubkey_hex, e)),
+    }
+}
+
+fn same_descriptor(a: &StoredDescriptor, b: &StoredDescriptor) -> bool {
+    a.version == b.version
+        && a.external_descriptor == b.external_descriptor
+        && a.internal_descriptor == b.internal_descriptor
+}
+
+/// Every stored version of a group's descriptor, the replaced ones and the
+/// latest, oldest first. Empty when the group has none.
+pub(crate) fn load_descriptor_versions(
+    storage: &Arc<dyn SecureStorage>,
+    group_pubkey_hex: &str,
+) -> Result<Vec<WalletDescriptorInfo>, KeepMobileError> {
+    let mut versions = load_descriptor_history(storage, group_pubkey_hex)?;
+    match storage.load_share_by_key(descriptor_key(group_pubkey_hex)) {
+        Ok(data) => {
+            let latest: StoredDescriptor =
+                serde_json::from_slice(&data).map_err(|e| KeepMobileError::StorageError {
+                    msg: format!("Failed to deserialize descriptor: {e}"),
+                })?;
+            versions.retain(|v| !same_descriptor(v, &latest));
+            versions.push(latest);
+        }
+        Err(KeepMobileError::StorageNotFound) => {}
+        Err(e) => return Err(e),
+    }
+    versions.sort_by_key(|v| v.version);
+    Ok(versions.into_iter().map(stored_to_info).collect())
+}
+
+/// Before `info` is written as its group's descriptor, keep the version it
+/// replaces in the group's history. A write at a lower version than the one
+/// stored goes to the history instead, leaving the latest in place. A write at
+/// the same version updates the latest in place when only its registrations
+/// differ (a device registration), and otherwise archives the stored one, so a
+/// version rewritten onto another chain keeps the old chain known.
+/// Returns whether `info` is still to be written as the latest.
+fn archive_replaced_descriptor(
+    storage: &Arc<dyn SecureStorage>,
+    info: &WalletDescriptorInfo,
+) -> Result<bool, KeepMobileError> {
+    let incoming = info_to_stored(info);
+    let (archived, replaces_latest) = match load_descriptor(storage, &info.group_pubkey) {
+        Ok(current) => {
+            let current = info_to_stored(&current);
+            if same_descriptor(&current, &incoming) {
+                return Ok(true);
+            }
+            if current.version <= incoming.version {
+                (current, true)
+            } else {
+                (incoming, false)
+            }
+        }
+        Err(KeepMobileError::StorageNotFound) => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    let mut history = load_descriptor_history(storage, &info.group_pubkey)?;
+    history.retain(|v| !same_descriptor(v, &archived));
+    if history.len() >= MAX_DESCRIPTOR_HISTORY {
+        return Err(KeepMobileError::StorageError {
+            msg: format!(
+                "Group {} already keeps {MAX_DESCRIPTOR_HISTORY} replaced descriptor versions, \
+                 the most stored per group",
+                info.group_pubkey
+            ),
+        });
+    }
+    history.push(archived);
+    history.sort_by_key(|v| v.version);
+    let data = serde_json::to_vec(&history).map_err(|e| KeepMobileError::StorageError {
+        msg: format!("Failed to serialize descriptor history: {e}"),
+    })?;
+    // The record before its index entry: an entry with no record would read
+    // as an unreadable history and refuse every later save for the group,
+    // while a record with no entry only loses the absent-read check.
+    storage.store_share_by_key(
+        descriptor_history_key(&info.group_pubkey),
+        data,
+        storage_metadata("descriptor_history"),
+    )?;
+    let (mut index, rebuilt) = load_descriptor_history_index(storage);
+    if rebuilt || !index.contains(&info.group_pubkey) {
+        if !index.contains(&info.group_pubkey) {
+            index.push(info.group_pubkey.clone());
+        }
+        persist_descriptor_history_index(storage, &index)?;
+    }
+    Ok(replaces_latest)
+}
+
 pub(crate) fn storage_metadata(name: &str) -> ShareMetadataInfo {
     ShareMetadataInfo {
         name: name.into(),
@@ -766,19 +967,24 @@ pub(crate) fn persist_descriptor(
     // to repeat the exchange). Accepted because the alternative is another
     // read to decide, which can fault the same way, to save a retry rather
     // than any data.
-    {
-        let _index_lock = descriptor_index_lock();
-        let mut index = load_descriptor_index(storage)?;
-        if !index.contains(&info.group_pubkey) {
-            index.push(info.group_pubkey.clone());
-            persist_descriptor_index(storage, &index)?;
-        }
+    // The same lock covers the history, which is also one record rewritten
+    // whole, and the write of the latest, so two saves cannot both archive
+    // the version they read and lose one of theirs.
+    let _index_lock = descriptor_index_lock();
+    let mut index = load_descriptor_index(storage)?;
+    if !index.contains(&info.group_pubkey) {
+        index.push(info.group_pubkey.clone());
+        persist_descriptor_index(storage, &index)?;
     }
-    storage.store_share_by_key(
-        descriptor_key(&info.group_pubkey),
-        data,
-        storage_metadata("descriptor"),
-    )?;
+    // History first: a failure between the two leaves the replaced version in
+    // both places, which the reader dedupes, rather than in neither.
+    if archive_replaced_descriptor(storage, info)? {
+        storage.store_share_by_key(
+            descriptor_key(&info.group_pubkey),
+            data,
+            storage_metadata("descriptor"),
+        )?;
+    }
     Ok(())
 }
 
@@ -861,7 +1067,25 @@ pub(crate) fn delete_descriptor(
     // failure for a descriptor that is already gone and that no list can show.
     let _index_lock = descriptor_index_lock();
     let mut index = load_descriptor_index(storage)?;
+    // The history index entry goes before any record, so a delete that stops
+    // partway leaves at worst a history record with no entry, which only loses
+    // the absent-read check, never an entry that refuses the group's next
+    // save once its record is gone.
+    let (mut history_index, rebuilt) = load_descriptor_history_index(storage);
+    let listed = history_index.iter().position(|k| k == group_pubkey_hex);
+    if let Some(pos) = listed {
+        history_index.swap_remove(pos);
+    }
+    if rebuilt || listed.is_some() {
+        persist_descriptor_history_index(storage, &history_index)?;
+    }
+    // The latest first: a failure past it leaves only replaced versions, which
+    // a retry clears, never a latest whose history is gone.
     storage.delete_share_by_key(descriptor_key(group_pubkey_hex))?;
+    match storage.delete_share_by_key(descriptor_history_key(group_pubkey_hex)) {
+        Ok(()) | Err(KeepMobileError::StorageNotFound) => {}
+        Err(e) => return Err(e),
+    }
 
     if let Some(pos) = index.iter().position(|k| k == group_pubkey_hex) {
         index.swap_remove(pos);
@@ -1725,6 +1949,8 @@ mod descriptor_index_tests {
         wipe_on_read: Mutex<HashSet<String>>,
         /// Writes to these keys fail, the previous contents intact.
         unwritable: Mutex<HashSet<String>>,
+        /// Every key deleted, in order.
+        deleted: Mutex<Vec<String>>,
     }
 
     impl FaultyStorage {
@@ -1815,6 +2041,7 @@ mod descriptor_index_tests {
         }
         fn delete_share_by_key(&self, key: String) -> Result<(), KeepMobileError> {
             self.records.lock().unwrap().remove(&key);
+            self.deleted.lock().unwrap().push(key);
             Ok(())
         }
         fn get_active_share_key(&self) -> Option<String> {
@@ -2219,5 +2446,232 @@ mod descriptor_index_tests {
             "with no duplicate entry"
         );
         assert_eq!(load_descriptors(&storage).unwrap().loaded.len(), 2);
+    }
+
+    fn error_text(e: KeepMobileError) -> String {
+        match e {
+            KeepMobileError::StorageError { msg } => msg,
+            e => e.to_string(),
+        }
+    }
+
+    fn empty_storage() -> (Arc<FaultyStorage>, Arc<dyn SecureStorage>) {
+        let faulty = Arc::new(FaultyStorage::default());
+        let storage: Arc<dyn SecureStorage> = faulty.clone();
+        (faulty, storage)
+    }
+
+    fn version(group_hex: &str, version: u32, chain: &str) -> WalletDescriptorInfo {
+        WalletDescriptorInfo {
+            external_descriptor: format!("tr(xpub-{chain}/0/*)"),
+            internal_descriptor: format!("tr(xpub-{chain}/1/*)"),
+            version,
+            ..descriptor(group_hex)
+        }
+    }
+
+    fn versions_of(storage: &Arc<dyn SecureStorage>, group: &str) -> Vec<(u32, String)> {
+        load_descriptor_versions(storage, group)
+            .unwrap()
+            .into_iter()
+            .map(|v| (v.version, v.external_descriptor))
+            .collect()
+    }
+
+    // The history is written before the latest, so a latest write that fails
+    // leaves the replaced version in both records. It is read once, and the
+    // retry completes the move.
+    #[test]
+    fn a_failed_latest_write_leaves_one_copy_of_the_replaced_version() {
+        let (faulty, storage) = empty_storage();
+        persist_descriptor(&storage, &version(AA, 1, "a")).unwrap();
+        faulty.fault(&faulty.unwritable, &descriptor_key(AA));
+        assert!(persist_descriptor(&storage, &version(AA, 2, "b")).is_err());
+        assert!(faulty.raw(&descriptor_history_key(AA)).is_some());
+        assert_eq!(load_descriptor(&storage, AA).unwrap().version, 1);
+        assert_eq!(
+            versions_of(&storage, AA),
+            vec![(1, "tr(xpub-a/0/*)".into())]
+        );
+
+        faulty.clear_faults();
+        persist_descriptor(&storage, &version(AA, 2, "b")).unwrap();
+        assert_eq!(
+            versions_of(&storage, AA),
+            vec![(1, "tr(xpub-a/0/*)".into()), (2, "tr(xpub-b/0/*)".into())]
+        );
+    }
+
+    // A history that cannot be read refuses every save that would archive,
+    // naming the record and the reset, and a same-version update still goes
+    // through. A history recorded as written that reads as absent is
+    // unreadable too, while a group that never had one reads as empty.
+    #[test]
+    fn an_unreadable_history_refuses_an_archiving_save() {
+        let (faulty, storage) = empty_storage();
+        persist_descriptor(&storage, &version(AA, 1, "a")).unwrap();
+        storage
+            .store_share_by_key(
+                descriptor_history_key(AA),
+                b"not json".to_vec(),
+                storage_metadata("descriptor_history"),
+            )
+            .unwrap();
+        let e = persist_descriptor(&storage, &version(AA, 2, "b"))
+            .map(|_| ())
+            .map_err(error_text)
+            .unwrap_err();
+        assert!(e.contains("descriptor history record of group aa"), "{e}");
+        assert!(e.contains("wallet_descriptor_delete resets it"), "{e}");
+        assert_eq!(load_descriptor(&storage, AA).unwrap().version, 1);
+        persist_descriptor(&storage, &version(AA, 1, "a")).unwrap();
+
+        persist_descriptor(&storage, &version(BB, 1, "a")).unwrap();
+        persist_descriptor(&storage, &version(BB, 2, "b")).unwrap();
+        faulty.fault(&faulty.unreadable_as_not_found, &descriptor_history_key(BB));
+        let e = error_text(load_descriptor_versions(&storage, BB).unwrap_err());
+        assert!(e.contains("reads as absent"), "{e}");
+        assert!(persist_descriptor(&storage, &version(BB, 3, "c")).is_err());
+
+        persist_descriptor(&storage, &version(CC, 1, "a")).unwrap();
+        faulty.fault(&faulty.unreadable_as_not_found, &descriptor_history_key(CC));
+        assert_eq!(versions_of(&storage, CC).len(), 1);
+    }
+
+    // A version rewritten onto another descriptor at the same number keeps the
+    // one it replaced, while a change to the registrations alone does not.
+    #[test]
+    fn a_same_version_with_another_descriptor_is_archived() {
+        let (_, storage) = empty_storage();
+        persist_descriptor(&storage, &version(AA, 1, "a")).unwrap();
+        let mut registered = version(AA, 1, "a");
+        registered
+            .device_registrations
+            .push(DeviceRegistrationInfo {
+                signer_pubkey: "ee".repeat(32),
+                wallet_name: "signer".into(),
+                hmac: None,
+                registered_at: 1,
+                device_kind: None,
+                fingerprint_hex: None,
+                firmware_version: None,
+            });
+        persist_descriptor(&storage, &registered).unwrap();
+        assert_eq!(versions_of(&storage, AA).len(), 1);
+        assert_eq!(
+            load_descriptor(&storage, AA)
+                .unwrap()
+                .device_registrations
+                .len(),
+            1
+        );
+
+        persist_descriptor(&storage, &version(AA, 1, "b")).unwrap();
+        assert_eq!(
+            versions_of(&storage, AA),
+            vec![(1, "tr(xpub-a/0/*)".into()), (1, "tr(xpub-b/0/*)".into())]
+        );
+        assert_eq!(
+            load_descriptor(&storage, AA).unwrap().external_descriptor,
+            "tr(xpub-b/0/*)"
+        );
+    }
+
+    // The latest goes first, so a delete that stops partway never leaves a
+    // latest without the versions it replaced.
+    #[test]
+    fn a_delete_removes_the_latest_before_the_history() {
+        let (faulty, storage) = empty_storage();
+        persist_descriptor(&storage, &version(AA, 1, "a")).unwrap();
+        persist_descriptor(&storage, &version(AA, 2, "b")).unwrap();
+        delete_descriptor(&storage, AA).unwrap();
+        assert_eq!(
+            *faulty.deleted.lock().unwrap(),
+            vec![descriptor_key(AA), descriptor_history_key(AA)]
+        );
+        assert!(versions_of(&storage, AA).is_empty());
+        assert!(load_descriptor_history_index(&storage).0.is_empty());
+        persist_descriptor(&storage, &version(AA, 1, "c")).unwrap();
+        assert_eq!(versions_of(&storage, AA).len(), 1);
+    }
+
+    // The history keeps at most `MAX_DESCRIPTOR_HISTORY` replaced versions, and
+    // a save that would archive one more is refused with the latest intact.
+    #[test]
+    fn the_history_is_capped() {
+        let (_, storage) = empty_storage();
+        let last = MAX_DESCRIPTOR_HISTORY as u32 + 1;
+        for v in 1..=last {
+            persist_descriptor(&storage, &version(AA, v, &v.to_string())).unwrap();
+        }
+        assert_eq!(versions_of(&storage, AA).len(), MAX_DESCRIPTOR_HISTORY + 1);
+        let e = persist_descriptor(&storage, &version(AA, last + 1, "over"))
+            .map(|_| ())
+            .map_err(error_text)
+            .unwrap_err();
+        assert!(
+            e.contains("already keeps 64 replaced descriptor versions"),
+            "{e}"
+        );
+        assert_eq!(load_descriptor(&storage, AA).unwrap().version, last);
+    }
+
+    // An index of the groups with history that cannot be read is rebuilt from
+    // the history records present, so archiving saves, the version reads that
+    // the co-signer source and backups use, and deletes all go on, and a
+    // history that exists is still found. The first write replaces it.
+    #[test]
+    fn an_unreadable_history_index_is_rebuilt_from_the_records() {
+        let (faulty, storage) = empty_storage();
+        persist_descriptor(&storage, &version(AA, 1, "a")).unwrap();
+        persist_descriptor(&storage, &version(AA, 2, "b")).unwrap();
+        persist_descriptor(&storage, &version(BB, 1, "a")).unwrap();
+        storage
+            .store_share_by_key(
+                DESCRIPTOR_HISTORY_INDEX_KEY.into(),
+                b"not json".to_vec(),
+                storage_metadata("descriptor_history_index"),
+            )
+            .unwrap();
+        assert_eq!(
+            load_descriptor_history_index(&storage),
+            (vec![AA.to_string()], true)
+        );
+        assert_eq!(versions_of(&storage, AA).len(), 2);
+        assert_eq!(versions_of(&storage, BB).len(), 1);
+
+        // Characterization of the limit: a history that itself reads as absent
+        // while the index is unreadable cannot be rebuilt into it, so it reads
+        // as no history.
+        faulty.fault(&faulty.unreadable_as_not_found, &descriptor_history_key(AA));
+        assert_eq!(versions_of(&storage, AA).len(), 1);
+        faulty.clear_faults();
+
+        persist_descriptor(&storage, &version(BB, 2, "b")).unwrap();
+        let index: Vec<String> =
+            serde_json::from_slice(&faulty.raw(DESCRIPTOR_HISTORY_INDEX_KEY).unwrap()).unwrap();
+        assert_eq!(index, vec![AA.to_string(), BB.to_string()]);
+        assert_eq!(versions_of(&storage, BB).len(), 2);
+
+        storage
+            .store_share_by_key(
+                DESCRIPTOR_HISTORY_INDEX_KEY.into(),
+                b"not json".to_vec(),
+                storage_metadata("descriptor_history_index"),
+            )
+            .unwrap();
+        delete_descriptor(&storage, AA).unwrap();
+        assert!(versions_of(&storage, AA).is_empty());
+        assert_eq!(
+            load_descriptor_history_index(&storage),
+            (vec![BB.to_string()], false)
+        );
+
+        // With the descriptor index unreadable too, it is taken as empty and
+        // the existing history is still read.
+        faulty.fault(&faulty.unreadable, DESCRIPTOR_HISTORY_INDEX_KEY);
+        faulty.fault(&faulty.unreadable, DESCRIPTOR_INDEX_KEY);
+        assert!(load_descriptor_history_index(&storage).0.is_empty());
+        assert_eq!(versions_of(&storage, BB).len(), 2);
     }
 }

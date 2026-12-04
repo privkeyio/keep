@@ -321,3 +321,31 @@ pub fn key_spend_payload_paying(
         serde_json::to_vec(&payload).expect("payload json"),
     )
 }
+
+/// A stored BIP-86 wallet version of `group` on `chaincode`, for regtest.
+pub fn bip86_wallet_version(
+    group: &[u8; 32],
+    chaincode: &[u8; 32],
+    version: u32,
+) -> keep_core::wallet::WalletDescriptor {
+    keep_core::wallet::WalletDescriptor {
+        group_pubkey: *group,
+        external_descriptor: keep_bitcoin::DescriptorExport::from_frost_wallet(
+            group,
+            chaincode,
+            None,
+            keep_bitcoin::Network::Regtest,
+        )
+        .unwrap()
+        .external_descriptor()
+        .to_string(),
+        internal_descriptor: String::new(),
+        network: "regtest".into(),
+        created_at: 0,
+        device_registrations: Vec::new(),
+        policy_hash: [0; 32],
+        version,
+        previous_descriptor_hash: None,
+        policy: None,
+    }
+}

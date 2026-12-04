@@ -1094,10 +1094,11 @@ pub(crate) struct NetworkKeyPathSpend {
 }
 
 /// Waits until `count()` reaches `needed`, checking twice a second, or fails
-/// after `timeout` naming how many there are.
+/// after `timeout` naming how many there are with `support`.
 async fn wait_for_peers(
     count: impl Fn() -> usize,
     needed: usize,
+    support: &str,
     timeout: std::time::Duration,
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now()
@@ -1106,7 +1107,7 @@ async fn wait_for_peers(
     while count() < needed {
         if tokio::time::Instant::now() >= deadline {
             return Err(KeepError::Frost(format!(
-                "only {} of the {needed} co-signers needed are online with key-path spend support",
+                "only {} of the {needed} co-signers needed are online with {support} support",
                 count()
             )));
         }
@@ -1117,17 +1118,35 @@ async fn wait_for_peers(
 
 /// Sign each spend with co-signers over `relay`, once `threshold - 1` of them
 /// that support key-path spends are online (waiting at most `timeout`). Every
-/// signature is obtained before any is returned.
+/// signature is obtained before any is returned. `versions` are the group's
+/// stored wallet descriptor versions, read before the vault was locked, which
+/// the node resolves each spend's wallet chain from as every co-signer does.
 pub(crate) async fn key_path_spend_round(
     out: &Output,
     vault: &Path,
     share: keep_core::frost::SharePackage,
+    versions: Vec<WalletDescriptor>,
     relay: &str,
     timeout: std::time::Duration,
     spends: Vec<NetworkKeyPathSpend>,
 ) -> Result<Vec<[u8; 64]>> {
     let needed = usize::from(share.metadata.threshold.saturating_sub(1));
-    let mut node = crate::pinning::connect_node(vault, share, vec![relay.to_string()]).await?;
+    // A spend off the legacy chain names its chain on the wire, which only
+    // co-signers announcing the capability resolve.
+    let legacy = keep_core::frost_bip32::legacy_chaincode(share.group_pubkey());
+    let (capability, support) = if spends
+        .iter()
+        .any(|s| !s.request.path.is_empty() && s.request.chaincode != legacy)
+    {
+        (keep_frost_net::CAPABILITY_WALLET_CHAIN, "wallet chain")
+    } else {
+        (keep_frost_net::CAPABILITY_TAPROOT_TWEAK, "key-path spend")
+    };
+    let mut node = crate::pinning::connect_node(vault, share, vec![relay.to_string()])
+        .await?
+        .with_descriptor_lookup(Arc::new(keep_frost_net::KeepDescriptorLookup::new(
+            move || Some(versions.clone()),
+        )));
     let shutdown_tx = node.take_shutdown_handle();
     let node = std::sync::Arc::new(node);
     let node_clone = node.clone();
@@ -1138,10 +1157,11 @@ pub(crate) async fn key_path_spend_round(
         shutdown: shutdown_tx,
     };
 
-    let spinner = out.spinner("Waiting for co-signers that support key-path spends...");
+    let spinner = out.spinner(&format!("Waiting for co-signers with {support} support..."));
     let waited = wait_for_peers(
-        || node.online_peers_with(keep_frost_net::CAPABILITY_TAPROOT_TWEAK),
+        || node.online_peers_with(capability),
         needed,
+        support,
         timeout,
     )
     .await;
@@ -1161,6 +1181,7 @@ pub(crate) async fn key_path_spend_round(
             .request_key_path_spend(
                 spend.request.sighash.to_vec(),
                 spend.payload,
+                &spend.request.chaincode,
                 spend.request.path,
                 tweak,
             )
@@ -2067,6 +2088,7 @@ mod tests {
         let waiter = wait_for_peers(
             || online.load(std::sync::atomic::Ordering::SeqCst),
             2,
+            "key-path spend",
             std::time::Duration::from_secs(5),
         );
         online.store(2, std::sync::atomic::Ordering::SeqCst);
@@ -2075,13 +2097,24 @@ mod tests {
 
     #[tokio::test]
     async fn waiting_for_co_signers_times_out_naming_how_many_there_are() {
-        let e = wait_for_peers(|| 1, 2, std::time::Duration::from_millis(600))
-            .await
-            .expect_err("too few co-signers");
-        assert!(e.to_string().contains("only 1 of the 2"), "{e}");
-        assert!(wait_for_peers(|| 0, 1, std::time::Duration::MAX)
-            .await
-            .is_err());
+        let e = wait_for_peers(
+            || 1,
+            2,
+            "wallet chain",
+            std::time::Duration::from_millis(600),
+        )
+        .await
+        .expect_err("too few co-signers");
+        assert!(
+            e.to_string()
+                .contains("only 1 of the 2 co-signers needed are online with wallet chain support"),
+            "{e}"
+        );
+        assert!(
+            wait_for_peers(|| 0, 1, "key-path spend", std::time::Duration::MAX)
+                .await
+                .is_err()
+        );
     }
 
     use super::*;
