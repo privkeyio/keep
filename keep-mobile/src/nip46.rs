@@ -2378,13 +2378,23 @@ impl BunkerHandler {
     /// the record is absent, or loads and can be given to an account. One
     /// that loads is discarded too while the accounts it may not go to
     /// cannot be read, since its move waits on them. `account` refuses it
-    /// as it refuses a revoke.
+    /// as it refuses a revoke. With no `account` it runs with no account
+    /// active too, since the record goes to no account, so a device whose
+    /// last share is set aside need not delete its relay lists to get past it.
     #[uniffi::method(default(account = None))]
     pub fn discard_unreadable_bunker_record(
         &self,
         account: Option<String>,
     ) -> Result<(), KeepMobileError> {
-        self.mobile.require_bunker_group(account.as_deref())?;
+        match account.as_deref() {
+            Some(account) => {
+                self.mobile.require_bunker_group(Some(account))?;
+            }
+            None => {
+                // Only refuses an unreadable or set-aside pointer, not an ownership check: the discard never reads which account is active.
+                self.mobile.active_bunker_group()?;
+            }
+        }
         self.mobile.discard_unreadable_old_bunker_config()
     }
 
@@ -10621,6 +10631,152 @@ mod tests {
         assert!(config_of(&storage, &group()).is_none());
         assert!(grants_of(&storage, Some(&group())).is_empty());
         assert!(mobile.list_quarantined_shares().unwrap().is_empty());
+    }
+
+    fn no_account_active(mobile: &KeepMobile) {
+        assert_eq!(mobile.active_bunker_group().unwrap(), None);
+        assert!(matches!(
+            mobile.require_bunker_group(None),
+            Err(KeepMobileError::StorageError { .. })
+        ));
+    }
+
+    // With the only share set aside and lost and no account active, an old
+    // record held back by an unreadable global relay config is discarded
+    // without an account. Only the old record goes: every relay config,
+    // global and per account, stays as it was, and the lost share can then
+    // be discarded.
+    #[test]
+    fn an_old_record_held_back_is_discarded_with_no_account_active() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group()]);
+        let client = nostr_sdk::Keys::generate().public_key();
+        seed_account(&mobile, GROUP, &client);
+        write_legacy(&storage, &client, None);
+        mem.corrupt(&crate::relay_config_key(None));
+        mem.set_active_share_key(Some(group())).unwrap();
+        {
+            let _active = mobile.active_share_lock.lock().unwrap();
+            assert!(mobile.set_share_aside(group()).unwrap(), "pointer cleared");
+        }
+        assert!(matches!(
+            mem.read_active_share_key(),
+            crate::signing_policy::StorageRead::Absent
+        ));
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert!(matches!(
+            mobile.discard_lost_share(group()),
+            Err(KeepMobileError::BunkerLegacyRecordUnreadable)
+        ));
+        no_account_active(&mobile);
+        let mut before = mem.data.lock().unwrap().clone();
+
+        handler.discard_unreadable_bunker_record(None).unwrap();
+
+        assert!(old_record_bytes(&mem).is_none());
+        before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
+        assert_eq!(
+            *mem.data.lock().unwrap(),
+            before,
+            "only the old record goes"
+        );
+        assert!(before.contains_key(&crate::relay_config_key(None)));
+        assert!(before.contains_key(&crate::relay_config_key(Some(&group()))));
+        *mem.unreadable.lock().unwrap() = None;
+        assert_eq!(
+            relay_record(&storage, None).unwrap().frost_relays,
+            vec!["wss://kept.example.com".to_string()]
+        );
+        assert!(matches!(
+            mobile.discard_lost_share(group()).unwrap(),
+            crate::QuarantineDiscard::Discarded { .. }
+        ));
+    }
+
+    // An account named for the discard is still checked against the active
+    // one, so with none active the discard is refused and nothing changes.
+    #[test]
+    fn a_discard_naming_an_account_is_refused_with_no_account_active() {
+        let (mem, storage, _) = mem_mobile();
+        mem.hold(&[&group()]);
+        write_legacy(&storage, &nostr_sdk::Keys::generate().public_key(), None);
+        mem.corrupt(&crate::relay_config_key(None));
+        mem.quarantine_share_by_key(group()).unwrap();
+        mem.set_active_share_key(None).unwrap();
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        no_account_active(&mobile);
+        let before = mem.data.lock().unwrap().clone();
+
+        for account in [group(), group().to_uppercase(), group_b()] {
+            assert!(matches!(
+                handler.discard_unreadable_bunker_record(Some(account)),
+                Err(KeepMobileError::BunkerConfigChanged)
+            ));
+        }
+        assert_eq!(*mem.data.lock().unwrap(), before);
+        assert!(old_record_bytes(&mem).is_some());
+    }
+
+    // With no account named, a pointer that still names a set-aside share or
+    // cannot be read refuses the discard, and nothing changes.
+    #[test]
+    fn a_discard_naming_no_account_is_refused_on_a_set_aside_or_unreadable_pointer() {
+        for unreadable in [false, true] {
+            let (mem, storage, _) = mem_mobile();
+            mem.hold(&[&group()]);
+            write_legacy(&storage, &nostr_sdk::Keys::generate().public_key(), None);
+            mem.corrupt(&crate::relay_config_key(None));
+            mem.quarantine_share_by_key(group()).unwrap();
+            mem.set_active_share_key(Some(group())).unwrap();
+            if unreadable {
+                mem.pointer_unreadable.store(true, Ordering::Release);
+            }
+            let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+            let handler = BunkerHandler::new(Arc::clone(&mobile));
+            let before = mem.data.lock().unwrap().clone();
+
+            let expected = if unreadable {
+                "The active account could not be read"
+            } else {
+                "The active share is set aside, select another account or restore it"
+            };
+            let result = handler.discard_unreadable_bunker_record(None);
+            assert!(
+                matches!(&result, Err(KeepMobileError::StorageError { msg }) if msg == expected),
+                "{result:?}"
+            );
+            assert_eq!(*mem.data.lock().unwrap(), before, "unreadable {unreadable}");
+            assert!(old_record_bytes(&mem).is_some());
+        }
+    }
+
+    // With no account active and nothing held back, the discard does
+    // nothing: an absent old record stays absent, and one that loads and
+    // can be given to an account stays for its move.
+    #[test]
+    fn a_discard_with_no_account_active_and_nothing_held_back_changes_nothing() {
+        for with_record in [false, true] {
+            let (mem, storage, mobile) = mem_mobile();
+            mem.hold(&[]);
+            mem.set_active_share_key(None).unwrap();
+            if with_record {
+                write_legacy(
+                    &storage,
+                    &nostr_sdk::Keys::generate().public_key(),
+                    Some(GROUP),
+                );
+            }
+            let handler = BunkerHandler::new(Arc::clone(&mobile));
+            no_account_active(&mobile);
+            let before = mem.data.lock().unwrap().clone();
+
+            handler.discard_unreadable_bunker_record(None).unwrap();
+
+            assert_eq!(*mem.data.lock().unwrap(), before, "record {with_record}");
+            assert_eq!(old_record_bytes(&mem).is_some(), with_record);
+        }
     }
 
     // An account with no record of its own is not started on an old record
