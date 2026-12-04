@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::network::validate_relay_url;
+use crate::persistence::RevokeTargets;
 use crate::{KeepMobile, KeepMobileError};
 use keep_nip46::types::{
     ApprovalRequest, ApprovalResult, ClientListing, LogEvent, RememberDuration, ServerCallbacks,
@@ -11,7 +12,7 @@ use keep_nip46::{
     PreGrantedApp, RateLimitConfig, Server, ServerConfig, ServerRelays, SignerHandler,
 };
 use nostr_sdk::{Kind, PublicKey};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +59,10 @@ pub fn nip46_approval_timeout_secs() -> u64 {
 /// this is not reached in practice; it is the ceiling for an implementation
 /// that does neither.
 const MAX_OUTSTANDING_APPROVALS: usize = 4;
+
+/// The `action` of the `BunkerLogEvent` a start sends for each client it cut
+/// off by revoking every client, when a revoke it owed failed again.
+pub(crate) const REVOKED_FOR_OWED_REVOKE: &str = "revoked_with_every_client";
 
 const STATUS_STOPPED: u8 = 0;
 const STATUS_STARTING: u8 = 1;
@@ -921,6 +926,129 @@ impl BunkerHandler {
         }
         if let Err(e) = self.finish_pending_revokes(group) {
             tracing::warn!(error = %e, "revoked grants are still stored; a start will not restore them");
+        }
+        Ok(())
+    }
+
+    /// `revoke_client` and `revoke_all_clients` for `targets` on `group`:
+    /// recorded as owed first, then revoked with the bunker stopped, and left
+    /// owed unless the revoke lands. A revoke that fails rotates the
+    /// credentials where it can.
+    fn revoke_recorded(&self, group: &str, targets: RevokeTargets) -> Result<(), KeepMobileError> {
+        let (generation, saved) = self.mobile.write_revoke_ahead(group, &targets);
+        let result = {
+            // A start between reading the persisted grants and publishing its
+            // handler would restore what this removes, unseen by either step.
+            let _start_guard = self.start_guard();
+            self.mobile
+                .require_bunker_group(Some(group))
+                .and_then(|_| {
+                    // Stopped first, so no error below leaves the old secret
+                    // serving.
+                    self.stop_serving();
+                    let revoked = self
+                        .mobile
+                        .runtime
+                        .block_on(self.revoke_now(group, &targets));
+                    if let Err(e) = &revoked {
+                        tracing::warn!(error = %e, "a revoke failed, so the bunker credentials are rotated");
+                        if let Err(e) = self.rewrite_bunker_config(group, true, |_| {}) {
+                            tracing::warn!(error = %e, "the bunker credentials could not be rotated after a failed revoke");
+                        }
+                    }
+                    revoked
+                })
+        };
+        self.mobile
+            .settle_revoke_ahead(group, &targets, generation, saved, result.is_ok());
+        result
+    }
+
+    /// Revokes `targets` on `group` in the engine last started for it and in
+    /// storage. Callers hold the start lock with the bunker stopped, or are
+    /// the start itself.
+    async fn revoke_now(
+        &self,
+        group: &str,
+        targets: &RevokeTargets,
+    ) -> Result<(), KeepMobileError> {
+        let clients = match targets {
+            RevokeTargets::All => {
+                if let Some(handler) = self.live_handler(group) {
+                    handler.revoke_all_clients().await;
+                }
+                self.record_revoke(group, clear_all_clients, None)?;
+                self.nostrconnect_listings()
+                    .retain(|(listed_under, _), _| listed_under != group);
+                return Ok(());
+            }
+            RevokeTargets::Clients(clients) => clients,
+        };
+        for client in clients {
+            let pubkey =
+                PublicKey::from_hex(client).map_err(|_| KeepMobileError::InvalidInput {
+                    msg: "Invalid client pubkey hex".into(),
+                })?;
+            if let Some(handler) = self.live_handler(group) {
+                handler.revoke_client(&pubkey).await;
+            }
+            self.record_revoke(
+                group,
+                |stored| unlist_client(stored, &pubkey),
+                Some(&pubkey),
+            )?;
+            // Unlisted now, so an accept rolling back has no listing of its own.
+            self.nostrconnect_listings()
+                .remove(&(group.to_owned(), pubkey));
+        }
+        Ok(())
+    }
+
+    /// Before a start serves `group`, revokes what it is owed. When that
+    /// fails, the transport key and connect secret are rotated and every
+    /// client revoked instead, and the clients that cut off are added to
+    /// `cut_off`. What was owed is cleared once either lands, unless another
+    /// revoke was recorded meanwhile. An error, which fails the start, when
+    /// the record cannot be read or neither lands. Callers hold the start
+    /// lock.
+    async fn apply_owed_revokes(
+        &self,
+        group: &str,
+        cut_off: &mut Vec<String>,
+    ) -> Result<(), KeepMobileError> {
+        let (owed, generation) = self.mobile.owed_revokes(group)?;
+        let Some(owed) = owed else {
+            return Ok(());
+        };
+        if let Err(e) = self.revoke_now(group, &owed).await {
+            tracing::warn!(error = %e, "a revoke still owed failed again, so the bunker credentials are rotated and every client revoked");
+            let mut listed = Vec::new();
+            if let Some(handler) = self.live_handler(group) {
+                handler.revoke_all_clients().await;
+            }
+            self.rewrite_bunker_config(group, true, |stored| {
+                listed = stored
+                    .authorized_clients
+                    .iter()
+                    .filter_map(|c| PublicKey::parse(c).ok())
+                    .map(|c| c.to_hex())
+                    .collect();
+                clear_all_clients(stored);
+            })?;
+            if let Err(e) = self.finish_pending_revokes(group) {
+                tracing::warn!(error = %e, "revoked grants are still stored; a start will not restore them");
+            }
+            self.nostrconnect_listings()
+                .retain(|(listed_under, _), _| listed_under != group);
+            if let RevokeTargets::Clients(revoked) = &owed {
+                listed.retain(|c| !revoked.contains(c));
+            }
+            listed.sort();
+            listed.dedup();
+            cut_off.extend(listed);
+        }
+        if !self.mobile.clear_owed_revokes(group, generation)? {
+            tracing::info!("a revoke recorded during this start is left for its own call");
         }
         Ok(())
     }
@@ -2015,6 +2143,18 @@ impl BunkerHandler {
     /// or another account is active, and with `BunkerTurnedOff` when
     /// that account's bunker is turned off. A refused start stops nothing
     /// and writes nothing.
+    ///
+    /// Before it serves, a start revokes what the account is still owed from
+    /// a revoke that failed or did not finish, either those clients or every
+    /// client. When that fails too, it rotates the transport key and connect
+    /// secret and revokes every client instead, and sends `callbacks` one
+    /// `on_log` event per client that cut off, with that client's hex pubkey
+    /// as `app` and `revoked_with_every_client` as `action`, whether or not
+    /// the start then succeeds. When neither lands the start fails with that
+    /// error and the revokes stay owed. A record of what is owed that will
+    /// not load or parse fails the start with `BunkerRevokesUnreadable`, and
+    /// `reset_unreadable_bunker_revokes` is the way out of one that never
+    /// reads.
     #[uniffi::method(default(account = None))]
     pub fn start_bunker(
         &self,
@@ -2166,13 +2306,25 @@ impl BunkerHandler {
     /// The new secret, the client's removal and a pending mark are written
     /// together, and its grants dropped after. A start never restores a
     /// pending client's grants, so once that write lands the revoke holds even
-    /// if dropping them fails, and that is not an error. On `Err` the write
-    /// failed and the old secret is still valid for the next start: callers
-    /// must not report success. The bunker is left stopped either way.
+    /// if dropping them fails, and that is not an error. The bunker is left
+    /// stopped either way.
+    ///
+    /// The client is recorded as owed a revoke before any of this, and stays
+    /// recorded until that write lands. On `Err` the write failed, so the
+    /// transport key and connect secret are rotated where they can be, and
+    /// every later start of the account revokes the client again before it
+    /// serves, as `start_bunker` describes. A record that could not be
+    /// written is held for this process instead. Should the process die then,
+    /// the rotation still holds the revoke, since grants are scoped to the
+    /// old transport key, the connect secret is new, and a start rejoins only
+    /// clients whose grants it restored. Only a rotation that failed too,
+    /// followed by the process dying, loses the revoke. Callers must not
+    /// report success on `Err`.
     ///
     /// `account`, the group hex `get_bunker_config` named, refuses the revoke
-    /// with `BunkerConfigChanged`, touching nothing, once another account is
-    /// active.
+    /// with `BunkerConfigChanged`, touching nothing, when another account is
+    /// active. One switched to while the revoke waited on a start leaves the
+    /// client owed its revoke at the account's next start.
     #[uniffi::method(default(account = None))]
     pub fn revoke_client(
         &self,
@@ -2183,63 +2335,39 @@ impl BunkerHandler {
             msg: "Invalid client pubkey hex".into(),
         })?;
         let group = self.mobile.require_bunker_group(account.as_deref())?;
-        // A start between reading the persisted grants and publishing its
-        // handler would restore what this removes, unseen by either step.
-        let _start_guard = self.start_guard();
-        self.mobile.require_bunker_group(Some(&group))?;
-        // Stopped first, so no error below leaves the old secret serving.
-        self.stop_serving();
-        if let Some(handler) = self.live_handler(&group) {
-            self.mobile
-                .runtime
-                .block_on(async { handler.revoke_client(&pubkey).await });
-        }
-        self.record_revoke(
+        self.revoke_recorded(
             &group,
-            |stored| {
-                stored
-                    .authorized_clients
-                    .retain(|c| PublicKey::parse(c).ok() != Some(pubkey));
-                stored.client_list_revision = stored.client_list_revision.wrapping_add(1);
-                // The pending mark covers its grants from here, and with the
-                // listing dropped below no rollback would clear this one.
-                stored
-                    .unsettled_nostrconnect
-                    .retain(|c| PublicKey::from_hex(c).ok() != Some(pubkey));
-                stored
-                    .nostrconnect_relays
-                    .retain(|c, _| PublicKey::from_hex(c).ok() != Some(pubkey));
-                stored.retain_metadata(|c| *c != pubkey);
-                let hex = pubkey.to_hex();
-                if !stored.pending_revokes.contains(&hex) {
-                    stored.pending_revokes.push(hex);
-                }
-            },
-            Some(&pubkey),
-        )?;
-        // Unlisted now, so an accept rolling back has no listing of its own.
-        self.nostrconnect_listings().remove(&(group, pubkey));
-        Ok(())
+            RevokeTargets::Clients(BTreeSet::from([pubkey.to_hex()])),
+        )
     }
 
     /// Revokes every client: in the running engine, in the persisted grants
     /// and in `authorized_clients`, and with a new connect secret, as
-    /// `revoke_client` does for one, `account` included.
+    /// `revoke_client` does for one, `account` and the record of what is owed
+    /// included. A revoke of every client owed stays one, whatever single
+    /// revokes are recorded after it.
     #[uniffi::method(default(account = None))]
     pub fn revoke_all_clients(&self, account: Option<String>) -> Result<(), KeepMobileError> {
         let group = self.mobile.require_bunker_group(account.as_deref())?;
+        self.revoke_recorded(&group, RevokeTargets::All)
+    }
+
+    /// The way out when every start fails with `BunkerRevokesUnreadable`
+    /// because the record of the revokes still owed will not load or parse,
+    /// for the app to offer the user as an explicit reset of the bunker
+    /// connections. A passing storage fault gives the same error, so the app
+    /// retries the start before it offers this. The record is replaced
+    /// by a revoke of every client for every account held or set aside, so
+    /// each account's next start revokes all its clients and gets a new
+    /// connect secret before it serves.
+    ///
+    /// `StorageNotFound` when no record is stored and `InvalidInput` when it
+    /// loads, and an error when the accounts held cannot be read, all
+    /// writing nothing.
+    pub fn reset_unreadable_bunker_revokes(&self) -> Result<(), KeepMobileError> {
+        let _shares = self.mobile.share_locks();
         let _start_guard = self.start_guard();
-        self.mobile.require_bunker_group(Some(&group))?;
-        self.stop_serving();
-        if let Some(handler) = self.live_handler(&group) {
-            self.mobile
-                .runtime
-                .block_on(async { handler.revoke_all_clients().await });
-        }
-        self.record_revoke(&group, clear_all_clients, None)?;
-        self.nostrconnect_listings()
-            .retain(|(listed_under, _), _| *listed_under != group);
-        Ok(())
+        self.mobile.reset_unreadable_revoke_record()
     }
 
     /// Discards the bunker record from before per-account state when it is
@@ -2759,6 +2887,28 @@ fn renew_bunker_secrets(
     Ok(())
 }
 
+/// Unlists `client`, with what was kept for it, and marks its revoke pending
+/// until its grants are dropped.
+fn unlist_client(stored: &mut crate::persistence::StoredBunkerConfig, client: &PublicKey) {
+    stored
+        .authorized_clients
+        .retain(|c| PublicKey::parse(c).ok() != Some(*client));
+    stored.client_list_revision = stored.client_list_revision.wrapping_add(1);
+    // The pending mark covers its grants from here, and with the listing
+    // dropped no rollback would clear this one.
+    stored
+        .unsettled_nostrconnect
+        .retain(|c| PublicKey::from_hex(c).ok() != Some(*client));
+    stored
+        .nostrconnect_relays
+        .retain(|c, _| PublicKey::from_hex(c).ok() != Some(*client));
+    stored.retain_metadata(|c| c != client);
+    let hex = client.to_hex();
+    if !stored.pending_revokes.contains(&hex) {
+        stored.pending_revokes.push(hex);
+    }
+}
+
 /// Unlists every client, with what was kept for each, and marks the revoke
 /// of all of them pending until their grants are dropped.
 fn clear_all_clients(stored: &mut crate::persistence::StoredBunkerConfig) {
@@ -2841,6 +2991,235 @@ fn clear_pending_revokes(
             stored,
         )
     })
+}
+
+/// The side of the revoke record kept only for this process.
+#[derive(Default)]
+pub(crate) struct RevokeRetries {
+    /// Moved for a group by every revoke written ahead for it and by an
+    /// erase of its state, so a start or a revoke clears only what was owed
+    /// when it read the record.
+    generations: HashMap<String, u64>,
+    /// By group, the targets of revokes that failed after the record did not
+    /// take them.
+    unsaved: HashMap<String, RevokeTargets>,
+}
+
+impl RevokeRetries {
+    fn advance(&mut self, group: &str) -> u64 {
+        let generation = self.generations.entry(group.to_owned()).or_default();
+        *generation = generation.wrapping_add(1);
+        *generation
+    }
+
+    fn generation(&self, group: &str) -> u64 {
+        self.generations.get(group).copied().unwrap_or_default()
+    }
+
+    fn hold(&mut self, group: &str, targets: &RevokeTargets) {
+        self.unsaved
+            .entry(group.to_owned())
+            .and_modify(|owed| owed.add(targets))
+            .or_insert_with(|| targets.clone());
+    }
+}
+
+impl KeepMobile {
+    fn bunker_config_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.bunker_config_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn revoke_retries(&self) -> std::sync::MutexGuard<'_, RevokeRetries> {
+        self.revoke_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The revoke record, which callers never write over when it cannot be
+    /// read or parsed. Callers hold `bunker_config_lock`.
+    fn load_owed_record(&self) -> Result<BTreeMap<String, RevokeTargets>, KeepMobileError> {
+        crate::persistence::load_revoke_targets(&self.storage, crate::BUNKER_REVOKE_PENDING_KEY)?
+            .ok_or_else(|| KeepMobileError::StorageError {
+                msg: "The bunker revokes still owed cannot be parsed".into(),
+            })
+    }
+
+    fn persist_owed_record(
+        &self,
+        pending: &BTreeMap<String, RevokeTargets>,
+    ) -> Result<(), KeepMobileError> {
+        crate::persistence::persist_revoke_targets(
+            &self.storage,
+            crate::BUNKER_REVOKE_PENDING_KEY,
+            pending,
+        )
+    }
+
+    /// Records `targets` as owed to `group` before a revoke of them runs.
+    /// Returns the generation that names this write and whether the record
+    /// took it.
+    pub(crate) fn write_revoke_ahead(&self, group: &str, targets: &RevokeTargets) -> (u64, bool) {
+        let _bunker = self.bunker_config_guard();
+        let generation = self.revoke_retries().advance(group);
+        let saved = self.load_owed_record().and_then(|mut pending| {
+            pending
+                .entry(group.to_owned())
+                .and_modify(|owed| owed.add(targets))
+                .or_insert_with(|| targets.clone());
+            self.persist_owed_record(&pending)
+        });
+        if let Err(e) = &saved {
+            tracing::warn!(error = %e, "a revoke could not be recorded before it runs, so if it fails only this process holds it for the next start");
+        }
+        (generation, saved.is_ok())
+    }
+
+    /// Settles a revoke written ahead at `generation`. One that `revoked`
+    /// leaves the record and this process unless another revoke was written
+    /// ahead for `group` since. One that failed is held for this process
+    /// when the record did not take it, and past this process only the
+    /// rotation its revoke made holds it, as `revoke_client` describes.
+    pub(crate) fn settle_revoke_ahead(
+        &self,
+        group: &str,
+        targets: &RevokeTargets,
+        generation: u64,
+        saved: bool,
+        revoked: bool,
+    ) {
+        let _bunker = self.bunker_config_guard();
+        let mut retries = self.revoke_retries();
+        if !revoked {
+            if !saved {
+                retries.hold(group, targets);
+            }
+            return;
+        }
+        if retries.generation(group) != generation {
+            return;
+        }
+        if let Some(owed) = retries.unsaved.get_mut(group) {
+            if !owed.remove(targets) {
+                retries.unsaved.remove(group);
+            }
+        }
+        drop(retries);
+        let cleared = self.load_owed_record().and_then(|mut pending| {
+            let Some(owed) = pending.get_mut(group) else {
+                return Ok(());
+            };
+            if !owed.remove(targets) {
+                pending.remove(group);
+            }
+            self.persist_owed_record(&pending)
+        });
+        if let Err(e) = cleared {
+            tracing::warn!(error = %e, "a finished revoke is still recorded and the next start applies it again");
+        }
+    }
+
+    /// What `group` is owed, by the record and this process, and the
+    /// generation a start clears it under. A record that cannot be read or
+    /// parsed refuses the start with `BunkerRevokesUnreadable` until it reads
+    /// again or `reset_unreadable_bunker_revokes` replaces it.
+    pub(crate) fn owed_revokes(
+        &self,
+        group: &str,
+    ) -> Result<(Option<RevokeTargets>, u64), KeepMobileError> {
+        let _bunker = self.bunker_config_guard();
+        let mut owed = self
+            .load_owed_record()
+            .map_err(|e| {
+                tracing::warn!(error = %e, "refusing a bunker start: the revokes still owed cannot be read");
+                KeepMobileError::BunkerRevokesUnreadable
+            })?
+            .remove(group);
+        let retries = self.revoke_retries();
+        if let Some(unsaved) = retries.unsaved.get(group) {
+            match owed.as_mut() {
+                Some(owed) => owed.add(unsaved),
+                None => owed = Some(unsaved.clone()),
+            }
+        }
+        Ok((owed, retries.generation(group)))
+    }
+
+    /// Clears what `group` is owed once a start applied what it read at
+    /// `generation`. `false`, clearing nothing, when a revoke was written
+    /// ahead for it since.
+    pub(crate) fn clear_owed_revokes(
+        &self,
+        group: &str,
+        generation: u64,
+    ) -> Result<bool, KeepMobileError> {
+        let _bunker = self.bunker_config_guard();
+        if self.revoke_retries().generation(group) != generation {
+            return Ok(false);
+        }
+        let mut pending = self.load_owed_record()?;
+        if pending.remove(group).is_some() {
+            self.persist_owed_record(&pending)?;
+        }
+        self.revoke_retries().unsaved.remove(group);
+        Ok(true)
+    }
+
+    /// Drops what `group` is owed, as its clients and keys are erased. A
+    /// record that cannot be read or written keeps it, which only revokes
+    /// again at the first start of the account imported again. Callers hold
+    /// `bunker_config_lock`.
+    pub(crate) fn drop_owed_revokes_locked(&self, group: &str) {
+        let mut retries = self.revoke_retries();
+        retries.advance(group);
+        retries.unsaved.remove(group);
+        drop(retries);
+        let dropped = self.load_owed_record().and_then(|mut pending| {
+            if pending.remove(group).is_none() {
+                return Ok(());
+            }
+            self.persist_owed_record(&pending)
+        });
+        if let Err(e) = dropped {
+            tracing::warn!(error = %e, "the revokes an erased account still owed are left recorded");
+        }
+    }
+
+    /// For `reset_unreadable_bunker_revokes`, replaces a revoke record that
+    /// is stored but will not load or parse with a revoke of every client
+    /// for every account held or set aside. `StorageNotFound` when none is
+    /// stored and `InvalidInput` when it loads, writing nothing, as with an
+    /// error reading the accounts held.
+    pub(crate) fn reset_unreadable_revoke_record(&self) -> Result<(), KeepMobileError> {
+        let _bunker = self.bunker_config_guard();
+        match crate::persistence::load_revoke_targets(
+            &self.storage,
+            crate::BUNKER_REVOKE_PENDING_KEY,
+        ) {
+            Ok(Some(pending)) if pending.is_empty() => {
+                return Err(KeepMobileError::StorageNotFound)
+            }
+            Ok(Some(_)) => {
+                return Err(KeepMobileError::InvalidInput {
+                    msg: "The bunker revokes still owed load, and a start applies them".into(),
+                })
+            }
+            Ok(None) | Err(_) => {}
+        }
+        let pending: BTreeMap<String, RevokeTargets> = self
+            .every_bunker_account()?
+            .into_iter()
+            .map(|group| (group, RevokeTargets::All))
+            .collect();
+        tracing::warn!("resetting the bunker revokes still owed that cannot be read: every account revokes every client at its next start");
+        self.persist_owed_record(&pending)?;
+        let mut retries = self.revoke_retries();
+        for group in pending.keys() {
+            retries.advance(group);
+        }
+        Ok(())
+    }
 }
 
 /// Loads the persisted bunker transport key + connect secret, generating and
@@ -3165,9 +3544,14 @@ impl BunkerHandler {
         let mut invalidated = self.mobile.live_generation.subscribe();
         let generation = *invalidated.borrow_and_update();
         let stored_proxy = matches!(proxy, crate::ProxyChoice::Stored);
+        let log = Arc::clone(&callbacks);
+        let mut cut_off = Vec::new();
         let result = self.mobile.runtime.block_on(async {
             // Before the relays are pinned, so a refused start pins nothing.
             let checked = self.check_start_account(account.as_deref()).await?;
+            if let Some(checked) = checked.as_deref() {
+                self.apply_owed_revokes(checked, &mut cut_off).await?;
+            }
             // Read after the generation above, which a proxy change bumps, so
             // this start either sees the change or is stopped by it.
             let proxy = proxy.resolve(&self.mobile)?;
@@ -3204,7 +3588,10 @@ impl BunkerHandler {
                 }
                 Some(_) => {}
                 // A node installed since the check, checked here instead.
-                None => refuse_start_of(&self.mobile, &group)?,
+                None => {
+                    refuse_start_of(&self.mobile, &group)?;
+                    self.apply_owed_revokes(&group, &mut cut_off).await?;
+                }
             }
             let local_complete = {
                 let meta = &node.share_package().metadata;
@@ -3308,6 +3695,16 @@ impl BunkerHandler {
         // clients' relays are probed and dialed.
         drop(_cert_pins);
         drop(_start_guard);
+        for client in cut_off {
+            log.on_log(BunkerLogEvent {
+                app: client,
+                action: REVOKED_FOR_OWED_REVOKE.into(),
+                success: false,
+                detail: Some(
+                    "Revoked with every client because an earlier revoke could not finish. Pair it again with the new bunker URL.".into(),
+                ),
+            });
+        }
 
         match result {
             Ok(plan) => {
@@ -3408,6 +3805,8 @@ mod tests {
         fail_writes_to: Mutex<Option<String>>,
         /// Fails every write, whatever its key.
         fail_every_write: AtomicBool,
+        /// A key and how many of its next writes fail.
+        fail_next_writes_to: Mutex<Option<(String, usize)>>,
         /// Run at the start of every write, to observe state mid-write.
         on_write: Mutex<Option<Box<dyn Fn() + Send>>>,
         /// The active pointer once set. Until then it names `GROUP`.
@@ -3571,7 +3970,15 @@ mod tests {
             if let Some(on_write) = self.on_write.lock().unwrap().as_ref() {
                 on_write();
             }
-            if self.fail_every_write.load(Ordering::Acquire)
+            let failing_next = match self.fail_next_writes_to.lock().unwrap().as_mut() {
+                Some((failing, left)) if *failing == key && *left > 0 => {
+                    *left -= 1;
+                    true
+                }
+                _ => false,
+            };
+            if failing_next
+                || self.fail_every_write.load(Ordering::Acquire)
                 || self.fail_writes_to.lock().unwrap().as_deref() == Some(key.as_str())
             {
                 return Err(KeepMobileError::StorageError {
@@ -13190,5 +13597,433 @@ mod tests {
             "{result:?}"
         );
         assert!(handler.live_handler(&node_group).is_none());
+    }
+
+    struct RecordsLogs(Mutex<Vec<BunkerLogEvent>>);
+    impl BunkerCallbacks for RecordsLogs {
+        fn on_log(&self, event: BunkerLogEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+        fn request_approval(&self, _request: BunkerApprovalRequest) -> BunkerApprovalResult {
+            BunkerApprovalResult {
+                approved: false,
+                remember: BunkerRememberDuration::JustThisTime,
+            }
+        }
+        fn on_connect(&self, _pubkey: String, _name: String, _a: ConnectAuthorization) {}
+    }
+
+    /// A node live on an active account with `clients` listed and
+    /// remembered, and a proxy config that will not parse, which refuses a
+    /// start right after it applied the revokes owed. Returns the group and
+    /// the first two clients.
+    fn owing(
+        mem: &MemStorage,
+        mobile: &KeepMobile,
+        clients: &[PublicKey],
+    ) -> (String, PublicKey, PublicKey) {
+        let node_group = startable(mem, mobile);
+        save_listed(mobile, clients);
+        let (transport, _) = load_or_create_bunker_keys(mobile, &node_group).unwrap();
+        let group_bytes: [u8; 32] = hex::decode(&node_group).unwrap().try_into().unwrap();
+        mobile
+            .persist_bunker_permissions(
+                &node_group,
+                clients.iter().map(remembered).collect(),
+                &grant_scope(&transport, &group_bytes).unwrap(),
+                || true,
+            )
+            .unwrap();
+        mem.data
+            .lock()
+            .unwrap()
+            .insert(crate::PROXY_CONFIG_STORAGE_KEY.into(), b"not json".to_vec());
+        (node_group, clients[0], clients[1])
+    }
+
+    fn two_clients() -> [PublicKey; 2] {
+        [
+            nostr_sdk::Keys::generate().public_key(),
+            nostr_sdk::Keys::generate().public_key(),
+        ]
+    }
+
+    /// Starts `handler`, `Ok` once the start got past the revokes owed to
+    /// the proxy config `owing` left, with the events it sent.
+    fn start_past_owed(
+        handler: &BunkerHandler,
+    ) -> (Result<(), KeepMobileError>, Vec<BunkerLogEvent>) {
+        let logs = Arc::new(RecordsLogs(Mutex::new(Vec::new())));
+        let result = match handler.start_bunker(
+            vec!["wss://relay.example".into()],
+            Arc::clone(&logs) as Arc<dyn BunkerCallbacks>,
+            None,
+        ) {
+            Err(KeepMobileError::StorageError { msg }) if msg.contains("proxy config") => Ok(()),
+            Ok(()) => panic!("a start with no readable proxy config served"),
+            Err(e) => Err(e),
+        };
+        assert!(matches!(handler.get_bunker_status(), BunkerStatus::Stopped));
+        let logs = std::mem::take(&mut *logs.0.lock().unwrap());
+        (result, logs)
+    }
+
+    fn owed_record(storage: &Arc<dyn SecureStorage>) -> BTreeMap<String, RevokeTargets> {
+        crate::persistence::load_revoke_targets(storage, crate::BUNKER_REVOKE_PENDING_KEY)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn store_owed(storage: &Arc<dyn SecureStorage>, owed: &[(&str, RevokeTargets)]) {
+        crate::persistence::persist_revoke_targets(
+            storage,
+            crate::BUNKER_REVOKE_PENDING_KEY,
+            &owed
+                .iter()
+                .map(|(group, targets)| (group.to_string(), targets.clone()))
+                .collect(),
+        )
+        .unwrap();
+    }
+
+    fn clients(of: &[&PublicKey]) -> RevokeTargets {
+        RevokeTargets::Clients(of.iter().map(|c| c.to_hex()).collect())
+    }
+
+    fn listed_on(storage: &Arc<dyn SecureStorage>, group: &str) -> Vec<String> {
+        config_of(storage, group).unwrap().authorized_clients
+    }
+
+    // A single revoke that fails is retried at the next start for that
+    // client only. The other client stays listed with its grant, and the
+    // keys are not rotated.
+    #[test]
+    fn a_failed_revoke_is_retried_for_that_client_only_at_the_next_start() {
+        let (mem, storage, mobile) = mem_mobile();
+        let (group, a, b) = owing(&mem, &mobile, &two_clients());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        *mem.fail_writes_to.lock().unwrap() = Some(crate::bunker_config_key(&group));
+        assert!(handler.revoke_client(a.to_hex(), None).is_err());
+        *mem.fail_writes_to.lock().unwrap() = None;
+        assert_eq!(
+            owed_record(&storage),
+            BTreeMap::from([(group.clone(), clients(&[&a]))])
+        );
+        assert_eq!(listed_on(&storage, &group), vec![a.to_hex(), b.to_hex()]);
+        let transport = config_of(&storage, &group).unwrap().transport_secret;
+
+        let (result, logs) = start_past_owed(&handler);
+        result.unwrap();
+        assert!(logs.is_empty());
+        assert_eq!(listed_on(&storage, &group), vec![b.to_hex()]);
+        assert_eq!(grants_of(&storage, Some(&group)), vec![b.to_hex()]);
+        assert_eq!(
+            config_of(&storage, &group).unwrap().transport_secret,
+            transport
+        );
+        assert!(owed_record(&storage).is_empty());
+    }
+
+    // A revoke recorded and then lost to a crash before it ran is applied
+    // by the next start.
+    #[test]
+    fn a_revoke_recorded_but_never_run_is_applied_at_the_next_start() {
+        let (mem, storage, mobile) = mem_mobile();
+        let (group, a, b) = owing(&mem, &mobile, &two_clients());
+        // Written as `write_revoke_ahead` writes it, with no revoke after.
+        store_owed(&storage, &[(&group, clients(&[&a]))]);
+        let (result, logs) = start_past_owed(&BunkerHandler::new(Arc::clone(&mobile)));
+        result.unwrap();
+        assert!(logs.is_empty());
+        assert_eq!(listed_on(&storage, &group), vec![b.to_hex()]);
+        assert!(owed_record(&storage).is_empty());
+    }
+
+    // A retry that fails again rotates the keys and revokes every client,
+    // reports each client that cut off other than the one revoked, and
+    // clears what was owed.
+    #[test]
+    fn a_retry_that_fails_again_revokes_every_client_and_reports_them() {
+        let (mem, storage, mobile) = mem_mobile();
+        let (group, a, b) = owing(&mem, &mobile, &two_clients());
+        store_owed(&storage, &[(&group, clients(&[&a]))]);
+        let transport = config_of(&storage, &group).unwrap().transport_secret;
+        *mem.fail_next_writes_to.lock().unwrap() = Some((crate::bunker_config_key(&group), 1));
+
+        let (result, logs) = start_past_owed(&BunkerHandler::new(Arc::clone(&mobile)));
+        result.unwrap();
+        assert_eq!(
+            mem.fail_next_writes_to.lock().unwrap().as_ref().unwrap().1,
+            0,
+            "the targeted retry failed"
+        );
+        let cut_off: Vec<String> = logs.iter().map(|e| e.app.clone()).collect();
+        assert_eq!(cut_off, vec![b.to_hex()]);
+        assert!(logs
+            .iter()
+            .all(|e| e.action == REVOKED_FOR_OWED_REVOKE && !e.success));
+        let stored = config_of(&storage, &group).unwrap();
+        assert!(stored.authorized_clients.is_empty());
+        assert_ne!(stored.transport_secret, transport, "rotated");
+        assert!(grants_of(&storage, Some(&group)).is_empty());
+        assert!(owed_record(&storage).is_empty());
+    }
+
+    // When revoking every client fails too, the start fails and the revoke
+    // stays owed.
+    #[test]
+    fn a_failed_escalation_fails_the_start_and_keeps_the_record() {
+        let (mem, storage, mobile) = mem_mobile();
+        let (group, a, b) = owing(&mem, &mobile, &two_clients());
+        store_owed(&storage, &[(&group, clients(&[&a]))]);
+        *mem.fail_writes_to.lock().unwrap() = Some(crate::bunker_config_key(&group));
+        let (result, logs) = start_past_owed(&BunkerHandler::new(Arc::clone(&mobile)));
+        assert!(
+            matches!(&result, Err(KeepMobileError::StorageError { msg }) if msg == "write failed"),
+            "{result:?}"
+        );
+        assert!(logs.is_empty());
+        *mem.fail_writes_to.lock().unwrap() = None;
+        assert_eq!(listed_on(&storage, &group), vec![a.to_hex(), b.to_hex()]);
+        assert_eq!(
+            owed_record(&storage),
+            BTreeMap::from([(group, clients(&[&a]))])
+        );
+    }
+
+    // A revoke recorded while a start applies what was owed is left for its
+    // own call to settle, not cleared by that start.
+    #[test]
+    fn a_revoke_recorded_during_a_start_is_not_cleared_by_it() {
+        let (mem, storage, mobile) = mem_mobile();
+        let (group, a, _) = owing(&mem, &mobile, &two_clients());
+        store_owed(&storage, &[(&group, clients(&[&a]))]);
+        let c = nostr_sdk::Keys::generate().public_key();
+        let fired = AtomicBool::new(false);
+        let (landing, data, recorded) = (Arc::clone(&mobile), Arc::clone(&mem), group.clone());
+        // As `write_revoke_ahead` would, on the first write the retry makes.
+        *mem.on_write.lock().unwrap() = Some(Box::new(move || {
+            if fired.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            landing.revoke_retries().advance(&recorded);
+            let owed = BTreeMap::from([(recorded.clone(), clients(&[&a, &c]))]);
+            data.data.lock().unwrap().insert(
+                crate::BUNKER_REVOKE_PENDING_KEY.into(),
+                serde_json::to_vec(&owed).unwrap(),
+            );
+        }));
+        let (result, _) = start_past_owed(&BunkerHandler::new(Arc::clone(&mobile)));
+        *mem.on_write.lock().unwrap() = None;
+        result.unwrap();
+        assert!(!listed_on(&storage, &group).contains(&a.to_hex()));
+        assert_eq!(
+            owed_record(&storage),
+            BTreeMap::from([(group, clients(&[&a, &c]))])
+        );
+    }
+
+    // A revoke whose record could not be written and that then failed is
+    // held for this process, and the next start applies it.
+    #[test]
+    fn an_unsaved_failed_revoke_is_applied_at_the_next_start() {
+        let (mem, storage, mobile) = mem_mobile();
+        let (group, a, b) = owing(&mem, &mobile, &two_clients());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        mem.fail_every_write.store(true, Ordering::Release);
+        assert!(handler.revoke_client(a.to_hex(), None).is_err());
+        mem.fail_every_write.store(false, Ordering::Release);
+        assert!(
+            owed_record(&storage).is_empty(),
+            "the record did not take it"
+        );
+        assert_eq!(listed_on(&storage, &group), vec![a.to_hex(), b.to_hex()]);
+
+        let (result, _) = start_past_owed(&handler);
+        result.unwrap();
+        assert_eq!(listed_on(&storage, &group), vec![b.to_hex()]);
+        assert!(mobile.owed_revokes(&group).unwrap().0.is_none());
+    }
+
+    // A record that will not load or parse refuses every start, writing
+    // nothing, and the reset replaces it with a revoke of every client of
+    // every account, which the next start applies.
+    #[test]
+    fn an_unreadable_record_refuses_the_start_until_reset() {
+        let (mem, storage, mobile) = mem_mobile();
+        let (group, _, _) = owing(&mem, &mobile, &two_clients());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        assert!(matches!(
+            handler.reset_unreadable_bunker_revokes(),
+            Err(KeepMobileError::StorageNotFound)
+        ));
+        let key = crate::BUNKER_REVOKE_PENDING_KEY;
+        mem.data
+            .lock()
+            .unwrap()
+            .insert(key.into(), b"not json".to_vec());
+        for unreadable in [true, false] {
+            *mem.unreadable.lock().unwrap() = unreadable.then(|| key.to_owned());
+            let data = mem.data.lock().unwrap().clone();
+            let (result, _) = start_past_owed(&handler);
+            assert!(
+                matches!(&result, Err(KeepMobileError::BunkerRevokesUnreadable)),
+                "{result:?}"
+            );
+            assert_eq!(*mem.data.lock().unwrap(), data, "a refused start writes");
+        }
+
+        handler.reset_unreadable_bunker_revokes().unwrap();
+        assert_eq!(
+            owed_record(&storage),
+            BTreeMap::from([
+                (group.clone(), RevokeTargets::All),
+                (group_b(), RevokeTargets::All)
+            ])
+        );
+        assert!(matches!(
+            handler.reset_unreadable_bunker_revokes(),
+            Err(KeepMobileError::InvalidInput { .. })
+        ));
+        let (result, _) = start_past_owed(&handler);
+        result.unwrap();
+        assert!(listed_on(&storage, &group).is_empty());
+        assert_eq!(
+            owed_record(&storage),
+            BTreeMap::from([(group_b(), RevokeTargets::All)])
+        );
+    }
+
+    // Erasing an account's bunker state drops the revokes it was owed, in
+    // the record and in this process, and leaves other accounts' alone.
+    #[test]
+    fn erasing_an_account_drops_its_owed_revokes() {
+        let (mem, storage, mobile) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        let client = nostr_sdk::Keys::generate().public_key();
+        seed_account(&mobile, GROUP_B, &client);
+        store_owed(
+            &storage,
+            &[
+                (&group(), clients(&[&client])),
+                (&group_b(), RevokeTargets::All),
+            ],
+        );
+        mobile
+            .revoke_retries()
+            .hold(&group_b(), &clients(&[&client]));
+        mobile.delete_share_by_key(group_b()).unwrap();
+        assert_eq!(
+            owed_record(&storage),
+            BTreeMap::from([(group(), clients(&[&client]))])
+        );
+        assert!(mobile.owed_revokes(&group_b()).unwrap().0.is_none());
+    }
+
+    // A share delete whose config delete fails keeps the account, its old
+    // keys and the revoke it is owed, which the next start applies.
+    #[test]
+    fn a_share_delete_that_fails_keeps_the_revokes_owed() {
+        let (mem, storage, mobile) = mem_mobile();
+        let (group, a, b) = owing(&mem, &mobile, &two_clients());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let key = crate::bunker_config_key(&group);
+        *mem.fail_writes_to.lock().unwrap() = Some(key.clone());
+        assert!(handler.revoke_client(a.to_hex(), None).is_err());
+        *mem.fail_writes_to.lock().unwrap() = None;
+
+        let node = mobile.runtime.block_on(mobile.node.read()).clone();
+        *mem.fail_deletes_before.lock().unwrap() = Some(key);
+        assert!(mobile.delete_share_by_key(group.clone()).is_err());
+        *mem.fail_deletes_before.lock().unwrap() = None;
+        assert_eq!(
+            owed_record(&storage),
+            BTreeMap::from([(group.clone(), clients(&[&a]))])
+        );
+        assert!(mobile.owed_revokes(&group).unwrap().0.is_some());
+
+        // The delete tore the node down, and the app starts it again on the
+        // share it kept.
+        mobile
+            .runtime
+            .block_on(async { *mobile.node.write().await = node });
+        let (result, _) = start_past_owed(&handler);
+        result.unwrap();
+        assert_eq!(listed_on(&storage, &group), vec![b.to_hex()]);
+        assert!(owed_record(&storage).is_empty());
+    }
+
+    // A revoke that lands leaves nothing owed, single or of every client,
+    // and takes only its own target out of what an earlier one left.
+    #[test]
+    fn a_revoke_that_lands_leaves_no_record() {
+        let (mem, storage, mobile) = mem_mobile();
+        let (group, a, b) = owing(&mem, &mobile, &two_clients());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        handler.revoke_client(a.to_hex(), None).unwrap();
+        assert!(!mem
+            .data
+            .lock()
+            .unwrap()
+            .contains_key(crate::BUNKER_REVOKE_PENDING_KEY));
+        store_owed(&storage, &[(&group, clients(&[&a]))]);
+        handler.revoke_client(b.to_hex(), None).unwrap();
+        assert_eq!(
+            owed_record(&storage),
+            BTreeMap::from([(group.clone(), clients(&[&a]))])
+        );
+        handler.revoke_all_clients(None).unwrap();
+        assert!(!mem
+            .data
+            .lock()
+            .unwrap()
+            .contains_key(crate::BUNKER_REVOKE_PENDING_KEY));
+    }
+
+    // A revoke made while a start is in flight is recorded before it waits
+    // on that start, so the start applies it before it gets any further.
+    #[test]
+    fn a_revoke_waiting_on_a_start_is_applied_by_that_start() {
+        let (mem, storage, mobile) = mem_mobile();
+        let (group, a, b) = owing(&mem, &mobile, &two_clients());
+        let seen_at_proxy = Arc::new(Mutex::new(None));
+        let (seen, reading) = (Arc::clone(&seen_at_proxy), Arc::clone(&storage));
+        let listed_group = group.clone();
+        *mem.on_load.lock().unwrap() = Some((
+            crate::PROXY_CONFIG_STORAGE_KEY.into(),
+            Box::new(move || {
+                *seen.lock().unwrap() = Some(listed_on(&reading, &listed_group));
+            }),
+        ));
+        let node = mobile.runtime.block_on(mobile.node.write());
+        std::thread::scope(|scope| {
+            let starter = BunkerHandler::new(Arc::clone(&mobile));
+            let start = scope.spawn(move || start_past_owed(&starter).0);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while mobile.bunker_start_lock.try_lock().is_ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the start never began"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let revoker = BunkerHandler::new(Arc::clone(&mobile));
+            let revoke = scope.spawn(move || revoker.revoke_client(a.to_hex(), None));
+            while owed_record(&storage).is_empty() {
+                assert!(std::time::Instant::now() < deadline, "never recorded");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!revoke.is_finished(), "the revoke waits on the start");
+            drop(node);
+            start.join().unwrap().unwrap();
+            revoke.join().unwrap().unwrap();
+        });
+        assert_eq!(
+            seen_at_proxy.lock().unwrap().clone(),
+            Some(vec![b.to_hex()]),
+            "the start applied the revoke before it read the proxy"
+        );
+        assert_eq!(listed_on(&storage, &group), vec![b.to_hex()]);
+        assert!(owed_record(&storage).is_empty());
     }
 }
