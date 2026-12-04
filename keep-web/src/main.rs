@@ -306,6 +306,9 @@ fn check_cluster_vault_key(has_shared_key: bool, joins_cluster: bool) -> Result<
     Ok(())
 }
 
+// Two so a relay refused at startup does not stop the co-signer; see README.
+const DEFAULT_RELAYS: &str = "wss://bucket.coracle.social,wss://nos.lol";
+
 fn parse_relays(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -373,7 +376,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vault_path = PathBuf::from(env_or("KEEP_PATH", "/data"));
     let bunker_relays = parse_relays(&env_or(
         "KEEP_BUNKER_RELAY",
-        &env_or("KEEP_RELAY", "wss://bucket.coracle.social"),
+        &env_or("KEEP_RELAY", DEFAULT_RELAYS),
     ));
     let frost_group = std::env::var("KEEP_FROST_GROUP").ok();
     // Fail-closed: signing is off until the operator explicitly enables it

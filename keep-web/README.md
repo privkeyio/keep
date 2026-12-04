@@ -41,10 +41,10 @@ the given file path instead (use this for secrets).
 | `KEEP_WEB_AUTH_TOKEN` / `_FILE` | persisted to `$KEEP_PATH/auth_token` | Bearer token gating every `/api/*` route |
 | `KEEP_WEB_LISTEN` | `127.0.0.1:8080` | Listen address. Containers must set `0.0.0.0:8080` explicitly |
 | `KEEP_WEB_UI_DIR` | `ui/dist` | Path to the built admin UI assets |
-| `KEEP_BUNKER_RELAY` | `KEEP_RELAY` then `wss://bucket.coracle.social` | Relay(s) for the NIP-46 bunker |
-| `KEEP_RELAY` | `wss://bucket.coracle.social` | Fallback relay |
+| `KEEP_BUNKER_RELAY` | `KEEP_RELAY` then `wss://bucket.coracle.social,wss://nos.lol` | Relay(s) for the NIP-46 bunker, comma-separated |
+| `KEEP_RELAY` | `wss://bucket.coracle.social,wss://nos.lol` | Fallback relay(s) |
 | `KEEP_FROST_GROUP` | (none) | npub of the FROST group to co-sign for |
-| `KEEP_FROST_RELAY` | (none) | Relay(s) for FROST coordination |
+| `KEEP_FROST_RELAY` | the bunker relays | Relay(s) for FROST coordination |
 | `KEEP_FROST_AUTO_APPROVE` | `false` | Auto-approve co-signing requests when `true` |
 | `KEEP_FROST_KEY_SPEND_TO` | (none) | Comma-separated addresses a key-path spend of the group's Bitcoin may pay, unattended. Set with the three caps below, or none of them to refuse every such spend. Ignored on a replication standby, which refuses them |
 | `KEEP_FROST_KEY_SPEND_MAX_SATS` | (none) | Most a single spend may send out of the group, the outputs to destinations plus the fee |
@@ -53,6 +53,19 @@ the given file path instead (use this for secrets).
 | `KEEP_FROST_KEY_SPEND_CHANGE_DESCRIPTOR` | (none) | The group wallet's external descriptor (`tr(.../0/*)`), refused unless it is key-only with the group's key. An output paying one of the first 1000 addresses of its change branch counts as change, needs no listed address and is not capped. Without it, change must be listed in `KEEP_FROST_KEY_SPEND_TO` |
 | `KEEP_ALLOW_SINGLE_KEY` | `false` | Allow serving a non-threshold single key |
 | `KEEP_SINGLE_KEY_ACK` | (none) | Must be `i-understand` to actually enable single-key serving |
+
+With the two default relays, a relay refused at startup (for example a
+certificate pin mismatch after its key rotates) leaves the co-signer running on
+the other, as long as the other is reachable and, under
+`KEEP_STRICT_CERT_PINNING`, already pinned. Under strict pinning a relay with no
+pin is skipped until you trust its key through the relay-pin routes below; if
+no relay in a set is left, the co-signer does not start. FROST coordination
+still needs a relay that carries kind-24242 events, and `bucket.coracle.social`
+is the one known to. Every configured relay sees this node's FROST and NIP-46
+event metadata (the group npub tag and timing; contents are encrypted). To keep
+that to one operator, set `KEEP_BUNKER_RELAY` to a single relay (it takes
+precedence over `KEEP_RELAY`, and the Debian env file sets it), and
+`KEEP_FROST_RELAY` too if you set it.
 
 ## Authentication
 

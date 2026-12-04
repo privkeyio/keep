@@ -423,9 +423,10 @@ pub fn open_pin_store(
 /// handshake is refused, is skipped so one relay down at startup does not stop
 /// the service. The live handshake still enforces its pin, and without strict
 /// pinning it is probed again until it passes. A relay whose certificate does
-/// not match its pin is refused. A corrupt pin file, a cleartext or unpinned
-/// relay while strict pinning is on, or no usable relay left in a set, refuses
-/// to start.
+/// not match its pin is refused. Under strict pinning a relay with no pin is
+/// skipped undialed until an operator trusts a key for it. A corrupt pin file,
+/// a cleartext relay while strict pinning is on, or no usable relay left in a
+/// set, refuses to start.
 async fn relay_pinning(
     store: Arc<keep_frost_net::RelayPinStore>,
     frost_relays: &[String],
@@ -446,7 +447,8 @@ async fn relay_pinning(
         .filter_map(|skip| match skip {
             keep_frost_net::ProbeSkip::Unreachable { relay, .. }
             | keep_frost_net::ProbeSkip::Refused { relay, .. } => Some(relay),
-            keep_frost_net::ProbeSkip::PinMismatch { .. } => None,
+            keep_frost_net::ProbeSkip::PinMismatch { .. }
+            | keep_frost_net::ProbeSkip::Unpinned { .. } => None,
         })
         .collect();
     if !require_pinned && !unreachable.is_empty() {
@@ -464,10 +466,12 @@ async fn relay_pinning(
 
 /// Drop every relay whose certificate did not match its pin from both sets,
 /// and refuse a set left with no relay the probe did not skip. The refusal is
-/// [`StartupError::Unreachable`] only when every relay skipped in every such
-/// set was merely down, since a restart may reach one. A pin mismatch or a
-/// refused handshake in any of them makes it [`StartupError::Failed`], so an
-/// operator sees it instead of a down relay hiding it behind restarts.
+/// [`StartupError::Unreachable`] only when each such set has a relay that was
+/// merely down and every other relay in it was down or lacks a strict pin,
+/// since a restart may reach one. A pin mismatch or a refused handshake in any
+/// of them, or a set where no relay has a strict pin, makes it
+/// [`StartupError::Failed`], so an operator sees it instead of a down relay
+/// hiding it behind restarts.
 fn settle_relays(
     pinning: keep_frost_net::TlsPinning,
     frost_relays: &[String],
@@ -496,7 +500,14 @@ fn settle_relays(
                 .iter()
                 .filter(|skip| set.iter().any(|r| r == skip.relay()))
                 .collect();
-            transient &= in_set.iter().all(|skip| skip.is_transient());
+            // A relay left without a pin under strict pinning stays so until an
+            // operator trusts it, so it neither blocks nor justifies a retry:
+            // the set is retried only when a relay that can recover is down.
+            transient &= in_set.iter().any(|skip| skip.is_transient())
+                && in_set.iter().all(|skip| {
+                    skip.is_transient()
+                        || matches!(skip, keep_frost_net::ProbeSkip::Unpinned { .. })
+                });
             let reasons: Vec<String> = in_set.iter().map(ToString::to_string).collect();
             unusable.push(format!(
                 "no {name} relay passed the certificate probe ({})",
@@ -948,6 +959,13 @@ mod tests {
         }
     }
 
+    fn unpinned(relay: &str) -> ProbeSkip {
+        ProbeSkip::Unpinned {
+            relay: relay.into(),
+            hostname: url_host(relay),
+        }
+    }
+
     fn url_host(relay: &str) -> String {
         relay.trim_start_matches("wss://").to_string()
     }
@@ -1079,6 +1097,70 @@ mod tests {
             matches!(err, StartupError::Failed(ref e) if e.contains("expired.example.com refused")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_set_with_no_strict_pin_is_a_completed_failure() {
+        let err = settle_relays(
+            pinning(),
+            &strings(&["wss://a.example.com", "wss://b.example.com"]),
+            &strings(&["wss://a.example.com", "wss://b.example.com"]),
+            &[
+                unpinned("wss://a.example.com"),
+                unpinned("wss://b.example.com"),
+            ],
+        )
+        .err()
+        .expect("no relay has a pin");
+        assert!(
+            matches!(err, StartupError::Failed(ref e) if e.contains("has no pin")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_pinned_relay_that_is_down_beside_an_unpinned_one_is_retried() {
+        let relays = strings(&["wss://a.example.com", "wss://new.example.com"]);
+        let err = settle_relays(
+            pinning(),
+            &relays,
+            &relays,
+            &[
+                down("wss://a.example.com"),
+                unpinned("wss://new.example.com"),
+            ],
+        )
+        .err()
+        .expect("no relay is usable now");
+        assert!(matches!(err, StartupError::Unreachable(_)), "{err:?}");
+        let err = settle_relays(
+            pinning(),
+            &relays,
+            &relays,
+            &[
+                refused("wss://a.example.com"),
+                unpinned("wss://new.example.com"),
+            ],
+        )
+        .err()
+        .expect("no relay is usable now");
+        assert!(matches!(err, StartupError::Failed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn an_unpinned_relay_stays_in_the_sets_beside_a_pinned_one() {
+        let pins = settle_relays(
+            pinning(),
+            &strings(&["wss://a.example.com", "wss://new.example.com"]),
+            &strings(&["wss://a.example.com", "wss://new.example.com"]),
+            &[unpinned("wss://new.example.com")],
+        )
+        .expect("the pinned relay is usable");
+        assert_eq!(
+            pins.bunker_relays,
+            strings(&["wss://a.example.com", "wss://new.example.com"])
+        );
+        assert!(pins.rejected_hosts.is_empty());
     }
 
     #[test]
