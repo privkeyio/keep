@@ -52,16 +52,72 @@ fn active_only(
     )
 }
 
+/// Where the active node keeps the group's daily key-path spend total. A
+/// standby keeps none and drops every one it kept while it was active, for any
+/// group in the vault and not only the one it serves now, so that once
+/// promoted for any of them it starts from "spent", as a node in a cluster
+/// does without a saved total, rather than from a total it last saw long ago.
+fn key_spend_state<'a>(
+    vault: &'a std::path::Path,
+    group_pubkey: &[u8; 32],
+    standby: bool,
+    clustered: bool,
+) -> Result<Option<keep_frost_net::KeySpendStateDir<'a>>, String> {
+    if !standby {
+        return Ok(Some(keep_frost_net::KeySpendStateDir {
+            dir: vault,
+            may_have_taken_over: clustered,
+        }));
+    }
+    let saved = keep_frost_net::key_spend_state_path(vault, group_pubkey);
+    let saved = saved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let (prefix, suffix) = saved
+        .split_once(&hex::encode(group_pubkey))
+        .ok_or("the key-path spend total has no group in its name")?;
+    let entries = match std::fs::read_dir(vault) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        entries => entries.map_err(|e| format!("{}: {e}", vault.display()))?,
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", vault.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let group = name
+            .strip_prefix(prefix)
+            .and_then(|n| n.strip_suffix(suffix));
+        if group.is_some_and(|g| g.len() == 64 && g.bytes().all(|b| b.is_ascii_hexdigit())) {
+            match std::fs::remove_file(entry.path()) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("{}: {e}", entry.path().display()));
+                }
+                _ => {}
+            }
+        }
+    }
+    // An unlink a crash undoes would bring back a total from before the
+    // demotion.
+    keep_core::fsync_dir(&vault.join(saved)).map_err(|e| format!("{}: {e}", vault.display()))?;
+    Ok(None)
+}
+
 /// Where and how much this co-signer approves key-path spends of the group's
 /// taproot outputs for, from `KEEP_FROST_KEY_SPEND_TO` (comma-separated
 /// addresses), `KEEP_FROST_KEY_SPEND_MAX_SATS`, `KEEP_FROST_KEY_SPEND_MAX_FEE_SATS`
 /// and `KEEP_FROST_KEY_SPEND_MAX_DAILY_SATS`, all four set together or none for
 /// the default that refuses every spend, plus `KEEP_FROST_KEY_SPEND_CHANGE_DESCRIPTOR`,
 /// the wallet's external descriptor, for change to its own branch to need no
-/// listed address. The descriptor must be `group_pubkey`'s own.
+/// listed address, `KEEP_FROST_KEY_SPEND_CHANGE_FROM`, the wallet's next change
+/// index (default 0), and `KEEP_FROST_KEY_SPEND_CHANGE_LOOKAHEAD`, how many
+/// unused change addresses the wallet keeps ahead of it (Knots' `-keypool`,
+/// default 1000). The descriptor must be `group_pubkey`'s own.
+/// With `state`, the daily total is kept in the vault directory.
 fn key_spend_policy(
     var: impl Fn(&str) -> Option<String>,
     group_pubkey: &[u8; 32],
+    state: Option<keep_frost_net::KeySpendStateDir<'_>>,
 ) -> Result<
     (
         keep_frost_net::KeySpendPolicy,
@@ -94,6 +150,16 @@ fn key_spend_policy(
     let max_fee = sats("KEEP_FROST_KEY_SPEND_MAX_FEE_SATS")?;
     let max_daily = sats("KEEP_FROST_KEY_SPEND_MAX_DAILY_SATS")?;
     let change = set("KEEP_FROST_KEY_SPEND_CHANGE_DESCRIPTOR");
+    let index = |key: &str| {
+        set(key)
+            .map(|v| {
+                v.parse::<u32>()
+                    .map_err(|_| format!("{key} must be a whole number, not {v:?}"))
+            })
+            .transpose()
+    };
+    let from = index("KEEP_FROST_KEY_SPEND_CHANGE_FROM")?;
+    let lookahead = index("KEEP_FROST_KEY_SPEND_CHANGE_LOOKAHEAD")?;
     use keep_frost_net::KeySpendConfigError as E;
     keep_frost_net::KeySpendPolicy::from_config(
         &to,
@@ -101,7 +167,10 @@ fn key_spend_policy(
         max_fee,
         max_daily,
         change.as_deref(),
+        from,
+        lookahead,
         group_pubkey,
+        state,
     )
     .map_err(|e| match e {
         E::Zero => "a zero KEEP_FROST_KEY_SPEND_MAX_SATS, _MAX_FEE_SATS or _MAX_DAILY_SATS \
@@ -109,9 +178,16 @@ fn key_spend_policy(
                     to spend within"
             .into(),
         E::Partial => "KEEP_FROST_KEY_SPEND_TO, _MAX_SATS, _MAX_FEE_SATS and _MAX_DAILY_SATS \
-                       go together, and _CHANGE_DESCRIPTOR needs them; with any one missing \
-                       every key-path spend is refused, so unset them all to mean that"
+                       go together, _CHANGE_DESCRIPTOR needs them and _CHANGE_FROM and \
+                       _CHANGE_LOOKAHEAD need _CHANGE_DESCRIPTOR; with any one missing every key-path spend is \
+                       refused, so unset them all to mean that"
             .into(),
+        E::ChangeLookahead => format!(
+            "KEEP_FROST_KEY_SPEND_CHANGE_LOOKAHEAD must be from 1 to {}",
+            keep_frost_net::MAX_CHANGE_LOOKAHEAD
+        ),
+        E::ChangeFrom => "KEEP_FROST_KEY_SPEND_CHANGE_FROM must be below 2147483648".into(),
+        E::State(e) => format!("the saved key-path spend total: {e}"),
         E::Destination(e) => format!("KEEP_FROST_KEY_SPEND_TO: {e}"),
         E::ChangeDescriptor(e) => format!("KEEP_FROST_KEY_SPEND_CHANGE_DESCRIPTOR: {e}"),
     })
@@ -487,9 +563,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match keep.frost_get_share(&group_pubkey) {
             Ok(share) => {
                 active_identifier = Some(share.metadata.identifier);
-                let policy = key_spend_policy(|k| std::env::var(k).ok(), &group_pubkey);
                 let bunker_secret = state::load_or_create_bunker_secret(&vault_path)?;
                 let transport_key = state::load_or_create_transport_key(&vault_path)?;
+                // After every other step that can fail before serving, so a
+                // start that fails writes no takeover marker into the saved
+                // spend total.
+                let policy =
+                    key_spend_state(&vault_path, &group_pubkey, standby, state_relay.is_some())
+                        .and_then(|state| {
+                            key_spend_policy(|k| std::env::var(k).ok(), &group_pubkey, state)
+                        });
                 // A rejected spending policy is a completed failure like a
                 // rejected pin: restarting cannot fix it, so it leaves the
                 // admin UI up to say why while nothing signs.
@@ -819,6 +902,7 @@ mod tests {
                     .map(|(_, v)| v.to_string())
             },
             group,
+            None,
         )
     }
 
@@ -860,6 +944,75 @@ mod tests {
         let alone = [("KEEP_FROST_KEY_SPEND_CHANGE_DESCRIPTOR", &descriptor[..])];
         let err = policy_for(&alone, &group).map(|_| ()).unwrap_err();
         assert!(err.contains("go together"), "{err}");
+    }
+
+    // A promoted standby must not resume a total it saved while it was
+    // active and has not seen since: it would hand out the day's spends the
+    // node that took over from it had already approved.
+    #[test]
+    fn only_the_active_node_keeps_the_key_spend_total() {
+        let dir = tempdir().unwrap();
+        let (_, group) = group_xpub();
+        let path = keep_frost_net::key_spend_state_path(dir.path(), &group);
+        let state = key_spend_state(dir.path(), &group, false, true)
+            .unwrap()
+            .unwrap();
+        assert!(state.may_have_taken_over);
+        assert!(
+            !key_spend_state(dir.path(), &group, false, false)
+                .unwrap()
+                .unwrap()
+                .may_have_taken_over
+        );
+
+        std::fs::write(&path, b"{}").unwrap();
+        let other = keep_frost_net::key_spend_state_path(dir.path(), &[7u8; 32]);
+        std::fs::write(&other, b"{}").unwrap();
+        let unrelated = dir.path().join("keep.db");
+        std::fs::write(&unrelated, b"x").unwrap();
+        let notes = dir.path().join("key-spend-notes.json");
+        std::fs::write(&notes, b"x").unwrap();
+        assert!(key_spend_state(dir.path(), &group, true, true)
+            .unwrap()
+            .is_none());
+        assert!(!path.exists(), "a standby drops the total it kept");
+        assert!(!other.exists(), "and any other group's");
+        assert!(unrelated.exists());
+        assert!(notes.exists(), "only a group's total is dropped");
+        assert!(key_spend_state(dir.path(), &group, true, true)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn key_spend_change_lookahead_is_a_bounded_number() {
+        let (xpub, group) = group_xpub();
+        let descriptor = format!("tr({xpub}/0/*)");
+        let with = |from: &str, lookahead: &str| {
+            policy_for(
+                &[
+                    ("KEEP_FROST_KEY_SPEND_TO", TO),
+                    ("KEEP_FROST_KEY_SPEND_MAX_SATS", "100000"),
+                    ("KEEP_FROST_KEY_SPEND_MAX_FEE_SATS", "1000"),
+                    ("KEEP_FROST_KEY_SPEND_MAX_DAILY_SATS", "500000"),
+                    ("KEEP_FROST_KEY_SPEND_CHANGE_DESCRIPTOR", &descriptor[..]),
+                    ("KEEP_FROST_KEY_SPEND_CHANGE_FROM", from),
+                    ("KEEP_FROST_KEY_SPEND_CHANGE_LOOKAHEAD", lookahead),
+                ],
+                &group,
+            )
+            .map(|_| ())
+        };
+        assert!(with("1500", "2000").is_ok());
+        assert!(with("", "").is_ok(), "blank is unset");
+        assert!(with("", "many").unwrap_err().contains("whole number"));
+        assert!(with("many", "")
+            .unwrap_err()
+            .contains("CHANGE_FROM must be a whole number"));
+        assert!(with("", "0").unwrap_err().contains("from 1 to"));
+        assert!(with("2147483648", "")
+            .unwrap_err()
+            .contains("below 2147483648"));
     }
 
     #[test]
