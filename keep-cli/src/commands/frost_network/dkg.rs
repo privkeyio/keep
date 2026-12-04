@@ -56,12 +56,12 @@ fn load_group_subkey(keep: &Keep, group: &str) -> Result<(Keys, Zeroizing<[u8; 3
              printed pubkey to the coordinator so it appears in the signed roster (§3)"
         ))
     })?);
-    let sk = nostr_sdk::secp256k1::SecretKey::from_slice(&*secret).map_err(|e| {
+    let sk = nostr_sdk::SecretKey::from_slice(&*secret).map_err(|e| {
         KeepError::CryptoErr(CryptoError::invalid_key(format!(
             "stored per-group subkey is not a valid secp256k1 secret: {e}"
         )))
     })?;
-    Ok((Keys::new(sk.into()), secret))
+    Ok((Keys::new(sk), secret))
 }
 
 /// Quote `s` for a POSIX shell so a printed command can be pasted as is.

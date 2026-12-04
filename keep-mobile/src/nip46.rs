@@ -2617,7 +2617,9 @@ pub(crate) fn grant_scope(
 pub(crate) fn decode_transport_secret(hex_str: &str) -> Option<Zeroizing<[u8; 32]>> {
     let decoded = Zeroizing::new(hex::decode(hex_str).ok()?);
     let bytes: Zeroizing<[u8; 32]> = Zeroizing::new(decoded.as_slice().try_into().ok()?);
-    nostr_sdk::secp256k1::SecretKey::from_slice(bytes.as_slice()).ok()?;
+    nostr_sdk::secp256k1::SecretKey::from_slice(bytes.as_slice())
+        .map(|mut k| k.non_secure_erase())
+        .ok()?;
     Some(bytes)
 }
 

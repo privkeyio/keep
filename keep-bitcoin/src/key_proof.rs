@@ -14,6 +14,7 @@ use bitcoin::{
 };
 use zeroize::Zeroizing;
 
+use crate::address::erase_xpriv;
 use crate::error::{BitcoinError, Result};
 
 const PROOF_DOMAIN: &[u8] = b"keep-key-proof/v1";
@@ -113,20 +114,24 @@ pub fn sign_key_proof(
     let path = DerivationPath::from_str(&format!("m/86'/{coin_type}'/0'/0/0"))
         .map_err(|e| BitcoinError::Signing(format!("derivation path: {e}")))?;
 
-    let child_bytes = Zeroizing::new({
-        let master = Xpriv::new_master(network, signing_secret)
+    let mut child_bytes = Zeroizing::new([0u8; 32]);
+    {
+        let mut master = Xpriv::new_master(network, signing_secret)
             .map_err(|e| BitcoinError::Signing(format!("master key: {e}")))?;
-        let child = master
-            .derive_priv(&secp, &path)
-            .map_err(|e| BitcoinError::Signing(format!("child derivation: {e}")))?;
-        child.private_key.secret_bytes()
-    });
-    let keypair = Keypair::from_seckey_slice(&secp, child_bytes.as_ref())
-        .map_err(|e| BitcoinError::Signing(e.to_string()))?;
+        let derived = master.derive_priv(&secp, &path);
+        erase_xpriv(&mut master);
+        let mut child =
+            derived.map_err(|e| BitcoinError::Signing(format!("child derivation: {e}")))?;
+        child_bytes.copy_from_slice(&child.private_key[..]);
+        erase_xpriv(&mut child);
+    }
 
     let msg = compute_sighash(psbt)?;
     let aux_rand = crate::aux_rand()?;
+    let mut keypair = Keypair::from_seckey_slice(&secp, child_bytes.as_ref())
+        .map_err(|e| BitcoinError::Signing(e.to_string()))?;
     let sig = secp.sign_schnorr_with_aux_rand(&msg, &keypair, &aux_rand);
+    keypair.non_secure_erase();
 
     psbt.inputs[0].tap_key_sig = Some(TaprootSignature {
         signature: sig,

@@ -2420,12 +2420,12 @@ impl KeepMobile {
                     msg: "call frost_dkg_begin for this group before frost_run_dkg".into(),
                 }
             })?;
-            let sk = nostr_sdk::secp256k1::SecretKey::from_slice(&*secret).map_err(|e| {
+            let sk = nostr_sdk::SecretKey::from_slice(&*secret).map_err(|e| {
                 KeepMobileError::FrostError {
                     msg: format!("stored DKG subkey is invalid: {e}"),
                 }
             })?;
-            nostr_sdk::Keys::new(sk.into())
+            nostr_sdk::Keys::new(sk)
         };
 
         // Route through the configured loopback SOCKS proxy when enabled (§7),

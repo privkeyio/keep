@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 PrivKey LLC
 // SPDX-License-Identifier: MIT
-use crate::address::{coin_type, master_xpriv};
+use crate::address::{coin_type, erase_xpriv, master_xpriv};
 use crate::error::{BitcoinError, Result};
 use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint, KeySource};
 use bitcoin::key::TapTweak;
@@ -99,7 +99,7 @@ impl PsbtSigner {
 
         let mut master = master_xpriv(secret, network)?;
         let fingerprint = master.fingerprint(&secp);
-        master.private_key.non_secure_erase();
+        erase_xpriv(&mut master);
 
         let single_key_output = (network == Network::Bitcoin).then(|| {
             x_only_pubkey
@@ -165,11 +165,11 @@ impl PsbtSigner {
         };
         let mut master = master_xpriv(&self.secret, self.network)?;
         let derived = master.derive_priv(&self.secp, path);
-        master.private_key.non_secure_erase();
+        erase_xpriv(&mut master);
         let mut child =
             derived.map_err(|e| BitcoinError::DerivationPath(format!("Derivation failed: {e}")))?;
         let keypair = child.to_keypair(&self.secp);
-        child.private_key.non_secure_erase();
+        erase_xpriv(&mut child);
         Ok(keypair)
     }
 

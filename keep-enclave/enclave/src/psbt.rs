@@ -19,7 +19,7 @@
 //! imported from a keep vault the vault's watch-only wallet does not show them.
 
 use crate::error::{EnclaveError, Result};
-use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint, KeySource, Xpriv};
+use bitcoin::bip32::{ChainCode, ChildNumber, DerivationPath, Fingerprint, KeySource, Xpriv};
 use bitcoin::key::TapTweak;
 use bitcoin::psbt::Psbt;
 use bitcoin::secp256k1::{All, Keypair, Message, Secp256k1};
@@ -90,6 +90,12 @@ fn coin_type(network: Network) -> u32 {
     }
 }
 
+fn erase_xpriv(key: &mut Xpriv) {
+    key.private_key.non_secure_erase();
+    key.chain_code = ChainCode::from([0u8; 32]);
+    std::hint::black_box(key);
+}
+
 impl<'a> PsbtKeys<'a> {
     pub fn new(secret: &'a [u8; 32], network: Network) -> Result<Self> {
         let secp = Secp256k1::new();
@@ -100,7 +106,7 @@ impl<'a> PsbtKeys<'a> {
 
         let mut master = Self::master(secret, network)?;
         let fingerprint = master.fingerprint(&secp);
-        master.private_key.non_secure_erase();
+        erase_xpriv(&mut master);
 
         let single_key_output = (network == Network::Bitcoin).then(|| {
             x_only_pubkey
@@ -163,11 +169,11 @@ impl<'a> PsbtKeys<'a> {
         };
         let mut master = Self::master(self.secret, self.network)?;
         let derived = master.derive_priv(&self.secp, path);
-        master.private_key.non_secure_erase();
+        erase_xpriv(&mut master);
         let mut child =
             derived.map_err(|e| EnclaveError::Signing(format!("Derivation failed: {e}")))?;
         let keypair = child.to_keypair(&self.secp);
-        child.private_key.non_secure_erase();
+        erase_xpriv(&mut child);
         Ok(keypair)
     }
 

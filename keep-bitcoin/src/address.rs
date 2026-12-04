@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 PrivKey LLC
 // SPDX-License-Identifier: MIT
 use crate::error::{BitcoinError, Result};
-use bitcoin::bip32::{DerivationPath, Fingerprint, Xpriv, Xpub};
+use bitcoin::bip32::{ChainCode, DerivationPath, Fingerprint, Xpriv, Xpub};
 use bitcoin::key::Secp256k1;
 use bitcoin::secp256k1::All;
 use bitcoin::{Address, Network, XOnlyPublicKey};
@@ -31,6 +31,12 @@ pub(crate) fn master_xpriv(secret: &[u8; 32], network: Network) -> Result<Xpriv>
         .map_err(|e| BitcoinError::DerivationPath(format!("Failed to create master key: {e}")))
 }
 
+pub(crate) fn erase_xpriv(key: &mut Xpriv) {
+    key.private_key.non_secure_erase();
+    key.chain_code = ChainCode::from([0u8; 32]);
+    std::hint::black_box(key);
+}
+
 pub struct AddressDerivation {
     secret: MlockedBox<32>,
     secp: Secp256k1<All>,
@@ -41,7 +47,8 @@ impl AddressDerivation {
     pub fn new(secret: &[u8; 32], network: Network) -> Result<Self> {
         let secp = Secp256k1::new();
 
-        let _ = bitcoin::secp256k1::SecretKey::from_slice(secret)
+        bitcoin::secp256k1::SecretKey::from_slice(secret)
+            .map(|mut k| k.non_secure_erase())
             .map_err(|e| BitcoinError::InvalidSecretKey(e.to_string()))?;
 
         let mut secret_copy = *secret;
@@ -75,13 +82,16 @@ impl AddressDerivation {
         let path = DerivationPath::from_str(&path_str)
             .map_err(|e| BitcoinError::DerivationPath(format!("Invalid path: {e}")))?;
 
-        let master_xpriv = self.master_xpriv()?;
-        let child_xpriv = master_xpriv
-            .derive_priv(&self.secp, &path)
-            .map_err(|e| BitcoinError::DerivationPath(format!("Derivation failed: {e}")))?;
+        let mut master_xpriv = self.master_xpriv()?;
+        let derived = master_xpriv.derive_priv(&self.secp, &path);
+        erase_xpriv(&mut master_xpriv);
+        let mut child_xpriv =
+            derived.map_err(|e| BitcoinError::DerivationPath(format!("Derivation failed: {e}")))?;
 
-        let child_keypair = child_xpriv.to_keypair(&self.secp);
+        let mut child_keypair = child_xpriv.to_keypair(&self.secp);
+        erase_xpriv(&mut child_xpriv);
         let (x_only_pk, _parity) = child_keypair.x_only_public_key();
+        child_keypair.non_secure_erase();
 
         let address = Address::p2tr(&self.secp, x_only_pk, None, self.network);
 
@@ -106,7 +116,10 @@ impl AddressDerivation {
     }
 
     pub fn master_fingerprint(&self) -> Result<Fingerprint> {
-        Ok(self.master_xpriv()?.fingerprint(&self.secp))
+        let mut master_xpriv = self.master_xpriv()?;
+        let fingerprint = master_xpriv.fingerprint(&self.secp);
+        erase_xpriv(&mut master_xpriv);
+        Ok(fingerprint)
     }
 
     pub fn account_xpub(&self, account: u32) -> Result<Xpub> {
@@ -116,12 +129,15 @@ impl AddressDerivation {
         let path = DerivationPath::from_str(&path_str)
             .map_err(|e| BitcoinError::DerivationPath(format!("Invalid path: {e}")))?;
 
-        let master_xpriv = self.master_xpriv()?;
-        let account_xpriv = master_xpriv
-            .derive_priv(&self.secp, &path)
-            .map_err(|e| BitcoinError::DerivationPath(format!("Derivation failed: {e}")))?;
+        let mut master_xpriv = self.master_xpriv()?;
+        let derived = master_xpriv.derive_priv(&self.secp, &path);
+        erase_xpriv(&mut master_xpriv);
+        let mut account_xpriv =
+            derived.map_err(|e| BitcoinError::DerivationPath(format!("Derivation failed: {e}")))?;
 
-        Ok(Xpub::from_priv(&self.secp, &account_xpriv))
+        let xpub = Xpub::from_priv(&self.secp, &account_xpriv);
+        erase_xpriv(&mut account_xpriv);
+        Ok(xpub)
     }
 
     pub fn network(&self) -> Network {

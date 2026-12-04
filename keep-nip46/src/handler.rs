@@ -1064,7 +1064,7 @@ impl SignerHandler {
         self.check_kill_switch()?;
         let secret = self.primary_secret_key().await?;
         let ss = keep_core::crypto::nip44::shared_secret(
-            &secret.to_secret_bytes(),
+            &Zeroizing::new(secret.to_secret_bytes()),
             &recipient.to_bytes(),
         )
         .map_err(|e| CryptoError::encryption(format!("NIP-44 v3 ECDH: {e}")))?;
@@ -1093,9 +1093,11 @@ impl SignerHandler {
             .await?;
         self.check_kill_switch()?;
         let secret = self.primary_secret_key().await?;
-        let ss =
-            keep_core::crypto::nip44::shared_secret(&secret.to_secret_bytes(), &sender.to_bytes())
-                .map_err(|e| CryptoError::decryption(format!("NIP-44 v3 ECDH: {e}")))?;
+        let ss = keep_core::crypto::nip44::shared_secret(
+            &Zeroizing::new(secret.to_secret_bytes()),
+            &sender.to_bytes(),
+        )
+        .map_err(|e| CryptoError::decryption(format!("NIP-44 v3 ECDH: {e}")))?;
         let payload = ::base64::engine::general_purpose::STANDARD
             .decode(ciphertext_b64)
             .map_err(|_| CryptoError::decryption("NIP-44 v3: invalid base64".to_string()))?;
