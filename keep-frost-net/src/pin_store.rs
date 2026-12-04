@@ -38,6 +38,9 @@ pub enum ProbeSkip {
     Refused { relay: String, error: String },
     /// The relay presented a certificate that does not match its pin.
     PinMismatch { relay: String, hostname: String },
+    /// Strict pinning is on and the relay's host has no pin, so it was not
+    /// dialed. Only an operator trusting a key for the host makes it usable.
+    Unpinned { relay: String, hostname: String },
 }
 
 impl ProbeSkip {
@@ -45,7 +48,8 @@ impl ProbeSkip {
         match self {
             Self::Unreachable { relay, .. }
             | Self::Refused { relay, .. }
-            | Self::PinMismatch { relay, .. } => relay,
+            | Self::PinMismatch { relay, .. }
+            | Self::Unpinned { relay, .. } => relay,
         }
     }
 
@@ -63,6 +67,9 @@ impl std::fmt::Display for ProbeSkip {
             Self::Refused { relay, error } => write!(f, "{relay} refused: {error}"),
             Self::PinMismatch { relay, .. } => {
                 write!(f, "{relay} certificate does not match its pin")
+            }
+            Self::Unpinned { relay, hostname } => {
+                write!(f, "{relay} has no pin for {hostname} under strict pinning")
             }
         }
     }
@@ -225,6 +232,7 @@ impl RelayPinStore {
     /// The first relay that fails stops the probe.
     pub async fn probe(&self, relays: &[String], proxy: Option<SocketAddr>) -> Result<()> {
         self.check_relays(relays)?;
+        self.check_pinned(relays)?;
         for relay in relays.iter().filter(|r| r.starts_with("wss://")) {
             let snapshot = self.lock()?.clone();
             let (hash, learned) =
@@ -244,10 +252,12 @@ impl RelayPinStore {
     /// stop because one relay is down. Relays are probed concurrently, each
     /// within [`TOLERANT_PROBE_BUDGET`]. A relay that cannot be reached, or
     /// whose TLS handshake is refused, is skipped, and the live pinned
-    /// handshake still enforces its pin when it connects later. A relay whose certificate does not match its pin is
-    /// returned so the caller can refuse it. Still fatal are a URL the probe
-    /// refuses, a cleartext or unpinned relay under strict pinning, a pin
-    /// store that cannot be saved, and every relay failing. A cleartext relay,
+    /// handshake still enforces its pin when it connects later. A relay whose
+    /// certificate does not match its pin is returned so the caller can
+    /// refuse it. Under strict pinning a relay with
+    /// no pin is skipped without being dialed. Still fatal are a URL the probe
+    /// refuses, a cleartext relay under strict pinning, a pin store that
+    /// cannot be saved, and every relay failing. A cleartext relay,
     /// allowed only while strict pinning is off, is not probed and counts as
     /// usable.
     pub async fn probe_tolerant(
@@ -320,7 +330,7 @@ impl RelayPinStore {
                     ProbeSkip::Unreachable { relay, .. } | ProbeSkip::Refused { relay, .. } => {
                         Some(relay)
                     }
-                    ProbeSkip::PinMismatch { .. } => None,
+                    ProbeSkip::PinMismatch { .. } | ProbeSkip::Unpinned { .. } => None,
                 })
                 .collect();
         }
@@ -355,8 +365,13 @@ impl RelayPinStore {
         self.check_relays(relays)?;
         let snapshot = self.lock()?.clone();
         let mut probes = tokio::task::JoinSet::new();
+        let mut verdicts = Vec::new();
         for (i, relay) in relays.iter().enumerate() {
             if relay.starts_with("wss://") {
+                if let Some(hostname) = self.unpinned_host(&snapshot, relay)? {
+                    verdicts.push((i, Err(FrostNetError::CertificatePinMissing { hostname })));
+                    continue;
+                }
                 let probe = verify(relay.clone(), snapshot.clone());
                 probes.spawn(async move {
                     let verdict = tokio::time::timeout(TOLERANT_PROBE_BUDGET, probe)
@@ -368,7 +383,6 @@ impl RelayPinStore {
                 });
             }
         }
-        let mut verdicts = Vec::new();
         while let Some(joined) = probes.join_next().await {
             verdicts.push(
                 joined.map_err(|e| {
@@ -396,6 +410,13 @@ impl RelayPinStore {
                 Err(FrostNetError::CertificatePinMismatch { hostname, .. }) => {
                     tracing::error!(relay = %relay, hostname = %hostname, "relay certificate does not match its pin, refusing the relay");
                     skipped.push(ProbeSkip::PinMismatch {
+                        relay: relay.clone(),
+                        hostname,
+                    });
+                }
+                Err(FrostNetError::CertificatePinMissing { hostname }) => {
+                    tracing::error!(relay = %relay, hostname = %hostname, "strict pinning and the relay has no pin, skipping it");
+                    skipped.push(ProbeSkip::Unpinned {
                         relay: relay.clone(),
                         hostname,
                     });
@@ -435,23 +456,29 @@ impl RelayPinStore {
                 )));
             }
         }
-        // Checked before dialing so strict pinning refuses an unpinned relay
-        // even when it cannot be reached. Keyed the way
-        // `verify_relay_certificate` keys pins.
-        if self.require_pinned {
-            for relay in relays {
-                let hostname = url::Url::parse(relay)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_string))
-                    .ok_or_else(|| {
-                        FrostNetError::Transport(format!("Rejected relay URL {relay}: no host"))
-                    })?;
-                if !self.lock()?.is_pinned(&hostname) {
-                    return Err(FrostNetError::CertificatePinMissing { hostname });
-                }
+        Ok(())
+    }
+
+    // Checked before dialing so strict pinning refuses an unpinned relay
+    // even when it cannot be reached.
+    fn check_pinned(&self, relays: &[String]) -> Result<()> {
+        let pins = self.lock()?;
+        for relay in relays {
+            if let Some(hostname) = self.unpinned_host(&pins, relay)? {
+                return Err(FrostNetError::CertificatePinMissing { hostname });
             }
         }
         Ok(())
+    }
+
+    /// The pin host of `relay` when strict pinning is on and `pins` has no
+    /// pin for it. Only for a relay `check_relays` accepted.
+    fn unpinned_host(&self, pins: &CertificatePinSet, relay: &str) -> Result<Option<String>> {
+        if !self.require_pinned {
+            return Ok(None);
+        }
+        let host = wss_pin_host(relay)?;
+        Ok((!pins.is_pinned(&host)).then_some(host))
     }
 
     /// Save a first-use pin. Returns the hostname when another probe of the
@@ -748,7 +775,6 @@ mod tests {
                 actual: "bb".into(),
             }),
             "slow.example.com" => Err(FrostNetError::Timeout(format!("TLS handshake with {host}"))),
-            "strict.example.com" => Err(FrostNetError::CertificatePinMissing { hostname: host }),
             "expired.example.com" => Err(FrostNetError::Transport(format!(
                 "TLS handshake with {host}: invalid peer certificate: Expired"
             ))),
@@ -928,16 +954,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn strict_pinning_still_refuses_an_unpinned_relay() {
+    async fn strict_pinning_refuses_a_set_with_no_pinned_relay() {
         let dir = dir();
         let store = RelayPinStore::open(dir.path(), true).unwrap();
         let relays = vec![
             "wss://good.example.com".to_string(),
             "wss://strict.example.com".to_string(),
         ];
-        let err = store.probe_tolerant_with(&relays, fake).await.unwrap_err();
+        let skipped = store.probe_each(&relays, &fake).await.unwrap();
         assert!(
-            matches!(err, FrostNetError::CertificatePinMissing { .. }),
+            skipped
+                .iter()
+                .all(|s| matches!(s, ProbeSkip::Unpinned { .. }) && !s.is_transient()),
+            "{skipped:?}"
+        );
+        assert_eq!(skipped.len(), 2);
+        let err = store.probe_tolerant_with(&relays, fake).await.unwrap_err();
+        assert!(err.to_string().contains("no relay passed"), "{err}");
+        assert!(err.to_string().contains("has no pin"), "{err}");
+        assert!(!dir.path().join(FILE_NAME).exists());
+    }
+
+    #[tokio::test]
+    async fn the_strict_probe_still_refuses_an_unpinned_relay() {
+        let dir = dir();
+        let store = pinned_store(dir.path(), &["good.example.com"], true);
+        let err = store
+            .probe(
+                &[
+                    "wss://good.example.com".to_string(),
+                    "wss://relay.keep-probe-test.invalid".to_string(),
+                ],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, FrostNetError::CertificatePinMissing { hostname } if hostname == "relay.keep-probe-test.invalid"),
             "{err}"
         );
     }
@@ -952,28 +1005,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn strict_pinning_refuses_an_unreachable_unpinned_relay_before_dialing() {
+    async fn strict_pinning_skips_an_unpinned_relay_without_dialing_it() {
+        let dir = dir();
+        let store = pinned_store(dir.path(), &["good.example.com"], true);
+        let dialed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = dialed.clone();
+        let skipped = store
+            .probe_tolerant_with(
+                &[
+                    "wss://down.example.com".to_string(),
+                    "wss://good.example.com".to_string(),
+                ],
+                move |relay: String, pins: CertificatePinSet| {
+                    seen.lock().unwrap().push(relay.clone());
+                    fake(relay, pins)
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            skipped,
+            vec![ProbeSkip::Unpinned {
+                relay: "wss://down.example.com".into(),
+                hostname: "down.example.com".into(),
+            }]
+        );
+        assert!(!skipped[0].is_transient());
+        assert_eq!(
+            *dialed.lock().unwrap(),
+            vec!["wss://good.example.com".to_string()]
+        );
+        assert!(!store.is_pinned("down.example.com").unwrap());
+    }
+
+    #[tokio::test]
+    async fn strict_pinning_skips_a_pinned_relay_presenting_another_key() {
+        let dir = dir();
+        let store = pinned_store(dir.path(), &["good.example.com", "bad.example.com"], true);
+        let skipped = store
+            .probe_tolerant_with(
+                &[
+                    "wss://bad.example.com".to_string(),
+                    "wss://good.example.com".to_string(),
+                ],
+                fake,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            skipped,
+            vec![ProbeSkip::PinMismatch {
+                relay: "wss://bad.example.com".into(),
+                hostname: "bad.example.com".into(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_retry_drops_an_unpinned_relay() {
         let dir = dir();
         let store = pinned_store(dir.path(), &["good.example.com"], true);
         let dialed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = dialed.clone();
-        let err = store
-            .probe_tolerant_with(
-                &[
-                    "wss://good.example.com".to_string(),
-                    "wss://down.example.com".to_string(),
-                ],
+        store
+            .pin_when_reachable_with(
+                vec!["wss://down.example.com".into()],
+                std::time::Duration::from_millis(1),
                 move |relay: String, pins: CertificatePinSet| {
                     seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     fake(relay, pins)
                 },
             )
             .await
-            .unwrap_err();
-        assert!(
-            matches!(&err, FrostNetError::CertificatePinMissing { hostname } if hostname == "down.example.com"),
-            "{err}"
-        );
+            .unwrap();
         assert_eq!(dialed.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
