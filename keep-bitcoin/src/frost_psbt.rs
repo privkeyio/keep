@@ -20,6 +20,7 @@ use keep_core::frost::taproot::{self, TaprootTweak};
 use miniscript::descriptor::{Descriptor, DescriptorPublicKey};
 use std::collections::BTreeMap;
 use std::str::FromStr;
+use zeroize::Zeroizing;
 
 type TapKeyOrigins =
     BTreeMap<bitcoin::XOnlyPublicKey, (Vec<bitcoin::taproot::TapLeafHash>, KeySource)>;
@@ -101,6 +102,33 @@ pub fn bip86_wallet_chaincode(
         .then_some(chaincode)
 }
 
+/// The chaincodes of `group`'s wallet chains over its stored descriptor
+/// `versions`: the chaincode of each BIP-86 version, on whatever network it is
+/// stored for (a chaincode and the outputs under it do not depend on the
+/// network), or the legacy chaincode while no version is BIP-86. Versions of
+/// other groups are ignored, and a version whose network does not parse is an
+/// error rather than skipped, so it cannot imply the legacy chain.
+pub fn group_wallet_chaincodes(
+    group: &[u8; 32],
+    versions: &[keep_core::wallet::WalletDescriptor],
+) -> Result<Zeroizing<Vec<[u8; 32]>>> {
+    let mut chaincodes = Zeroizing::new(Vec::new());
+    for d in versions.iter().filter(|d| &d.group_pubkey == group) {
+        let network = crate::parse_network(&d.network)?;
+        if let Some(chaincode) =
+            bip86_wallet_chaincode(group, &d.external_descriptor, network).map(Zeroizing::new)
+        {
+            if !chaincodes.contains(&*chaincode) {
+                chaincodes.push(*chaincode);
+            }
+        }
+    }
+    if chaincodes.is_empty() {
+        chaincodes.push(keep_core::frost_bip32::legacy_chaincode(group));
+    }
+    Ok(chaincodes)
+}
+
 /// A FROST group's taproot wallet. It spends the group's BIP-86 outputs (one per
 /// path below the group key) on each chaincode it holds, and the outputs of every
 /// stored descriptor version, but recognizes change only for the latest version:
@@ -162,6 +190,20 @@ impl FrostWallet {
     /// another chaincode adds that chain.
     pub fn add_older(&mut self, external_descriptor: &str) -> Result<()> {
         self.add(external_descriptor, false)
+    }
+
+    /// Also spend the group's BIP-86 outputs under `chaincode`, a chain one of
+    /// its versions stored for another network is on.
+    pub fn add_chain(&mut self, chaincode: [u8; 32]) -> Result<()> {
+        if !self.chains.contains(&chaincode) {
+            if self.chains.len() >= MAX_WALLET_ORIGINS {
+                return Err(BitcoinError::Descriptor(format!(
+                    "the group's descriptors name more than {MAX_WALLET_ORIGINS} chaincodes"
+                )));
+            }
+            self.chains.push(chaincode);
+        }
+        Ok(())
     }
 
     fn add(&mut self, external_descriptor: &str, latest: bool) -> Result<()> {
@@ -522,6 +564,7 @@ mod tests {
     use keep_core::frost::taproot::sign_key_path_spend_with_local_shares;
     use keep_core::frost::{SharePackage, ThresholdConfig, TrustedDealer};
     use keep_core::frost_bip32::legacy_chaincode;
+    use keep_core::wallet::WalletDescriptor;
 
     const NET: Network = Network::Regtest;
 
@@ -1345,6 +1388,64 @@ mod tests {
         assert!(wallet
             .add_older(&bip86_descriptor(&group, &[0xee; 32]))
             .is_err());
+    }
+
+    fn stored(group: &[u8; 32], external: String, network: &str, version: u32) -> WalletDescriptor {
+        WalletDescriptor {
+            group_pubkey: *group,
+            external_descriptor: external,
+            internal_descriptor: String::new(),
+            network: network.into(),
+            created_at: 0,
+            device_registrations: Vec::new(),
+            policy_hash: [0; 32],
+            version,
+            previous_descriptor_hash: None,
+            policy: None,
+        }
+    }
+
+    /// The chains a co-signer knows follow the rule the group's wallet is built
+    /// with: each stored BIP-86 version's on the latest network, and the legacy
+    /// chain only while none is stored.
+    #[test]
+    fn group_wallet_chaincodes_follow_the_stored_versions() {
+        let (_, group) = new_group();
+        let (_, other) = new_group();
+        let legacy = legacy_chaincode(&group);
+        let chains = |versions: &[WalletDescriptor]| {
+            group_wallet_chaincodes(&group, versions).unwrap().to_vec()
+        };
+        let other_bip86 = bip86_descriptor(&group, &OTHER_CHAINCODE);
+        assert_eq!(chains(&[]), vec![legacy]);
+        let recovery = stored(&group, recovery_descriptor(&group, 21), "regtest", 1);
+        assert_eq!(chains(std::slice::from_ref(&recovery)), vec![legacy]);
+        let moved = [
+            recovery.clone(),
+            stored(&group, other_bip86.clone(), "regtest", 2),
+            stored(&other, bip86_descriptor(&other, &[9; 32]), "regtest", 3),
+        ];
+        assert_eq!(chains(&moved), vec![OTHER_CHAINCODE]);
+        let both = [
+            stored(&group, bip86_descriptor(&group, &legacy), "regtest", 1),
+            stored(&group, other_bip86.clone(), "regtest", 2),
+        ];
+        assert_eq!(chains(&both), vec![legacy, OTHER_CHAINCODE]);
+        // A chain stays known whatever network the latest version is for, and
+        // a version on another network is on its own chain too.
+        let signet = DescriptorExport::from_frost_wallet(&group, &[9; 32], None, Network::Signet)
+            .unwrap()
+            .external_descriptor()
+            .to_string();
+        let across_networks = [
+            stored(&group, other_bip86.clone(), "regtest", 1),
+            stored(&group, recovery_descriptor(&group, 21), "signet", 2),
+            stored(&group, signet, "signet", 3),
+        ];
+        assert_eq!(chains(&across_networks), vec![OTHER_CHAINCODE, [9; 32]]);
+        assert!(
+            group_wallet_chaincodes(&group, &[stored(&group, other_bip86, "nowhere", 1)]).is_err()
+        );
     }
 
     #[test]
