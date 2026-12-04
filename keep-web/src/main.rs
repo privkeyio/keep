@@ -487,32 +487,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match keep.frost_get_share(&group_pubkey) {
             Ok(share) => {
                 active_identifier = Some(share.metadata.identifier);
-                let (key_spend, key_spend_window) =
-                    key_spend_policy(|k| std::env::var(k).ok(), &group_pubkey)?;
-                let (key_spend, key_spend_window) =
-                    active_only(standby, key_spend, key_spend_window);
+                let policy = key_spend_policy(|k| std::env::var(k).ok(), &group_pubkey);
                 let bunker_secret = state::load_or_create_bunker_secret(&vault_path)?;
                 let transport_key = state::load_or_create_transport_key(&vault_path)?;
-                let started = match pin_store.clone() {
-                    Ok(pin_store) => bunker::spawn_network_frost(
-                        bunker::NetworkConfig {
-                            share,
-                            group_pubkey,
-                            group_npub: group_npub.clone(),
-                            frost_relays,
-                            bunker_relays,
-                            enabled: signing_enabled.clone(),
-                            bunker_secret,
-                            transport_key,
-                            learned_verifying_shares: learned_tx,
-                            pin_store,
-                            key_spend,
-                            key_spend_window,
-                        },
-                        events.clone(),
-                        approvals.clone(),
-                    ),
-                    Err(e) => Err(bunker::StartupError::Failed(e)),
+                // A rejected spending policy is a completed failure like a
+                // rejected pin: restarting cannot fix it, so it leaves the
+                // admin UI up to say why while nothing signs.
+                let started = match (policy, pin_store.clone()) {
+                    (Err(policy), Err(pins)) => {
+                        Err(bunker::StartupError::Failed(format!("{policy}; {pins}")))
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(bunker::StartupError::Failed(e)),
+                    (Ok((key_spend, key_spend_window)), Ok(pin_store)) => {
+                        let (key_spend, key_spend_window) =
+                            active_only(standby, key_spend, key_spend_window);
+                        bunker::spawn_network_frost(
+                            bunker::NetworkConfig {
+                                share,
+                                group_pubkey,
+                                group_npub: group_npub.clone(),
+                                frost_relays,
+                                bunker_relays,
+                                enabled: signing_enabled.clone(),
+                                bunker_secret,
+                                transport_key,
+                                learned_verifying_shares: learned_tx,
+                                pin_store,
+                                key_spend,
+                                key_spend_window,
+                            },
+                            events.clone(),
+                            approvals.clone(),
+                        )
+                    }
                 };
                 match started {
                     Ok(handle) => {

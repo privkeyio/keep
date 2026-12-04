@@ -54,6 +54,11 @@ the given file path instead (use this for secrets).
 | `KEEP_ALLOW_SINGLE_KEY` | `false` | Allow serving a non-threshold single key |
 | `KEEP_SINGLE_KEY_ACK` | (none) | Must be `i-understand` to actually enable single-key serving |
 
+A `KEEP_FROST_KEY_SPEND_*` policy keep-web refuses, for example a partial set, a
+zero cap or an address or descriptor it cannot use, does not stop the server:
+the admin UI stays up and shows the reason, and nothing signs. Fix the settings
+and restart keep-web to start the co-signer.
+
 With the two default relays, a relay refused at startup (for example a
 certificate pin mismatch after its key rotates) leaves the co-signer running on
 the other, as long as the other is reachable and, under
