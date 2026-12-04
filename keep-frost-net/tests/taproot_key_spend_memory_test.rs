@@ -153,7 +153,13 @@ async fn spend_of(
 async fn a_bip86_output_at_a_path_is_spent_on_the_key_path() {
     let g = group().await;
     let path = [0u32, 3];
-    let child = derive_child(&g.group_pubkey, &path).unwrap().child_pubkey;
+    let child = derive_child(
+        &g.group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&g.group_pubkey),
+        &path,
+    )
+    .unwrap()
+    .child_pubkey;
     let spent = TaprootTweak::default().script_pubkey(&child).unwrap();
 
     for sighash_type in [0x00, 0x01] {
@@ -196,7 +202,13 @@ async fn a_recovery_tree_output_is_spent_on_the_key_path() {
 async fn co_signers_refuse_key_path_spends_unless_they_opt_in() {
     let g = group_with(keep_frost_net::KeySpendPolicy::default()).await;
     let path = [0u32, 3];
-    let child = derive_child(&g.group_pubkey, &path).unwrap().child_pubkey;
+    let child = derive_child(
+        &g.group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&g.group_pubkey),
+        &path,
+    )
+    .unwrap()
+    .child_pubkey;
     let spent = TaprootTweak::default().script_pubkey(&child).unwrap();
     let (_, result) = spend(&g, &spent, 0x00, &path, Default::default()).await;
     // A peer's refusal makes the requester fail over rather than stop; the
@@ -246,7 +258,13 @@ async fn co_signers_enforce_the_destination_and_the_cap_on_a_key_path_spend() {
     ];
     for (policy, case) in cases {
         let g = group_with(policy).await;
-        let child = derive_child(&g.group_pubkey, &path).unwrap().child_pubkey;
+        let child = derive_child(
+            &g.group_pubkey,
+            &keep_core::frost_bip32::legacy_chaincode(&g.group_pubkey),
+            &path,
+        )
+        .unwrap()
+        .child_pubkey;
         let spent = TaprootTweak::default().script_pubkey(&child).unwrap();
         let (_, result) = spend(&g, &spent, 0x00, &path, Default::default()).await;
         let e = result.expect_err(case);
@@ -286,7 +304,13 @@ async fn the_window_bounds_each_co_signer_and_a_requester_can_use_both() {
     )
     .await;
     let path = [0u32, 3];
-    let child = derive_child(&g.group_pubkey, &path).unwrap().child_pubkey;
+    let child = derive_child(
+        &g.group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&g.group_pubkey),
+        &path,
+    )
+    .unwrap()
+    .child_pubkey;
     let spent = TaprootTweak::default().script_pubkey(&child).unwrap();
 
     // A different funding output each time, so each request is a distinct
@@ -318,8 +342,20 @@ async fn the_window_bounds_each_co_signer_and_a_requester_can_use_both() {
 async fn the_requester_refuses_what_its_co_signers_would() {
     let g = group().await;
     let path = [0u32, 3];
-    let child = derive_child(&g.group_pubkey, &path).unwrap().child_pubkey;
-    let other = derive_child(&g.group_pubkey, &[0, 4]).unwrap().child_pubkey;
+    let child = derive_child(
+        &g.group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&g.group_pubkey),
+        &path,
+    )
+    .unwrap()
+    .child_pubkey;
+    let other = derive_child(
+        &g.group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&g.group_pubkey),
+        &[0, 4],
+    )
+    .unwrap()
+    .child_pubkey;
     let ours = TaprootTweak::default().script_pubkey(&child).unwrap();
 
     let cases = [

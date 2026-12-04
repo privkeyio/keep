@@ -19,8 +19,9 @@ pub fn frost_wallet_psbt(group: &[u8; 32], coin: u32, paths: &[[u32; 2]]) -> bit
 
     let fp =
         Fingerprint::from_str(&keep_bitcoin::DescriptorExport::pubkey_fingerprint(group)).unwrap();
+    let chaincode = keep_core::frost_bip32::legacy_chaincode(group);
     let child = |path: [u32; 2]| {
-        let internal = internal_key(group, &path).unwrap();
+        let internal = internal_key(group, &chaincode, &path).unwrap();
         let origin = (
             bitcoin::XOnlyPublicKey::from_slice(&internal).unwrap(),
             (

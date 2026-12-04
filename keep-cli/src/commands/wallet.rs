@@ -138,8 +138,13 @@ pub(crate) fn sign_group_psbt(
     let version_error = |version: u32, e: keep_bitcoin::BitcoinError| {
         KeepError::Runtime(format!("stored wallet descriptor version {version}: {e}"))
     };
-    let mut wallet = FrostWallet::new(group_pubkey, &latest.external_descriptor, network)
-        .map_err(|e| version_error(latest.version, e))?;
+    let mut wallet = FrostWallet::new(
+        group_pubkey,
+        keep_core::frost_bip32::legacy_chaincode(&group_pubkey),
+        &latest.external_descriptor,
+        network,
+    )
+    .map_err(|e| version_error(latest.version, e))?;
     for older in keep
         .list_wallet_descriptor_versions(&group_pubkey)?
         .into_iter()
@@ -169,12 +174,14 @@ pub(crate) fn sign_group_psbt(
     let sighashes =
         frost_psbt::sighashes(&psbt, &spends).map_err(|e| KeepError::Runtime(e.to_string()))?;
     let txid = psbt.unsigned_tx.compute_txid();
+    let chaincode = wallet.chaincode();
     let requests: Vec<KeyPathSpendRequest> = spends
         .iter()
         .zip(&sighashes)
         .map(|(s, sighash)| KeyPathSpendRequest {
             sighash: *sighash,
             path: s.path.clone(),
+            chaincode,
             tweak: s.tweak,
             script_pubkey: s.script_pubkey.clone(),
             context: format!("key-path spend of txid {txid} input {}", s.input),
@@ -363,8 +370,13 @@ pub fn cmd_wallet_descriptor(
     let group_pubkey = parse_group_hex(group_hex)?;
     let net = crate::commands::bitcoin::parse_network(network)?;
 
-    let export = keep_bitcoin::DescriptorExport::from_frost_wallet(&group_pubkey, None, net)
-        .map_err(|e| KeepError::Runtime(e.to_string()))?;
+    let export = keep_bitcoin::DescriptorExport::from_frost_wallet(
+        &group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&group_pubkey),
+        None,
+        net,
+    )
+    .map_err(|e| KeepError::Runtime(e.to_string()))?;
 
     let internal = export
         .internal_descriptor()

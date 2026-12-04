@@ -188,9 +188,13 @@ async fn descriptor_coordination_completes_over_memory_transport() {
         network: Network::Signet,
     };
 
-    let export =
-        DescriptorExport::from_frost_wallet(&group_pubkey, Some(&recovery_config), Network::Signet)
-            .expect("descriptor export failed");
+    let export = DescriptorExport::from_frost_wallet(
+        &group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&group_pubkey),
+        Some(&recovery_config),
+        Network::Signet,
+    )
+    .expect("descriptor export failed");
     let external_desc = export.external_descriptor().to_string();
     let internal_desc = export
         .internal_descriptor()
