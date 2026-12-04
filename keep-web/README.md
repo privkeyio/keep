@@ -60,12 +60,17 @@ the other, as long as the other is reachable and, under
 `KEEP_STRICT_CERT_PINNING`, already pinned. Under strict pinning a relay with no
 pin is skipped until you trust its key through the relay-pin routes below; if
 no relay in a set is left, the co-signer does not start. FROST coordination
-still needs a relay that carries kind-24242 events, and `bucket.coracle.social`
-is the one known to. Every configured relay sees this node's FROST and NIP-46
-event metadata (the group npub tag and timing; contents are encrypted). To keep
-that to one operator, set `KEEP_BUNKER_RELAY` to a single relay (it takes
-precedence over `KEEP_RELAY`, and the Debian env file sets it), and
-`KEEP_FROST_RELAY` too if you set it.
+needs a relay that carries kind-24242 events; both default relays delivered a
+burst of them over a single connection when checked in December 2026. After one
+is refused, this node can still sign only with peers that also use the other:
+keep's desktop and mobile apps default to `bucket.coracle.social` alone, so add
+`wss://nos.lol` to their relays, and the CLI uses one relay per command, so pass
+it `--relay wss://nos.lol`. Every configured relay sees this node's FROST and
+NIP-46 traffic: the group npub tag and timing of every event, and the plaintext
+presence announcements (share index, verifying share, share name and proofs);
+signing and NIP-46 payloads are encrypted. To keep that to one operator, set
+`KEEP_BUNKER_RELAY` to a single relay (it takes precedence over `KEEP_RELAY`,
+and the Debian env file sets it), and `KEEP_FROST_RELAY` too if you set it.
 
 ## Authentication
 
