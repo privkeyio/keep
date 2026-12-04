@@ -148,6 +148,12 @@ pub enum KeepMobileError {
     /// which may pass. `reset_unreadable_legacy_marks` replaces them.
     #[error("The bunker changes from before accounts cannot be read")]
     BunkerLegacyMarksUnreadable,
+
+    /// The record of the bunker revokes still owed is stored but will not
+    /// load or parse, which may pass. `reset_unreadable_bunker_revokes`
+    /// replaces it.
+    #[error("The bunker revokes still owed cannot be read")]
+    BunkerRevokesUnreadable,
 }
 
 impl From<keep_frost_net::FrostNetError> for KeepMobileError {
@@ -241,6 +247,10 @@ mod tests {
         assert_eq!(
             KeepMobileError::BunkerLegacyMarksUnreadable.to_string(),
             "The bunker changes from before accounts cannot be read"
+        );
+        assert_eq!(
+            KeepMobileError::BunkerRevokesUnreadable.to_string(),
+            "The bunker revokes still owed cannot be read"
         );
     }
 }

@@ -673,6 +673,9 @@ const BUNKER_OLD_RECORD_DISOWNED_KEY: &str = "__keep_bunker_old_record_disowned_
 /// The marks from before per-account state `adopt_legacy_bunker_marks` has
 /// still to apply, and the accounts still to apply them to.
 const BUNKER_LEGACY_MARKS_KEY: &str = "__keep_bunker_legacy_marks_pending_v1";
+/// The clients each account's revokes asked to cut off that may not be cut
+/// off yet, which every start of that account applies before it serves.
+const BUNKER_REVOKE_PENDING_KEY: &str = "__keep_bunker_revoke_pending_v1";
 const KILL_SWITCH_STORAGE_KEY: &str = "__keep_kill_switch_v1";
 /// Non-sensitive pending-DKG marker (name/group/protection). Under the `__keep_`
 /// metadata namespace so it reads without a vault unlock.
@@ -1134,6 +1137,10 @@ pub struct KeepMobile {
     /// known to be none, so later accesses skip the read. Written under
     /// `bunker_config_lock`.
     bunker_erase_pending_none: std::sync::atomic::AtomicBool,
+    /// What the revoke record cannot hold for this process, and what tells a
+    /// start whether a revoke landed after it read the record. Taken under
+    /// `bunker_config_lock`, and nothing is taken under it.
+    pub(crate) revoke_retries: std::sync::Mutex<nip46::RevokeRetries>,
     /// Serializes load-modify-store of the relay config (relays + bunker
     /// permission grants) so a relay edit and an engine grant/revoke write do
     /// not clobber each other's section.
@@ -1579,6 +1586,7 @@ impl KeepMobile {
             bunker_config_lock: Arc::new(std::sync::Mutex::new(())),
             bunker_config_migrated: std::sync::atomic::AtomicBool::new(false),
             bunker_erase_pending_none: std::sync::atomic::AtomicBool::new(false),
+            revoke_retries: std::sync::Mutex::new(nip46::RevokeRetries::default()),
             relay_config_lock: Arc::new(std::sync::Mutex::new(())),
             proxy_config_lock: std::sync::Mutex::new(()),
             cert_pin_lock: Arc::new(std::sync::Mutex::new(())),
@@ -6839,6 +6847,11 @@ impl KeepMobile {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(listed_under, _), _| *listed_under != group);
+        // Only once the keys and clients they would revoke are gone, so a
+        // delete that fails leaves them owed.
+        if deleted.is_ok() {
+            self.drop_owed_revokes_locked(&group);
+        }
         result.and(deleted).and(cleared)?;
         // Last, and only once the rest is erased: while an erase that failed
         // is not marked anywhere, the owner key is what still names it.

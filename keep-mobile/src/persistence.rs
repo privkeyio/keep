@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 PrivKey LLC
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -1466,6 +1466,83 @@ pub(crate) fn persist_group_set(
         msg: format!("failed to serialize group list: {e}"),
     })?;
     storage.store_share_by_key(key.into(), data, storage_metadata("group_list"))
+}
+
+/// The clients a revoke asked to cut off that may not be cut off yet, either
+/// some as lowercase hex or every client.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RevokeTargets {
+    All,
+    Clients(BTreeSet<String>),
+}
+
+impl RevokeTargets {
+    /// Adds `other`, so a pending revoke of every client stays one.
+    pub(crate) fn add(&mut self, other: &RevokeTargets) {
+        match (&mut *self, other) {
+            (Self::All, _) => {}
+            (_, Self::All) => *self = Self::All,
+            (Self::Clients(clients), Self::Clients(more)) => clients.extend(more.iter().cloned()),
+        }
+    }
+
+    /// Takes out what a finished revoke of `done` covered, and whether
+    /// anything is left.
+    pub(crate) fn remove(&mut self, done: &RevokeTargets) -> bool {
+        match (&mut *self, done) {
+            (_, Self::All) => return false,
+            (Self::All, _) => {}
+            (Self::Clients(clients), Self::Clients(gone)) => clients.retain(|c| !gone.contains(c)),
+        }
+        !matches!(self, Self::Clients(clients) if clients.is_empty())
+    }
+}
+
+/// The revokes still owed, by lowercase group hex, empty when none is
+/// stored, and `None` when the record loads but does not parse or names
+/// anything other than groups and client keys.
+pub(crate) fn load_revoke_targets(
+    storage: &Arc<dyn SecureStorage>,
+    key: &str,
+) -> Result<Option<BTreeMap<String, RevokeTargets>>, KeepMobileError> {
+    match storage.load_share_by_key(key.into()) {
+        Ok(data) => Ok(
+            serde_json::from_slice::<BTreeMap<String, RevokeTargets>>(&data)
+                .ok()
+                .filter(|pending| {
+                    pending.iter().all(|(group, targets)| {
+                        is_group_hex(group)
+                            && match targets {
+                                RevokeTargets::All => true,
+                                RevokeTargets::Clients(clients) => {
+                                    clients.iter().all(|c| is_group_hex(c))
+                                }
+                            }
+                    })
+                }),
+        ),
+        Err(KeepMobileError::StorageNotFound) => Ok(Some(BTreeMap::new())),
+        Err(e) => Err(e),
+    }
+}
+
+/// Stores `pending` under `key`, deleting the record when nothing is owed.
+pub(crate) fn persist_revoke_targets(
+    storage: &Arc<dyn SecureStorage>,
+    key: &str,
+    pending: &BTreeMap<String, RevokeTargets>,
+) -> Result<(), KeepMobileError> {
+    if pending.is_empty() {
+        return match storage.delete_share_by_key(key.into()) {
+            Ok(()) | Err(KeepMobileError::StorageNotFound) => Ok(()),
+            Err(e) => Err(e),
+        };
+    }
+    let data = serde_json::to_vec(pending).map_err(|e| KeepMobileError::StorageError {
+        msg: format!("failed to serialize the revokes still owed: {e}"),
+    })?;
+    storage.store_share_by_key(key.into(), data, storage_metadata("revoke_targets"))
 }
 
 pub(crate) fn load_kill_switch(
