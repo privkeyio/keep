@@ -76,9 +76,45 @@ pub fn descriptor_chaincode(group: &[u8; 32], descriptor: &str) -> Result<Option
     Ok(Some(xkey.chain_code.to_bytes()))
 }
 
+/// Whether `key`'s origin is one a signer maps back to the group: none, the
+/// group's fingerprint alone, or the group's fingerprint at `86'/coin'/0'` for
+/// `network`. These are the origins [`FrostWallet`] reads paths below, so a
+/// wallet under any other origin would build PSBTs it cannot sign.
+fn wallet_origin_is_signable(
+    key: &DescriptorPublicKey,
+    group_fingerprint: Fingerprint,
+    network: Network,
+) -> bool {
+    let origin = match key {
+        DescriptorPublicKey::XPub(x) => &x.origin,
+        DescriptorPublicKey::MultiXPub(x) => &x.origin,
+        DescriptorPublicKey::Single(_) => return false,
+    };
+    let Some((fingerprint, path)) = origin else {
+        return true;
+    };
+    if *fingerprint != group_fingerprint {
+        return false;
+    }
+    let coin = coin_type(network);
+    match path.as_ref() {
+        [] => true,
+        [ChildNumber::Hardened { index: 86 }, ChildNumber::Hardened { index: c }, ChildNumber::Hardened { index: 0 }] => {
+            *c == coin
+        }
+        _ => false,
+    }
+}
+
+fn group_fingerprint(group: &[u8; 32]) -> Result<Fingerprint> {
+    Fingerprint::from_str(&DescriptorExport::pubkey_fingerprint(group))
+        .map_err(|e| BitcoinError::Descriptor(format!("group fingerprint: {e}")))
+}
+
 /// The chaincode of `descriptor` when it is a BIP-86 wallet of `group`: a ranged
-/// key-only `tr(<group xpub>/0/*)` whose first address is the group's under the
-/// xpub's chaincode. `None` for any other descriptor.
+/// key-only `tr(<group xpub>/0/*)` under an origin a signer maps back to the
+/// group, whose first address is the group's under the xpub's chaincode.
+/// `None` for any other descriptor.
 pub fn bip86_wallet_chaincode(
     group: &[u8; 32],
     descriptor: &str,
@@ -89,7 +125,10 @@ pub fn bip86_wallet_chaincode(
     let Descriptor::Tr(tr) = &parsed else {
         return None;
     };
-    if !parsed.has_wildcard() || tr.tap_tree().is_some() {
+    if !parsed.has_wildcard()
+        || tr.tap_tree().is_some()
+        || !wallet_origin_is_signable(tr.internal_key(), group_fingerprint(group).ok()?, network)
+    {
         return None;
     }
     let chaincode = descriptor_chaincode(group, body).ok()??;
@@ -170,8 +209,7 @@ impl FrostWallet {
         latest: &str,
         network: Network,
     ) -> Result<Self> {
-        let fingerprint = Fingerprint::from_str(&DescriptorExport::pubkey_fingerprint(&group))
-            .map_err(|e| BitcoinError::Descriptor(format!("group fingerprint: {e}")))?;
+        let fingerprint = group_fingerprint(&group)?;
         let mut wallet = Self {
             group,
             network,
@@ -226,6 +264,12 @@ impl FrostWallet {
             let chaincode = descriptor_chaincode(&self.group, body)?.ok_or_else(|| {
                 BitcoinError::Descriptor("a ranged descriptor without an xpub".into())
             })?;
+            if !wallet_origin_is_signable(tr.internal_key(), self.fingerprint, self.network) {
+                return Err(BitcoinError::Descriptor(
+                    "the descriptor's key origin is not the group's, at no path or 86'/coin'/0'"
+                        .into(),
+                ));
+            }
             if latest && chaincode != self.chains[0] {
                 return Err(BitcoinError::Descriptor(
                     "the descriptor's chaincode is not the wallet's".into(),
@@ -1472,6 +1516,85 @@ mod tests {
             "not a descriptor".to_string(),
         ] {
             assert_eq!(bip86_wallet_chaincode(&group, &desc, NET), None, "{desc}");
+        }
+    }
+
+    /// The ranged wallets admitted are those under an origin the signer maps
+    /// back to the group: none, the group fingerprint alone, or the group
+    /// fingerprint at 86'/coin'/0' for the network. Any other origin passes
+    /// the first-address check but builds PSBTs no path can be read from, so it
+    /// is refused both as a known chain and as a wallet version.
+    #[test]
+    fn only_origins_the_signer_maps_are_wallets() {
+        let (_, group) = new_group();
+        let (_, other) = new_group();
+        let legacy = legacy_chaincode(&group);
+        let fp = DescriptorExport::pubkey_fingerprint(&group);
+        let foreign = DescriptorExport::pubkey_fingerprint(&other);
+        let coin = coin_type(NET);
+        let wrong_coin = 1 - coin;
+        for chaincode in [legacy, OTHER_CHAINCODE] {
+            let xpub = DescriptorExport::frost_group_xpub(&group, &chaincode, NET).unwrap();
+            let accepted = [
+                bip86_descriptor(&group, &chaincode),
+                format!("tr({xpub}/0/*)"),
+                format!("tr([{fp}]{xpub}/0/*)"),
+                format!("tr([{fp}/86'/{coin}'/0']{xpub}/0/*)"),
+            ];
+            for desc in &accepted {
+                assert_eq!(
+                    bip86_wallet_chaincode(&group, desc, NET),
+                    Some(chaincode),
+                    "{desc}"
+                );
+                let mut wallet =
+                    FrostWallet::new(group, chaincode, &bip86_descriptor(&group, &chaincode), NET)
+                        .unwrap();
+                wallet
+                    .add_older(desc)
+                    .unwrap_or_else(|e| panic!("{desc}: {e}"));
+            }
+            // A multipath key is held to the same origin rule. It is not a
+            // wallet here either way, since its first address cannot be derived.
+            let origin_of = |desc: &str| {
+                let parsed: Descriptor<DescriptorPublicKey> = desc.parse().unwrap();
+                let Descriptor::Tr(tr) = parsed else {
+                    unreachable!()
+                };
+                wallet_origin_is_signable(
+                    tr.internal_key(),
+                    Fingerprint::from_str(&fp).unwrap(),
+                    NET,
+                )
+            };
+            assert!(origin_of(&format!("tr([{fp}]{xpub}/<0;1>/*)")));
+            assert!(origin_of(&format!(
+                "tr([{fp}/86'/{coin}'/0']{xpub}/<0;1>/*)"
+            )));
+            assert!(!origin_of(&format!(
+                "tr([{fp}/86'/{coin}'/1']{xpub}/<0;1>/*)"
+            )));
+            assert!(!origin_of(&format!("tr([{foreign}]{xpub}/<0;1>/*)")));
+            let rejected = [
+                format!("tr([{fp}/86'/{coin}'/1']{xpub}/0/*)"),
+                format!("tr([{fp}/86'/{wrong_coin}'/0']{xpub}/0/*)"),
+                format!("tr([{foreign}]{xpub}/0/*)"),
+                format!("tr([{foreign}/86'/{coin}'/0']{xpub}/0/*)"),
+                format!("tr([{fp}/86/{coin}/0]{xpub}/0/*)"),
+                format!("tr([{fp}/86'/{coin}'/0'/0]{xpub}/0/*)"),
+            ];
+            for desc in &rejected {
+                assert_eq!(bip86_wallet_chaincode(&group, desc, NET), None, "{desc}");
+                let mut wallet =
+                    FrostWallet::new(group, chaincode, &bip86_descriptor(&group, &chaincode), NET)
+                        .unwrap();
+                let e = wallet.add_older(desc).expect_err(desc);
+                assert!(e.to_string().contains("key origin"), "{desc}: {e}");
+                assert!(
+                    FrostWallet::new(group, chaincode, desc, NET).is_err(),
+                    "{desc}"
+                );
+            }
         }
     }
 }
