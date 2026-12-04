@@ -56,12 +56,16 @@ the given file path instead (use this for secrets).
 
 With the two default relays, a relay refused at startup (for example a
 certificate pin mismatch after its key rotates) leaves the co-signer running on
-the other. FROST coordination still needs a relay that carries kind-24242
-events, and `bucket.coracle.social` is the one known to. Every configured relay
-sees this node's FROST and NIP-46 event metadata (the group npub tag and
-timing; contents are encrypted), so set `KEEP_RELAY` to a single relay to keep
-that to one operator. Under `KEEP_STRICT_CERT_PINNING` a relay with no pin is
-skipped until you trust its key through the relay-pin routes below.
+the other, as long as the other is reachable and, under
+`KEEP_STRICT_CERT_PINNING`, already pinned. Under strict pinning a relay with no
+pin is skipped until you trust its key through the relay-pin routes below; if
+no relay in a set is left, the co-signer does not start. FROST coordination
+still needs a relay that carries kind-24242 events, and `bucket.coracle.social`
+is the one known to. Every configured relay sees this node's FROST and NIP-46
+event metadata (the group npub tag and timing; contents are encrypted). To keep
+that to one operator, set `KEEP_BUNKER_RELAY` to a single relay (it takes
+precedence over `KEEP_RELAY`, and the Debian env file sets it), and
+`KEEP_FROST_RELAY` too if you set it.
 
 ## Authentication
 

@@ -466,9 +466,10 @@ async fn relay_pinning(
 
 /// Drop every relay whose certificate did not match its pin from both sets,
 /// and refuse a set left with no relay the probe did not skip. The refusal is
-/// [`StartupError::Unreachable`] only when every relay skipped in every such
-/// set was merely down, since a restart may reach one. A pin mismatch, a
-/// refused handshake or a missing strict pin in any of them makes it
+/// [`StartupError::Unreachable`] only when each such set has a relay that was
+/// merely down and every other relay in it was down or lacks a strict pin,
+/// since a restart may reach one. A pin mismatch or a refused handshake in any
+/// of them, or a set where no relay has a strict pin, makes it
 /// [`StartupError::Failed`], so an operator sees it instead of a down relay
 /// hiding it behind restarts.
 fn settle_relays(
@@ -499,7 +500,14 @@ fn settle_relays(
                 .iter()
                 .filter(|skip| set.iter().any(|r| r == skip.relay()))
                 .collect();
-            transient &= in_set.iter().all(|skip| skip.is_transient());
+            // A relay left without a pin under strict pinning stays so until an
+            // operator trusts it, so it neither blocks nor justifies a retry:
+            // the set is retried only when a relay that can recover is down.
+            transient &= in_set.iter().any(|skip| skip.is_transient())
+                && in_set.iter().all(|skip| {
+                    skip.is_transient()
+                        || matches!(skip, keep_frost_net::ProbeSkip::Unpinned { .. })
+                });
             let reasons: Vec<String> = in_set.iter().map(ToString::to_string).collect();
             unusable.push(format!(
                 "no {name} relay passed the certificate probe ({})",
@@ -1108,6 +1116,35 @@ mod tests {
             matches!(err, StartupError::Failed(ref e) if e.contains("has no pin")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_pinned_relay_that_is_down_beside_an_unpinned_one_is_retried() {
+        let relays = strings(&["wss://a.example.com", "wss://new.example.com"]);
+        let err = settle_relays(
+            pinning(),
+            &relays,
+            &relays,
+            &[
+                down("wss://a.example.com"),
+                unpinned("wss://new.example.com"),
+            ],
+        )
+        .err()
+        .expect("no relay is usable now");
+        assert!(matches!(err, StartupError::Unreachable(_)), "{err:?}");
+        let err = settle_relays(
+            pinning(),
+            &relays,
+            &relays,
+            &[
+                refused("wss://a.example.com"),
+                unpinned("wss://new.example.com"),
+            ],
+        )
+        .err()
+        .expect("no relay is usable now");
+        assert!(matches!(err, StartupError::Failed(_)), "{err:?}");
     }
 
     #[test]
