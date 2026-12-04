@@ -477,12 +477,9 @@ impl App {
         result: Result<(Vec<ShareEntry>, String), String>,
     ) -> Task<Message> {
         match result {
-            Ok((shares, name)) => {
+            Ok((shares, message)) => {
                 self.set_share_screen(shares);
-                self.set_toast(
-                    format!("'{name}' imported successfully"),
-                    ToastKind::Success,
-                );
+                self.set_toast(message, ToastKind::Success);
             }
             Err(e) => self.screen.set_loading_error(e),
         }
@@ -658,10 +655,16 @@ impl App {
                 tokio::task::spawn_blocking(move || {
                     with_keep_blocking(&keep_arc, "Internal error during import", move |keep| {
                         let export = ShareExport::parse(&data).map_err(friendly_err)?;
-                        keep.frost_import_share(&export, &passphrase, &name)
+                        let warning = keep
+                            .frost_import_share(&export, &passphrase, &name)
                             .map_err(friendly_err)?;
                         let shares = collect_shares(keep)?;
-                        Ok((shares, name))
+                        let mut message = format!("'{name}' imported successfully");
+                        if let Some(warning) = warning {
+                            message.push_str(". ");
+                            message.push_str(&warning.to_string());
+                        }
+                        Ok((shares, message))
                     })
                 })
                 .await

@@ -72,15 +72,20 @@ pub struct ShareMetadata {
     /// the roster→subkey change (they authenticated on the identity key).
     #[serde(default)]
     pub group_subkey_secret: Option<[u8; 32]>,
+    /// BIP32 chaincode of the group's wallet, agreed by all shareholders.
+    /// `None` means the group uses [`crate::frost_bip32::legacy_chaincode`].
+    #[serde(default)]
+    pub wallet_chaincode: Option<[u8; 32]>,
 }
 
 impl Drop for ShareMetadata {
-    /// Scrub the retained per-group subkey secret (C1, §3) when this metadata is
-    /// dropped. `ShareMetadata` is `Clone`d on every DKG state transition, so the
-    /// raw subkey would otherwise linger in freed heap; the rest of the struct is
-    /// non-secret and left untouched.
+    /// Scrub the retained per-group subkey secret (C1, §3) and the wallet
+    /// chaincode when this metadata is dropped. `ShareMetadata` is `Clone`d on
+    /// every DKG state transition, so they would otherwise linger in freed heap;
+    /// the rest of the struct is non-secret and left untouched.
     fn drop(&mut self) {
         self.group_subkey_secret.zeroize();
+        self.wallet_chaincode.zeroize();
     }
 }
 
@@ -104,6 +109,7 @@ impl ShareMetadata {
             sign_count: 0,
             did_backup: false,
             group_subkey_secret: None,
+            wallet_chaincode: None,
         }
     }
 
@@ -127,6 +133,25 @@ impl ShareMetadata {
     pub fn increment_sign_count(&mut self) {
         self.sign_count += 1;
         self.record_usage();
+    }
+}
+
+/// A condition a share import resolved without failing, for the caller to show.
+#[must_use = "show the warning to the user"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareImportWarning {
+    /// The imported share carried no wallet chaincode, so the one already
+    /// stored for its group was used.
+    WalletChaincodeKept,
+}
+
+impl std::fmt::Display for ShareImportWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WalletChaincodeKept => f.write_str(
+                "This share's backup predates the group's wallet chaincode. The chaincode already stored for the group was used.",
+            ),
+        }
     }
 }
 

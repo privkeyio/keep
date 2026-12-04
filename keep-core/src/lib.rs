@@ -1769,12 +1769,19 @@ impl Keep {
     }
 
     /// Import a FROST share from an encrypted export.
+    ///
+    /// A share of a group the vault already holds must agree with the wallet
+    /// chaincode stored for that group. A different chaincode is refused, as is
+    /// a chaincode for a group whose stored shares have none. A share without
+    /// one takes the stored chaincode and returns
+    /// [`frost::ShareImportWarning::WalletChaincodeKept`].
+    #[must_use = "a returned warning should be shown to the user"]
     pub fn frost_import_share(
         &mut self,
         export: &ShareExport,
         passphrase: &str,
         name: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<frost::ShareImportWarning>> {
         if !self.is_unlocked() {
             return Err(KeepError::Locked);
         }
@@ -1788,7 +1795,8 @@ impl Keep {
             ));
         }
 
-        let share = export.to_share(passphrase, name)?;
+        let mut share = export.to_share(passphrase, name)?;
+        let warning = self.reconcile_wallet_chaincode(&mut share.metadata)?;
         let data_key = self.get_data_key()?;
         let stored = StoredShare::encrypt_with_ciphersuite(&share, export.ciphersuite, &data_key)?;
         self.storage.store_share(&stored)?;
@@ -1802,7 +1810,50 @@ impl Keep {
                 .with_participants(vec![export.identifier])
         });
 
-        Ok(())
+        Ok(warning)
+    }
+
+    /// Hold an imported share's wallet chaincode to the one stored for its
+    /// group. A share without one takes the stored chaincode, so importing an
+    /// older backup never turns the group back to the legacy chaincode.
+    fn reconcile_wallet_chaincode(
+        &self,
+        metadata: &mut frost::ShareMetadata,
+    ) -> Result<Option<frost::ShareImportWarning>> {
+        let mut group: Option<Option<[u8; 32]>> = None;
+        for share in self.storage.list_shares()? {
+            if share.metadata.group_pubkey != metadata.group_pubkey {
+                continue;
+            }
+            let chaincode = share.metadata.wallet_chaincode;
+            if group.is_some_and(|g| g != chaincode) {
+                return Err(KeepError::Frost(
+                    "Stored shares of this group disagree on the wallet chaincode".into(),
+                ));
+            }
+            group = Some(chaincode);
+        }
+        match (metadata.wallet_chaincode, group) {
+            (_, None) => Ok(None),
+            (imported, Some(stored)) if imported == stored => Ok(None),
+            (Some(_), Some(None)) => Err(KeepError::Frost(
+                "The share carries a wallet chaincode but this group's stored shares use the \
+                 original wallet chain. A group's wallet chain is changed through the group's \
+                 migration, not by importing a share."
+                    .into(),
+            )),
+            (Some(_), Some(Some(_))) => Err(KeepError::Frost(
+                "The share's wallet chaincode differs from the one stored for its group".into(),
+            )),
+            (None, Some(stored)) => {
+                metadata.wallet_chaincode = stored;
+                tracing::warn!(
+                    group = %hex::encode(metadata.group_pubkey),
+                    "imported share has no wallet chaincode, so the one stored for its group was used"
+                );
+                Ok(Some(frost::ShareImportWarning::WalletChaincodeKept))
+            }
+        }
     }
 
     /// Generate (if absent) and persist this device's per-group DKG signing
@@ -5666,6 +5717,161 @@ mod tests {
             .find(|s| s.metadata.name == "retain-group")
             .unwrap();
         assert_eq!(stored.metadata.group_subkey_secret, Some(subkey));
+    }
+
+    fn chaincode_export(share: &SharePackage, chaincode: Option<[u8; 32]>) -> ShareExport {
+        let mut metadata = share.metadata.clone();
+        metadata.wallet_chaincode = chaincode;
+        let copy = SharePackage::from_bytes(
+            metadata,
+            share.key_package_bytes().to_vec(),
+            share.pubkey_package_bytes().to_vec(),
+        );
+        ShareExport::from_share(&copy, "transfer-pass").unwrap()
+    }
+
+    fn stored_chaincode(keep: &Keep, identifier: u16) -> Option<Option<[u8; 32]>> {
+        keep.frost_list_shares()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.metadata.identifier == identifier)
+            .map(|s| s.metadata.wallet_chaincode)
+    }
+
+    #[test]
+    fn a_share_without_a_chaincode_imports_as_legacy_into_a_new_group() {
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("legacy")
+            .unwrap();
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        let warning = keep
+            .frost_import_share(&chaincode_export(&shares[0], None), "transfer-pass", "one")
+            .unwrap();
+        assert_eq!(warning, None);
+        assert_eq!(stored_chaincode(&keep, 1), Some(None));
+    }
+
+    #[test]
+    fn a_chaincode_is_refused_for_a_group_stored_without_one() {
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("legacy-group")
+            .unwrap();
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        let warning = keep
+            .frost_import_share(&chaincode_export(&shares[0], None), "transfer-pass", "one")
+            .unwrap();
+        assert_eq!(warning, None);
+
+        for share in [&shares[1], &shares[0]] {
+            let Err(err) = keep.frost_import_share(
+                &chaincode_export(share, Some([0x5Au8; 32])),
+                "transfer-pass",
+                "two",
+            ) else {
+                panic!("a chaincode must not be added to a group by import")
+            };
+            assert!(err.to_string().contains("group's migration"), "{err}");
+        }
+        assert_eq!(stored_chaincode(&keep, 1), Some(None));
+        assert_eq!(stored_chaincode(&keep, 2), None);
+
+        let other = tempdir().unwrap();
+        let mut fresh = test_keep(&other.path().join("keep"));
+        let warning = fresh
+            .frost_import_share(
+                &chaincode_export(&shares[1], Some([0x5Au8; 32])),
+                "transfer-pass",
+                "two",
+            )
+            .unwrap();
+        assert_eq!(warning, None);
+        assert_eq!(stored_chaincode(&fresh, 2), Some(Some([0x5Au8; 32])));
+    }
+
+    #[test]
+    fn importing_without_a_chaincode_keeps_the_stored_one() {
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("kept")
+            .unwrap();
+        let chaincode = [0x5Au8; 32];
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        let warning = keep
+            .frost_import_share(
+                &chaincode_export(&shares[0], Some(chaincode)),
+                "transfer-pass",
+                "one",
+            )
+            .unwrap();
+        assert_eq!(warning, None);
+
+        let warning = keep
+            .frost_import_share(&chaincode_export(&shares[1], None), "transfer-pass", "two")
+            .unwrap();
+        assert_eq!(
+            warning,
+            Some(frost::ShareImportWarning::WalletChaincodeKept)
+        );
+        assert_eq!(stored_chaincode(&keep, 2), Some(Some(chaincode)));
+
+        let warning = keep
+            .frost_import_share(
+                &chaincode_export(&shares[0], None),
+                "transfer-pass",
+                "again",
+            )
+            .unwrap();
+        assert_eq!(
+            warning,
+            Some(frost::ShareImportWarning::WalletChaincodeKept)
+        );
+        assert_eq!(stored_chaincode(&keep, 1), Some(Some(chaincode)));
+    }
+
+    #[test]
+    fn a_differing_chaincode_is_refused_on_import() {
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("differs")
+            .unwrap();
+        let chaincode = [0x5Au8; 32];
+        let other = [0xA5u8; 32];
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        keep.frost_import_share(
+            &chaincode_export(&shares[0], Some(chaincode)),
+            "transfer-pass",
+            "one",
+        )
+        .unwrap();
+
+        assert!(keep
+            .frost_import_share(
+                &chaincode_export(&shares[1], Some(other)),
+                "transfer-pass",
+                "two"
+            )
+            .is_err());
+        assert_eq!(stored_chaincode(&keep, 2), None);
+        assert!(keep
+            .frost_import_share(
+                &chaincode_export(&shares[0], Some(other)),
+                "transfer-pass",
+                "again"
+            )
+            .is_err());
+        assert_eq!(stored_chaincode(&keep, 1), Some(Some(chaincode)));
+
+        let warning = keep
+            .frost_import_share(
+                &chaincode_export(&shares[1], Some(chaincode)),
+                "transfer-pass",
+                "two",
+            )
+            .unwrap();
+        assert_eq!(warning, None);
+        assert_eq!(stored_chaincode(&keep, 2), Some(Some(chaincode)));
     }
 
     #[test]

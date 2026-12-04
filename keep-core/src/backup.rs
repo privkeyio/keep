@@ -21,8 +21,9 @@ use crate::wallet::{KeyHealthStatus, WalletDescriptor};
 use crate::Keep;
 
 fn decode_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32]> {
-    let bytes =
-        hex::decode(hex_str).map_err(|e| KeepError::Other(format!("hex decode {label}: {e}")))?;
+    let bytes = Zeroizing::new(
+        hex::decode(hex_str).map_err(|e| KeepError::Other(format!("hex decode {label}: {e}")))?,
+    );
     <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
         KeepError::InvalidInput(format!(
             "invalid {label} length: {} (expected 32)",
@@ -32,7 +33,24 @@ fn decode_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32]> {
 }
 
 const MAGIC: &[u8; 8] = b"KEEPBACK";
+/// Backup format version when no share carries a wallet chaincode.
 const VERSION: u16 = 1;
+/// Backup format version that adds `BackupShare::wallet_chaincode`. Written
+/// only when a share has one, so a client that predates the field refuses the
+/// backup rather than restoring the share without it. Its body is encrypted
+/// with the header as associated data, so relabeling it as version 1 fails
+/// decryption.
+const VERSION_CHAINCODE: u16 = 2;
+/// Offset of the body nonce in the header.
+const HEADER_NONCE_OFFSET: usize = 56;
+
+fn backup_version(shares: &[BackupShare]) -> u16 {
+    if shares.iter().any(|s| s.wallet_chaincode.is_some()) {
+        VERSION_CHAINCODE
+    } else {
+        VERSION
+    }
+}
 const HEADER_SIZE: usize = 224;
 /// Minimum passphrase length for backup encryption.
 pub const MIN_PASSPHRASE_LEN: usize = 8;
@@ -119,6 +137,10 @@ pub struct BackupShare {
     /// for shares predating the roster→subkey change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_subkey_secret: Option<String>,
+    /// Hex-encoded wallet chaincode of the group. Absent for groups that use
+    /// the legacy chaincode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_chaincode: Option<String>,
 }
 
 /// Configuration stored in a backup file.
@@ -311,7 +333,7 @@ pub fn create_backup_from_data(
     // External callers (e.g. keep-mobile) that do not hold a secret store back up
     // no secrets. The full-vault `create_backup` path threads them in explicitly.
     let backup = VaultBackup {
-        version: VERSION,
+        version: backup_version(&shares),
         created_at: chrono::Utc::now().to_rfc3339(),
         keys,
         shares,
@@ -341,25 +363,66 @@ fn encode_backup(backup: &VaultBackup, passphrase: &str) -> Result<Vec<u8>> {
     let salt: [u8; SALT_SIZE] = entropy::try_random_bytes()?;
     let params = Argon2Params::DEFAULT;
     let key = crypto::derive_key(passphrase.as_bytes(), &salt, params)?;
-    let encrypted = crypto::encrypt(&json_bytes, &key)?;
+
+    let mut header = [0u8; HEADER_SIZE];
+    header[0..8].copy_from_slice(MAGIC);
+    header[8..10].copy_from_slice(&backup.version.to_le_bytes());
+    header[10..12].copy_from_slice(&0u16.to_le_bytes());
+    header[12..44].copy_from_slice(&salt);
+    header[44..48].copy_from_slice(&params.memory_kib.to_le_bytes());
+    header[48..52].copy_from_slice(&params.iterations.to_le_bytes());
+    header[52..56].copy_from_slice(&params.parallelism.to_le_bytes());
+
+    let encrypted = if backup.version == VERSION {
+        crypto::encrypt(&json_bytes, &key)
+    } else {
+        crypto::encrypt_with_aad(&json_bytes, &header_aad(&header), &key)
+    };
     json_bytes.zeroize();
+    let encrypted = encrypted?;
+    header[HEADER_NONCE_OFFSET..HEADER_NONCE_OFFSET + NONCE_SIZE].copy_from_slice(&encrypted.nonce);
 
-    let mut output = Vec::with_capacity(HEADER_SIZE + encrypted.to_bytes().len());
-
-    output.extend_from_slice(MAGIC);
-    output.extend_from_slice(&VERSION.to_le_bytes());
-    output.extend_from_slice(&0u16.to_le_bytes());
-    output.extend_from_slice(&salt);
-    output.extend_from_slice(&params.memory_kib.to_le_bytes());
-    output.extend_from_slice(&params.iterations.to_le_bytes());
-    output.extend_from_slice(&params.parallelism.to_le_bytes());
-    output.extend_from_slice(&encrypted.nonce);
-    output.extend_from_slice(&[0u8; 32]);
-    output.extend_from_slice(&[0u8; 112]);
-
+    let mut output = Vec::with_capacity(HEADER_SIZE + encrypted.ciphertext.len());
+    output.extend_from_slice(&header);
     output.extend_from_slice(&encrypted.ciphertext);
 
     Ok(output)
+}
+
+/// The header bytes other than the body nonce, which the AEAD binds itself.
+fn header_aad(header: &[u8]) -> Vec<u8> {
+    let mut aad = header[..HEADER_NONCE_OFFSET].to_vec();
+    aad.extend_from_slice(&header[HEADER_NONCE_OFFSET + NONCE_SIZE..HEADER_SIZE]);
+    aad
+}
+
+/// Refuse a backup in which shares of one group disagree on the wallet
+/// chaincode, so a restore never leaves the group on two wallet chains.
+fn check_share_chaincodes(shares: &[BackupShare]) -> Result<()> {
+    let mut chaincodes: std::collections::HashMap<[u8; 32], Zeroizing<Option<[u8; 32]>>> =
+        std::collections::HashMap::new();
+    for share in shares {
+        let group = decode_hex_32(&share.group_pubkey, "group pubkey")?;
+        let chaincode = Zeroizing::new(
+            share
+                .wallet_chaincode
+                .as_deref()
+                .map(|s| decode_hex_32(s, "wallet chaincode"))
+                .transpose()?,
+        );
+        match chaincodes.get(&group) {
+            Some(stored) if **stored != *chaincode => {
+                return Err(KeepError::InvalidInput(
+                    "backup holds shares of one group with different wallet chaincodes".into(),
+                ))
+            }
+            Some(_) => {}
+            None => {
+                chaincodes.insert(group, chaincode);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Create an encrypted backup of all vault data.
@@ -405,6 +468,7 @@ pub fn create_backup(keep: &Keep, passphrase: &str) -> Result<Vec<u8>> {
             pubkey_package: hex::encode(&share.pubkey_package),
             ciphersuite: share.ciphersuite,
             group_subkey_secret: share.metadata.group_subkey_secret.map(hex::encode),
+            wallet_chaincode: share.metadata.wallet_chaincode.map(hex::encode),
         });
     }
 
@@ -438,7 +502,7 @@ pub fn create_backup(keep: &Keep, passphrase: &str) -> Result<Vec<u8>> {
     let audit_entries = keep.read_audit_entries()?;
 
     let backup = VaultBackup {
-        version: VERSION,
+        version: backup_version(&backup_shares),
         created_at: chrono::Utc::now().to_rfc3339(),
         keys: backup_keys,
         shares: backup_shares,
@@ -456,6 +520,7 @@ pub fn create_backup(keep: &Keep, passphrase: &str) -> Result<Vec<u8>> {
 }
 
 struct ParsedHeader {
+    version: u16,
     salt: [u8; SALT_SIZE],
     params: Argon2Params,
     nonce: [u8; NONCE_SIZE],
@@ -477,7 +542,7 @@ fn parse_header(data: &[u8]) -> Result<ParsedHeader> {
     }
 
     let version = u16::from_le_bytes([data[8], data[9]]);
-    if version != VERSION {
+    if version != VERSION && version != VERSION_CHAINCODE {
         return Err(KeepError::InvalidInput(format!(
             "unsupported backup version: {version}"
         )));
@@ -528,6 +593,7 @@ fn parse_header(data: &[u8]) -> Result<ParsedHeader> {
     nonce.copy_from_slice(&data[56..80]);
 
     Ok(ParsedHeader {
+        version,
         salt,
         params: Argon2Params {
             memory_kib,
@@ -548,11 +614,22 @@ pub fn decrypt_backup(data: &[u8], passphrase: &str) -> Result<DecryptedBackup> 
         ciphertext: data[HEADER_SIZE..].to_vec(),
     };
 
-    let decrypted = crypto::decrypt(&encrypted, &key)?;
+    let decrypted = if header.version == VERSION {
+        crypto::decrypt(&encrypted, &key)?
+    } else {
+        crypto::decrypt_with_aad(&encrypted, &header_aad(data), &key)?
+    };
     let json_bytes = decrypted.as_slice()?;
 
     let vault: VaultBackup = serde_json::from_slice(json_bytes.as_ref())
         .map_err(|e| KeepError::Other(format!("backup deserialization failed: {e}")))?;
+    if vault.version != header.version {
+        return Err(KeepError::InvalidInput(format!(
+            "backup version {} does not match its header version {}",
+            vault.version, header.version
+        )));
+    }
+    check_share_chaincodes(&vault.shares)?;
 
     Ok(DecryptedBackup {
         keys: vault.keys,
@@ -625,6 +702,11 @@ fn restore_to_path(backup: &DecryptedBackup, path: &Path, vault_password: &str) 
                 .group_subkey_secret
                 .as_deref()
                 .map(|s| decode_hex_32(s, "group subkey secret"))
+                .transpose()?,
+            wallet_chaincode: bs
+                .wallet_chaincode
+                .as_deref()
+                .map(|s| decode_hex_32(s, "wallet chaincode"))
                 .transpose()?,
         };
         let package =
@@ -782,6 +864,197 @@ mod tests {
         let keys = restored.list_keys().unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].name, "test-key");
+    }
+
+    fn decrypted_body(data: &[u8], passphrase: &str) -> (Vec<u8>, crypto::SecretKey) {
+        let header = parse_header(data).unwrap();
+        let key = crypto::derive_key(passphrase.as_bytes(), &header.salt, header.params).unwrap();
+        let encrypted = EncryptedData {
+            nonce: header.nonce,
+            ciphertext: data[HEADER_SIZE..].to_vec(),
+        };
+        let plain = if header.version == VERSION {
+            crypto::decrypt(&encrypted, &key).unwrap()
+        } else {
+            crypto::decrypt_with_aad(&encrypted, &header_aad(data), &key).unwrap()
+        };
+        (plain.as_slice().unwrap().to_vec(), key)
+    }
+
+    fn decrypted_json(data: &[u8], passphrase: &str) -> serde_json::Value {
+        serde_json::from_slice(&decrypted_body(data, passphrase).0).unwrap()
+    }
+
+    fn chaincode_share(group: u8, identifier: u16, chaincode: Option<[u8; 32]>) -> BackupShare {
+        BackupShare {
+            identifier,
+            threshold: 2,
+            total_shares: 3,
+            group_pubkey: hex::encode([group; 32]),
+            name: "share".into(),
+            created_at: 1_700_000_000,
+            last_used: None,
+            sign_count: 0,
+            did_backup: false,
+            key_package: hex::encode([1u8; 48]),
+            pubkey_package: hex::encode([2u8; 48]),
+            ciphersuite: Default::default(),
+            group_subkey_secret: None,
+            wallet_chaincode: chaincode.map(hex::encode),
+        }
+    }
+
+    fn backup_of(shares: Vec<BackupShare>) -> Vec<u8> {
+        create_backup_from_data(
+            vec![],
+            shares,
+            vec![],
+            vec![],
+            vec![],
+            BackupConfig {
+                kill_switch: false,
+                proxy: None,
+            },
+            vec![],
+            "backup-passphrase-ok",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn relabeling_a_version_2_backup_as_version_1_fails_to_decrypt() {
+        let data = backup_of(vec![chaincode_share(7, 1, Some([0x42u8; 32]))]);
+        assert_eq!(u16::from_le_bytes([data[8], data[9]]), VERSION_CHAINCODE);
+        assert!(decrypt_backup(&data, "backup-passphrase-ok").is_ok());
+
+        let mut relabeled = data.clone();
+        relabeled[8..10].copy_from_slice(&VERSION.to_le_bytes());
+        let Err(err) = decrypt_backup(&relabeled, "backup-passphrase-ok") else {
+            panic!("a relabeled backup must not decrypt")
+        };
+        let Err(wrong) = decrypt_backup(&data, "wrong-passphrase") else {
+            panic!("a wrong passphrase must fail")
+        };
+        assert_eq!(err.to_string(), wrong.to_string());
+
+        let mut padded = data.clone();
+        padded[HEADER_SIZE - 1] = 1;
+        assert!(decrypt_backup(&padded, "backup-passphrase-ok").is_err());
+    }
+
+    #[test]
+    fn a_body_version_that_disagrees_with_the_header_is_refused() {
+        let data = backup_of(vec![chaincode_share(7, 1, Some([0x42u8; 32]))]);
+        let (body, key) = decrypted_body(&data, "backup-passphrase-ok");
+        let encrypted = crypto::encrypt(&body, &key).unwrap();
+        let mut reframed = data[..HEADER_SIZE].to_vec();
+        reframed[8..10].copy_from_slice(&VERSION.to_le_bytes());
+        reframed[HEADER_NONCE_OFFSET..HEADER_NONCE_OFFSET + NONCE_SIZE]
+            .copy_from_slice(&encrypted.nonce);
+        reframed.extend_from_slice(&encrypted.ciphertext);
+        let Err(err) = decrypt_backup(&reframed, "backup-passphrase-ok") else {
+            panic!("a version mismatch must be refused")
+        };
+        assert!(
+            err.to_string().contains("does not match its header"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_backup_with_one_group_on_two_chaincodes_is_refused() {
+        for second in [Some([0xA5u8; 32]), None] {
+            let data = backup_of(vec![
+                chaincode_share(7, 1, Some([0x42u8; 32])),
+                chaincode_share(7, 2, second),
+                chaincode_share(8, 1, None),
+            ]);
+            let Err(err) = decrypt_backup(&data, "backup-passphrase-ok") else {
+                panic!("a group on two chaincodes must be refused")
+            };
+            assert!(
+                err.to_string().contains("different wallet chaincodes"),
+                "{err}"
+            );
+            let dir = tempdir().unwrap();
+            let target = dir.path().join("dst");
+            assert!(
+                restore_backup(&data, "backup-passphrase-ok", &target, "new-password-456").is_err()
+            );
+            assert!(!target.exists());
+        }
+
+        let data = backup_of(vec![
+            chaincode_share(7, 1, Some([0x42u8; 32])),
+            chaincode_share(7, 2, Some([0x42u8; 32])),
+            chaincode_share(8, 1, None),
+        ]);
+        assert_eq!(
+            decrypt_backup(&data, "backup-passphrase-ok")
+                .unwrap()
+                .shares
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn backup_without_a_wallet_chaincode_stays_version_1() {
+        let dir = tempdir().unwrap();
+        let mut keep = create_test_keep(&dir.path().join("src"));
+        keep.unlock("test-password-123").unwrap();
+        keep.frost_generate(2, 3, "legacy").unwrap();
+
+        let data = create_backup(&keep, "backup-passphrase-ok").unwrap();
+        assert_eq!(u16::from_le_bytes([data[8], data[9]]), VERSION);
+        let json = decrypted_json(&data, "backup-passphrase-ok");
+        assert_eq!(json["version"], 1);
+        for share in json["shares"].as_array().unwrap() {
+            assert!(share.get("wallet_chaincode").is_none(), "{share}");
+        }
+
+        let dst = dir.path().join("dst");
+        restore_backup(&data, "backup-passphrase-ok", &dst, "new-password-456").unwrap();
+        let mut restored = Keep::open(&dst).unwrap();
+        restored.unlock("new-password-456").unwrap();
+        let shares = restored.frost_list_shares().unwrap();
+        assert_eq!(shares.len(), 3);
+        assert!(shares.iter().all(|s| s.metadata.wallet_chaincode.is_none()));
+    }
+
+    #[test]
+    fn backup_with_a_wallet_chaincode_is_version_2_and_restores_it() {
+        let dir = tempdir().unwrap();
+        let mut keep = create_test_keep(&dir.path().join("src"));
+        keep.unlock("test-password-123").unwrap();
+        keep.frost_generate(2, 3, "chaincode").unwrap();
+        for mut stored in keep.frost_list_shares().unwrap() {
+            stored.metadata.wallet_chaincode = Some([0x42u8; 32]);
+            keep.restore_stored_share(&stored).unwrap();
+        }
+
+        let data = create_backup(&keep, "backup-passphrase-ok").unwrap();
+        assert_eq!(u16::from_le_bytes([data[8], data[9]]), VERSION_CHAINCODE);
+        let json = decrypted_json(&data, "backup-passphrase-ok");
+        assert_eq!(json["version"], 2);
+
+        let dst = dir.path().join("dst");
+        restore_backup(&data, "backup-passphrase-ok", &dst, "new-password-456").unwrap();
+        let mut restored = Keep::open(&dst).unwrap();
+        restored.unlock("new-password-456").unwrap();
+        let shares = restored.frost_list_shares().unwrap();
+        assert_eq!(shares.len(), 3);
+        for share in shares {
+            assert_eq!(share.metadata.wallet_chaincode, Some([0x42u8; 32]));
+        }
+
+        let mut future = data.clone();
+        future[8..10].copy_from_slice(&3u16.to_le_bytes());
+        let err = verify_backup(&future, "backup-passphrase-ok").unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported backup version"),
+            "{err}"
+        );
     }
 
     #[test]

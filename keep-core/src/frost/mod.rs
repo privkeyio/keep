@@ -32,7 +32,7 @@ pub use coordinator::Coordinator;
 pub use dealer::{ThresholdConfig, TrustedDealer};
 pub use recover::recover_nsec;
 pub use refresh::refresh_shares;
-pub use share::{Ciphersuite, ShareMetadata, SharePackage, StoredShare};
+pub use share::{Ciphersuite, ShareImportWarning, ShareMetadata, SharePackage, StoredShare};
 pub use signing::{sign_with_local_shares, SessionState, SigningSession};
 pub use transport::{FrostMessage, FrostMessageType, ShareExport};
 pub use verifying_set::{

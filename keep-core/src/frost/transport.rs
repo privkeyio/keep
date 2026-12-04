@@ -22,9 +22,27 @@ const PUBKEY_PACKAGE_AAD: &[u8] = b"keep-share-pubkey-package";
 /// Domain of the AEAD associated data for the compact verifying-share list.
 const VERIFYING_SHARES_AAD: &[u8] = b"keep-share-verifying-shares";
 
+/// Domain of the AEAD associated data for the wallet chaincode.
+const WALLET_CHAINCODE_AAD: &[u8] = b"keep-share-wallet-chaincode";
+
+/// Appended to the key-package AAD of an export that carries a wallet
+/// chaincode, so stripping the chaincode and relabeling the export as
+/// version 1 fails decryption instead of importing as legacy.
+const SHARE_WITH_CHAINCODE_AAD: &[u8] = b"keep-share-wallet-chaincode-v2";
+
+/// JSON export version of a share without a wallet chaincode.
+const EXPORT_VERSION: u8 = 1;
+/// JSON export version that adds the encrypted wallet chaincode.
+const EXPORT_VERSION_CHAINCODE: u8 = 2;
+
 /// First byte of the binary bech32 payload; a JSON payload starts with an
 /// opening brace instead.
 const COMPACT_VERSION: u8 = 2;
+/// Compact payload version that appends the encrypted wallet chaincode.
+const COMPACT_VERSION_CHAINCODE: u8 = 3;
+
+/// Length of the encrypted wallet chaincode: 32 bytes plus the AEAD tag.
+const WALLET_CHAINCODE_CIPHERTEXT_LEN: usize = 32 + 16;
 
 /// Size of one compressed secp256k1 verifying share.
 const VERIFYING_SHARE_LEN: usize = 33;
@@ -80,6 +98,15 @@ pub struct ShareExport {
     /// Fresh nonce (hex) for [`Self::encrypted_verifying_shares`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifying_shares_nonce: Option<String>,
+    /// The group's wallet chaincode, encrypted under the share key with
+    /// associated data binding the group key, hex. Present only in version 2
+    /// exports, so a client that predates it refuses the export instead of
+    /// importing the share without its chaincode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_wallet_chaincode: Option<String>,
+    /// Fresh nonce (hex) for [`Self::encrypted_wallet_chaincode`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_chaincode_nonce: Option<String>,
 }
 
 impl ShareExport {
@@ -107,7 +134,13 @@ impl ShareExport {
             Ciphersuite::Ed25519 => share.key_package_bytes().to_vec(),
         };
 
-        let encrypted = crypto::encrypt_with_aad(&key_bytes, ciphersuite.aad(), &key)?;
+        let version = if share.metadata.wallet_chaincode.is_some() {
+            EXPORT_VERSION_CHAINCODE
+        } else {
+            EXPORT_VERSION
+        };
+        let encrypted =
+            crypto::encrypt_with_aad(&key_bytes, &share_aad(ciphersuite, version), &key)?;
 
         // Also carry the full public-key package. It is public data, but it is
         // encrypted-and-authenticated (distinct AAD + its own fresh nonce, same
@@ -133,9 +166,17 @@ impl ShareExport {
             )?),
             None => None,
         };
+        let encrypted_chaincode = match &share.metadata.wallet_chaincode {
+            Some(chaincode) => Some(crypto::encrypt_with_aad(
+                chaincode,
+                &wallet_chaincode_aad(&share.metadata.group_pubkey),
+                &key,
+            )?),
+            None => None,
+        };
 
         Ok(Self {
-            version: 1,
+            version,
             threshold: share.metadata.threshold,
             total: share.metadata.total_shares,
             identifier: share.metadata.identifier,
@@ -150,19 +191,34 @@ impl ShareExport {
                 .as_ref()
                 .map(|e| hex::encode(&e.ciphertext)),
             verifying_shares_nonce: encrypted_verifying_shares.map(|e| hex::encode(e.nonce)),
+            encrypted_wallet_chaincode: encrypted_chaincode
+                .as_ref()
+                .map(|e| hex::encode(&e.ciphertext)),
+            wallet_chaincode_nonce: encrypted_chaincode.map(|e| hex::encode(e.nonce)),
         })
+    }
+
+    /// Check that the version matches whether a wallet chaincode is carried:
+    /// version 1 has neither chaincode field, version 2 has both.
+    fn check_version(&self) -> Result<()> {
+        let fields = (
+            self.encrypted_wallet_chaincode.is_some(),
+            self.wallet_chaincode_nonce.is_some(),
+        );
+        match (self.version, fields) {
+            (EXPORT_VERSION, (false, false)) | (EXPORT_VERSION_CHAINCODE, (true, true)) => Ok(()),
+            (EXPORT_VERSION | EXPORT_VERSION_CHAINCODE, _) => Err(KeepError::Frost(
+                "Invalid wallet chaincode in share export".into(),
+            )),
+            (v, _) => Err(KeepError::Frost(format!("Unsupported version: {v}"))),
+        }
     }
 
     /// Decrypt and restore the share package.
     pub fn to_share(&self, passphrase: &str, name: &str) -> Result<SharePackage> {
         const INVALID_SHARE: &str = "Invalid or corrupted share data";
 
-        if self.version != 1 {
-            return Err(KeepError::Frost(format!(
-                "Unsupported version: {}",
-                self.version
-            )));
-        }
+        self.check_version()?;
 
         let salt_bytes =
             hex::decode(&self.salt).map_err(|_| KeepError::Frost(INVALID_SHARE.into()))?;
@@ -186,7 +242,8 @@ impl ShareExport {
             .map_err(|_| KeepError::Frost(INVALID_SHARE.into()))?;
 
         let encrypted = crypto::EncryptedData { ciphertext, nonce };
-        let decrypted = crypto::decrypt_with_aad(&encrypted, self.ciphersuite.aad(), &key)?;
+        let decrypted =
+            crypto::decrypt_with_aad(&encrypted, &share_aad(self.ciphersuite, self.version), &key)?;
         let key_bytes = decrypted.as_slice()?;
 
         let group_pubkey_bytes =
@@ -197,13 +254,14 @@ impl ShareExport {
         let mut group_pubkey = [0u8; 32];
         group_pubkey.copy_from_slice(&group_pubkey_bytes);
 
-        let metadata = super::share::ShareMetadata::new(
+        let mut metadata = super::share::ShareMetadata::new(
             self.identifier,
             self.threshold,
             self.total,
             group_pubkey,
             name.to_string(),
         );
+        metadata.wallet_chaincode = self.recover_wallet_chaincode(&key, &group_pubkey)?;
 
         match self.ciphersuite {
             Ciphersuite::Secp256k1Tr => {
@@ -263,6 +321,37 @@ impl ShareExport {
             Some(vs) if vs == key_package.verifying_share() => Some(pkg),
             _ => None,
         }
+    }
+
+    /// Decrypt the wallet chaincode. `None` when the export carries none; an
+    /// error when it is present but fails authentication, so a damaged
+    /// chaincode never imports as the legacy one.
+    fn recover_wallet_chaincode(
+        &self,
+        key: &crypto::SecretKey,
+        group_pubkey: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>> {
+        let (Some(ciphertext_hex), Some(nonce_hex)) = (
+            self.encrypted_wallet_chaincode.as_ref(),
+            self.wallet_chaincode_nonce.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        let invalid = || KeepError::Frost("Invalid wallet chaincode in share export".into());
+        let ciphertext = hex::decode(ciphertext_hex).map_err(|_| invalid())?;
+        let nonce: [u8; 24] = hex::decode(nonce_hex)
+            .map_err(|_| invalid())?
+            .try_into()
+            .map_err(|_| invalid())?;
+        let decrypted = crypto::decrypt_with_aad(
+            &crypto::EncryptedData { ciphertext, nonce },
+            &wallet_chaincode_aad(group_pubkey),
+            key,
+        )
+        .map_err(|_| invalid())?;
+        let bytes = decrypted.as_slice()?;
+        let chaincode: [u8; 32] = bytes.as_slice().try_into().map_err(|_| invalid())?;
+        Ok(Some(chaincode))
     }
 
     /// Decrypt and check the compact verifying-share list. `None` when the
@@ -353,12 +442,7 @@ impl ShareExport {
     /// exports). A group too large for one bech32 string is refused with a
     /// pointer to those forms rather than silently dropping the list.
     pub fn to_bech32(&self) -> Result<String> {
-        if self.version != 1 {
-            return Err(KeepError::Frost(format!(
-                "Unsupported version: {}",
-                self.version
-            )));
-        }
+        self.check_version()?;
         let invalid = || KeepError::Frost("Invalid share export".into());
         let decode_fixed = |hex_str: &str, len: usize| -> Result<Vec<u8>> {
             let bytes = hex::decode(hex_str).map_err(|_| invalid())?;
@@ -369,7 +453,11 @@ impl ShareExport {
         };
         let encrypted_share = hex::decode(&self.encrypted_share).map_err(|_| invalid())?;
         let mut out = vec![
-            COMPACT_VERSION,
+            if self.version == EXPORT_VERSION_CHAINCODE {
+                COMPACT_VERSION_CHAINCODE
+            } else {
+                COMPACT_VERSION
+            },
             match self.ciphersuite {
                 Ciphersuite::Secp256k1Tr => 0,
                 Ciphersuite::Ed25519 => 1,
@@ -392,6 +480,13 @@ impl ShareExport {
                 push_with_len(&mut out, &hex::decode(ciphertext).map_err(|_| invalid())?)?;
             }
             _ => out.push(0),
+        }
+        if let (Some(ciphertext), Some(nonce)) = (
+            &self.encrypted_wallet_chaincode,
+            &self.wallet_chaincode_nonce,
+        ) {
+            out.extend(decode_fixed(nonce, 24)?);
+            out.extend(decode_fixed(ciphertext, WALLET_CHAINCODE_CIPHERTEXT_LEN)?);
         }
         let hrp =
             Hrp::parse(SHARE_HRP).map_err(|e| KeepError::Frost(format!("Invalid HRP: {e}")))?;
@@ -424,7 +519,10 @@ impl ShareExport {
             )));
         }
 
-        if data.first() == Some(&COMPACT_VERSION) {
+        if matches!(
+            data.first(),
+            Some(&COMPACT_VERSION | &COMPACT_VERSION_CHAINCODE)
+        ) {
             return Self::from_compact(&data);
         }
 
@@ -456,11 +554,19 @@ impl ShareExport {
             }
             _ => return Err(KeepError::Frost("Invalid share export".into())),
         };
+        let (version, encrypted_wallet_chaincode, wallet_chaincode_nonce) =
+            if data[0] == COMPACT_VERSION_CHAINCODE {
+                let nonce = hex::encode(r.take(24)?);
+                let ciphertext = hex::encode(r.take(WALLET_CHAINCODE_CIPHERTEXT_LEN)?);
+                (EXPORT_VERSION_CHAINCODE, Some(ciphertext), Some(nonce))
+            } else {
+                (EXPORT_VERSION, None, None)
+            };
         if r.pos != data.len() {
             return Err(KeepError::Frost("Invalid share export".into()));
         }
         Ok(Self {
-            version: 1,
+            version,
             threshold,
             total,
             identifier,
@@ -473,6 +579,8 @@ impl ShareExport {
             pubkey_nonce: None,
             encrypted_verifying_shares,
             verifying_shares_nonce,
+            encrypted_wallet_chaincode,
+            wallet_chaincode_nonce,
         })
     }
 }
@@ -598,6 +706,22 @@ fn ordered_verifying_shares(share: &SharePackage) -> Result<Option<Vec<u8>>> {
         list.extend_from_slice(&bytes);
     }
     Ok(Some(list))
+}
+
+/// AAD of the encrypted key package. Version 1 keeps the ciphersuite AAD alone
+/// so its exports stay byte-identical.
+fn share_aad(ciphersuite: Ciphersuite, version: u8) -> Vec<u8> {
+    let mut aad = ciphersuite.aad().to_vec();
+    if version == EXPORT_VERSION_CHAINCODE {
+        aad.extend_from_slice(SHARE_WITH_CHAINCODE_AAD);
+    }
+    aad
+}
+
+fn wallet_chaincode_aad(group_pubkey: &[u8; 32]) -> Vec<u8> {
+    let mut aad = WALLET_CHAINCODE_AAD.to_vec();
+    aad.extend_from_slice(group_pubkey);
+    aad
 }
 
 fn verifying_shares_aad(group_pubkey: &[u8; 32], threshold: u16, total: u16) -> Vec<u8> {
@@ -1143,6 +1267,264 @@ mod tests {
             imported.pubkey_package().unwrap().verifying_shares().len(),
             1
         );
+    }
+
+    fn with_chaincode(share: &SharePackage, chaincode: [u8; 32]) -> SharePackage {
+        let mut metadata = share.metadata.clone();
+        metadata.wallet_chaincode = Some(chaincode);
+        SharePackage::from_bytes(
+            metadata,
+            share.key_package_bytes().to_vec(),
+            share.pubkey_package_bytes().to_vec(),
+        )
+    }
+
+    #[test]
+    fn export_without_a_chaincode_stays_version_1() {
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("legacy")
+            .unwrap();
+        let export = ShareExport::from_share(&shares[0], "pass").unwrap();
+        assert_eq!(export.version, EXPORT_VERSION);
+        let json = export.to_json().unwrap();
+        assert!(!json.contains("wallet_chaincode"), "{json}");
+        let (_, data) = bech32::decode(&export.to_bech32().unwrap()).unwrap();
+        assert_eq!(data[0], COMPACT_VERSION);
+
+        let imported = ShareExport::parse(&json)
+            .unwrap()
+            .to_share("pass", "imported")
+            .unwrap();
+        assert_eq!(imported.metadata.wallet_chaincode, None);
+        let imported = ShareExport::parse(&export.to_bech32().unwrap())
+            .unwrap()
+            .to_share("pass", "imported")
+            .unwrap();
+        assert_eq!(imported.metadata.wallet_chaincode, None);
+    }
+
+    #[test]
+    fn chaincode_export_roundtrips_through_json_and_compact() {
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("chaincode")
+            .unwrap();
+        let chaincode = [0x42u8; 32];
+        let export =
+            ShareExport::from_share(&with_chaincode(&shares[0], chaincode), "pass").unwrap();
+        assert_eq!(export.version, EXPORT_VERSION_CHAINCODE);
+
+        let json = export.to_json().unwrap();
+        let from_json = ShareExport::parse(&json).unwrap();
+        assert_eq!(from_json.version, EXPORT_VERSION_CHAINCODE);
+        let imported = from_json.to_share("pass", "imported").unwrap();
+        assert_eq!(imported.metadata.wallet_chaincode, Some(chaincode));
+        assert_eq!(imported.key_package_bytes(), shares[0].key_package_bytes());
+
+        let encoded = export.to_bech32().unwrap();
+        let (_, data) = bech32::decode(&encoded).unwrap();
+        assert_eq!(data[0], COMPACT_VERSION_CHAINCODE);
+        let from_compact = ShareExport::parse(&encoded).unwrap();
+        assert_eq!(from_compact.version, EXPORT_VERSION_CHAINCODE);
+        let imported = from_compact.to_share("pass", "imported").unwrap();
+        assert_eq!(imported.metadata.wallet_chaincode, Some(chaincode));
+        assert_eq!(
+            imported.pubkey_package().unwrap().verifying_shares(),
+            shares[0].pubkey_package().unwrap().verifying_shares()
+        );
+    }
+
+    #[test]
+    fn chaincode_export_fits_one_bech32_string_up_to_eight_members() {
+        for (threshold, total) in [(2, 3), (5, 8)] {
+            let (shares, _) = TrustedDealer::new(ThresholdConfig::new(threshold, total).unwrap())
+                .generate("size")
+                .unwrap();
+            let share = with_chaincode(&shares[0], [7u8; 32]);
+            let encoded = ShareExport::from_share(&share, "pass")
+                .unwrap()
+                .to_bech32()
+                .unwrap();
+            let imported = ShareExport::parse(&encoded)
+                .unwrap()
+                .to_share("pass", "imported")
+                .unwrap();
+            assert_eq!(imported.metadata.wallet_chaincode, Some([7u8; 32]));
+        }
+
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::new(2, 9).unwrap())
+            .generate("size")
+            .unwrap();
+        let export =
+            ShareExport::from_share(&with_chaincode(&shares[0], [7u8; 32]), "pass").unwrap();
+        let err = export.to_bech32().unwrap_err().to_string();
+        assert!(err.contains("use the JSON or animated export"), "{err}");
+        let text = export.to_text().unwrap();
+        let imported = ShareExport::parse(&text)
+            .unwrap()
+            .to_share("pass", "imported")
+            .unwrap();
+        assert_eq!(imported.metadata.wallet_chaincode, Some([7u8; 32]));
+    }
+
+    #[test]
+    fn chaincode_export_refuses_a_wrong_passphrase() {
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("chaincode")
+            .unwrap();
+        let export =
+            ShareExport::from_share(&with_chaincode(&shares[0], [1u8; 32]), "correct").unwrap();
+        assert!(export.to_share("wrong", "imported").is_err());
+    }
+
+    #[test]
+    fn tampered_chaincode_fails_the_import() {
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("chaincode")
+            .unwrap();
+        let export =
+            ShareExport::from_share(&with_chaincode(&shares[0], [1u8; 32]), "pass").unwrap();
+        let mut tampered = export.clone();
+        let mut ciphertext =
+            hex::decode(tampered.encrypted_wallet_chaincode.as_ref().unwrap()).unwrap();
+        ciphertext[0] ^= 1;
+        tampered.encrypted_wallet_chaincode = Some(hex::encode(&ciphertext));
+        let Err(err) = tampered.to_share("pass", "imported") else {
+            panic!("a tampered chaincode must fail")
+        };
+        assert!(err.to_string().contains("wallet chaincode"), "{err}");
+
+        let mut swapped = export.clone();
+        swapped.wallet_chaincode_nonce = Some(export.nonce.clone());
+        assert!(swapped.to_share("pass", "imported").is_err());
+    }
+
+    #[test]
+    fn export_version_must_match_the_chaincode_fields() {
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("version")
+            .unwrap();
+        let legacy = ShareExport::from_share(&shares[0], "pass").unwrap();
+        let with_cc =
+            ShareExport::from_share(&with_chaincode(&shares[0], [1u8; 32]), "pass").unwrap();
+
+        let mut future = legacy.clone();
+        future.version = 3;
+        let Err(err) = future.to_share("pass", "imported") else {
+            panic!("an unknown version must fail")
+        };
+        assert!(err.to_string().contains("Unsupported version"), "{err}");
+        assert!(future.to_bech32().is_err());
+
+        let mut stripped = with_cc.clone();
+        stripped.encrypted_wallet_chaincode = None;
+        stripped.wallet_chaincode_nonce = None;
+        assert!(stripped.to_share("pass", "imported").is_err());
+        assert!(stripped.to_bech32().is_err());
+
+        let mut relabeled = with_cc.clone();
+        relabeled.version = EXPORT_VERSION;
+        assert!(relabeled.to_share("pass", "imported").is_err());
+        assert!(relabeled.to_bech32().is_err());
+    }
+
+    #[test]
+    fn an_export_with_one_chaincode_field_is_refused() {
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("one-field")
+            .unwrap();
+        let with_cc =
+            ShareExport::from_share(&with_chaincode(&shares[0], [1u8; 32]), "pass").unwrap();
+
+        let mut no_nonce = with_cc.clone();
+        no_nonce.wallet_chaincode_nonce = None;
+        let mut no_ciphertext = with_cc.clone();
+        no_ciphertext.encrypted_wallet_chaincode = None;
+        for export in [no_nonce, no_ciphertext] {
+            assert!(export.to_share("pass", "imported").is_err());
+            assert!(export.to_bech32().is_err());
+            let mut as_v1 = export.clone();
+            as_v1.version = EXPORT_VERSION;
+            assert!(as_v1.to_share("pass", "imported").is_err());
+        }
+    }
+
+    fn decryption_error() -> String {
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("wrong")
+            .unwrap();
+        let export = ShareExport::from_share(&shares[0], "right").unwrap();
+        match export.to_share("wrong", "imported") {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("a wrong passphrase must fail"),
+        }
+    }
+
+    #[test]
+    fn stripping_the_chaincode_and_relabeling_json_fails_to_decrypt() {
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("strip")
+            .unwrap();
+        let mut export =
+            ShareExport::from_share(&with_chaincode(&shares[0], [1u8; 32]), "pass").unwrap();
+        export.encrypted_wallet_chaincode = None;
+        export.wallet_chaincode_nonce = None;
+        export.version = EXPORT_VERSION;
+        let json = export.to_json().unwrap();
+        let Err(err) = ShareExport::parse(&json)
+            .unwrap()
+            .to_share("pass", "imported")
+        else {
+            panic!("a stripped and relabeled export must not import")
+        };
+        assert_eq!(err.to_string(), decryption_error());
+    }
+
+    #[test]
+    fn stripping_the_chaincode_and_relabeling_bech32_fails_to_decrypt() {
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("strip")
+            .unwrap();
+        let encoded = ShareExport::from_share(&with_chaincode(&shares[0], [1u8; 32]), "pass")
+            .unwrap()
+            .to_bech32()
+            .unwrap();
+        let (hrp, mut data) = bech32::decode(&encoded).unwrap();
+        assert_eq!(data[0], COMPACT_VERSION_CHAINCODE);
+        data[0] = COMPACT_VERSION;
+        data.truncate(data.len() - 24 - WALLET_CHAINCODE_CIPHERTEXT_LEN);
+        let relabeled = bech32::encode::<Bech32m>(hrp, &data).unwrap();
+        let parsed = ShareExport::parse(&relabeled).unwrap();
+        assert_eq!(parsed.version, EXPORT_VERSION);
+        let Err(err) = parsed.to_share("pass", "imported") else {
+            panic!("a stripped and relabeled export must not import")
+        };
+        assert_eq!(err.to_string(), decryption_error());
+    }
+
+    #[test]
+    fn compact_chaincode_payload_is_not_read_as_json() {
+        // A parser that only knows compact version 2 hands any other first
+        // byte to the JSON path, which must refuse a version 3 payload.
+        let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .generate("compact")
+            .unwrap();
+        let encoded = ShareExport::from_share(&with_chaincode(&shares[0], [1u8; 32]), "pass")
+            .unwrap()
+            .to_bech32()
+            .unwrap();
+        let (hrp, data) = bech32::decode(&encoded).unwrap();
+        assert!(String::from_utf8(data.clone())
+            .map_err(|_| ())
+            .and_then(|json| ShareExport::from_json(&json).map_err(|_| ()))
+            .is_err());
+        for cut in [data.len() - 1, data.len() - 48] {
+            let short = bech32::encode::<Bech32m>(hrp, &data[..cut]).unwrap();
+            assert!(ShareExport::from_bech32(&short).is_err(), "cut at {cut}");
+        }
+        let mut long = data.clone();
+        long.push(0);
+        let long = bech32::encode::<Bech32m>(hrp, &long).unwrap();
+        assert!(ShareExport::from_bech32(&long).is_err());
     }
 
     #[test]
