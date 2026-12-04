@@ -854,9 +854,13 @@ async fn test_descriptor_coordination_flow() {
         network: Network::Signet,
     };
 
-    let export =
-        DescriptorExport::from_frost_wallet(&group_pubkey, Some(&recovery_config), Network::Signet)
-            .expect("descriptor export failed");
+    let export = DescriptorExport::from_frost_wallet(
+        &group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&group_pubkey),
+        Some(&recovery_config),
+        Network::Signet,
+    )
+    .expect("descriptor export failed");
     let external_desc = export.external_descriptor().to_string();
     let internal_desc = export
         .internal_descriptor()
@@ -1059,9 +1063,13 @@ async fn test_psbt_recovery_spend_end_to_end() {
     };
     let policy_hash = keep_frost_net::derive_policy_hash(&policy);
 
-    let export =
-        DescriptorExport::from_frost_wallet(&group_pubkey, Some(&recovery_config), Network::Signet)
-            .expect("descriptor export");
+    let export = DescriptorExport::from_frost_wallet(
+        &group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&group_pubkey),
+        Some(&recovery_config),
+        Network::Signet,
+    )
+    .expect("descriptor export");
     let external_desc = export.external_descriptor().to_string();
     let internal_desc = export.internal_descriptor().expect("internal descriptor");
 
@@ -1937,9 +1945,13 @@ async fn test_psbt_migration_sweep_end_to_end() {
     };
     let policy_hash = keep_frost_net::derive_policy_hash(&policy);
 
-    let export =
-        DescriptorExport::from_frost_wallet(&group_pubkey, Some(&recovery_config), Network::Signet)
-            .expect("descriptor export");
+    let export = DescriptorExport::from_frost_wallet(
+        &group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&group_pubkey),
+        Some(&recovery_config),
+        Network::Signet,
+    )
+    .expect("descriptor export");
     let external_desc = export.external_descriptor().to_string();
     let internal_desc = export.internal_descriptor().expect("internal descriptor");
     let policy_value = serde_json::to_value(&policy).ok();
@@ -4145,8 +4157,12 @@ async fn test_full_signing_flow_at_derivation_path() {
         Err(_) => panic!("BIP-32 signing timed out after 60 seconds"),
     };
 
-    let composite =
-        keep_core::frost::bip32_signing::derive_child(&group_pubkey, &derivation_path).unwrap();
+    let composite = keep_core::frost::bip32_signing::derive_child(
+        &group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&group_pubkey),
+        &derivation_path,
+    )
+    .unwrap();
 
     use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1, XOnlyPublicKey};
     let secp = Secp256k1::verification_only();
@@ -4241,9 +4257,13 @@ async fn test_migration_sweep_destination_and_fee_guards() {
     };
     let policy_hash = keep_frost_net::derive_policy_hash(&policy);
 
-    let export =
-        DescriptorExport::from_frost_wallet(&group_pubkey, Some(&recovery_config), Network::Signet)
-            .expect("descriptor export");
+    let export = DescriptorExport::from_frost_wallet(
+        &group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&group_pubkey),
+        Some(&recovery_config),
+        Network::Signet,
+    )
+    .expect("descriptor export");
     let external_desc = export.external_descriptor().to_string();
     let internal_desc = export.internal_descriptor().expect("internal descriptor");
     let policy_value = serde_json::to_value(&policy).ok();
@@ -4273,6 +4293,7 @@ async fn test_migration_sweep_destination_and_fee_guards() {
     };
     let new_export = DescriptorExport::from_frost_wallet(
         &group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&group_pubkey),
         Some(&new_recovery_config),
         Network::Signet,
     )

@@ -13,6 +13,7 @@ use crate::event::KfpEventBuilder;
 use crate::protocol::*;
 use crate::session::{derive_session_id, derive_session_id_salted};
 use keep_core::frost::taproot::{self, TaprootTweak};
+use keep_core::frost_bip32::legacy_chaincode;
 
 use super::{Approval, KfpNode, KfpNodeEvent, NonceId, SessionInfo, SigningHooks};
 use crate::nonce_pool::{serialize_commitment, NoncePool};
@@ -553,6 +554,11 @@ impl KfpNode {
         );
     }
 
+    /// The chaincode of the group xpub this node's wallet paths derive under.
+    fn wallet_chaincode(&self) -> [u8; 32] {
+        legacy_chaincode(&self.group_pubkey)
+    }
+
     /// The public key package a session at `path` with `tweak` aggregates
     /// under: its verifying key is the key the signature verifies with.
     fn spend_public_key_package(
@@ -563,6 +569,7 @@ impl KfpNode {
         Ok(taproot::spend_public_key_package(
             &self.share.pubkey_package()?,
             &self.group_pubkey,
+            &self.wallet_chaincode(),
             path,
             tweak.map(TaprootTweak::from),
         )?)
@@ -1378,6 +1385,7 @@ impl KfpNode {
         let key_package = keep_core::frost::bip32_signing::tweak_key_package_at_path(
             &self.share.key_package()?,
             &self.group_pubkey,
+            &self.wallet_chaincode(),
             &request.derivation_path,
         )
         .map_err(|e| {
@@ -1721,6 +1729,7 @@ impl KfpNode {
             let pubkey_pkg = taproot::spend_public_key_package(
                 &base_pubkey_pkg,
                 &self.group_pubkey,
+                &self.wallet_chaincode(),
                 session.derivation_path(),
                 session.taproot_tweak().map(TaprootTweak::from),
             )
@@ -1809,6 +1818,7 @@ impl KfpNode {
         let key_package = taproot::spend_key_package(
             &self.share.key_package()?,
             &self.group_pubkey,
+            &self.wallet_chaincode(),
             &derivation_path,
             taproot_tweak.map(TaprootTweak::from),
         )
@@ -2488,6 +2498,7 @@ impl KfpNode {
                 .key_package()
                 .map_err(|e| SigningRoundError::fatal(e.into()))?,
             &self.group_pubkey,
+            &self.wallet_chaincode(),
             &derivation_path,
             taproot_tweak.map(TaprootTweak::from),
         )
@@ -3808,6 +3819,7 @@ mod gate_tests {
         let valid = keep_core::frost::taproot::sign_key_path_spend_with_local_shares(
             &shares,
             &sighash,
+            &node.wallet_chaincode(),
             &path,
             tweak.into(),
             &spent,

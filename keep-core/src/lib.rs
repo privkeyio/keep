@@ -2402,6 +2402,7 @@ impl Keep {
             match frost::taproot::sign_key_path_spend_with_local_shares(
                 &decrypted,
                 &spend.sighash,
+                &spend.chaincode,
                 &spend.path,
                 spend.tweak,
                 &spend.script_pubkey,
@@ -4015,11 +4016,13 @@ mod tests {
         let mut keep = test_keep(&dir.path().join("keep"));
         let shares = keep.frost_generate(2, 3, "spend-test").unwrap();
         let group = *shares[0].group_pubkey();
+        let chaincode = crate::frost_bip32::legacy_chaincode(&group);
         let request = |path: Vec<u32>, sighash: [u8; 32], context: &str| {
-            let internal = taproot::internal_key(&group, &path).unwrap();
+            let internal = taproot::internal_key(&group, &chaincode, &path).unwrap();
             KeyPathSpendRequest {
                 sighash,
                 path,
+                chaincode,
                 tweak: TaprootTweak::default(),
                 script_pubkey: TaprootTweak::default().script_pubkey(&internal).unwrap(),
                 context: context.into(),

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use keep_bitcoin::recovery::{RecoveryConfig, RecoveryTier as BitcoinRecoveryTier, SpendingTier};
 use keep_bitcoin::{xpub_to_x_only, DescriptorExport, Network};
+use keep_core::frost_bip32::legacy_chaincode;
 use nostr_sdk::PublicKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1004,8 +1005,13 @@ pub fn reconstruct_descriptor(
         })
     };
 
-    let export = DescriptorExport::from_frost_wallet(group_pubkey, config.as_ref(), network)
-        .map_err(|e| FrostNetError::Session(format!("descriptor construction failed: {e}")))?;
+    let export = DescriptorExport::from_frost_wallet(
+        group_pubkey,
+        &legacy_chaincode(group_pubkey),
+        config.as_ref(),
+        network,
+    )
+    .map_err(|e| FrostNetError::Session(format!("descriptor construction failed: {e}")))?;
     let internal = export
         .internal_descriptor()
         .map_err(|e| FrostNetError::Session(format!("internal descriptor failed: {e}")))?;

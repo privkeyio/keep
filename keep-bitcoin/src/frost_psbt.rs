@@ -50,6 +50,7 @@ pub struct KeyPathSpend {
 /// longer trusted, so paying it counts as money leaving.
 pub struct FrostWallet {
     group: [u8; 32],
+    chaincode: [u8; 32],
     network: Network,
     fingerprint: Fingerprint,
     /// The `tr(<group>[, <tree>])` outputs of every version: each spent with its
@@ -68,12 +69,19 @@ fn keep_error(e: keep_core::error::KeepError) -> BitcoinError {
 impl FrostWallet {
     /// The wallet whose latest external descriptor is `latest`, which must be the
     /// group's (its first address is the group's, or its internal key is the
-    /// group key). Change is recognized for this version only.
-    pub fn new(group: [u8; 32], latest: &str, network: Network) -> Result<Self> {
+    /// group key). Change is recognized for this version only. `chaincode` is
+    /// the chaincode of the group xpub the BIP-86 outputs derive from.
+    pub fn new(
+        group: [u8; 32],
+        chaincode: [u8; 32],
+        latest: &str,
+        network: Network,
+    ) -> Result<Self> {
         let fingerprint = Fingerprint::from_str(&DescriptorExport::pubkey_fingerprint(&group))
             .map_err(|e| BitcoinError::Descriptor(format!("group fingerprint: {e}")))?;
         let mut wallet = Self {
             group,
+            chaincode,
             network,
             fingerprint,
             singles: Vec::new(),
@@ -82,6 +90,11 @@ impl FrostWallet {
         };
         wallet.add(latest, true)?;
         Ok(wallet)
+    }
+
+    /// The chaincode of the group xpub the wallet's BIP-86 outputs derive from.
+    pub fn chaincode(&self) -> [u8; 32] {
+        self.chaincode
     }
 
     /// Also spend the outputs of an older stored version, which must be the
@@ -143,7 +156,9 @@ impl FrostWallet {
     /// The BIP-86 output at `path` below the group key.
     fn bip86_script(&self, path: &[u32]) -> Result<ScriptBuf> {
         TaprootTweak::default()
-            .script_pubkey(&taproot::internal_key(&self.group, path).map_err(keep_error)?)
+            .script_pubkey(
+                &taproot::internal_key(&self.group, &self.chaincode, path).map_err(keep_error)?,
+            )
             .map_err(keep_error)
     }
 
@@ -410,6 +425,7 @@ mod tests {
     use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, Txid, Witness, XOnlyPublicKey};
     use keep_core::frost::taproot::sign_key_path_spend_with_local_shares;
     use keep_core::frost::{SharePackage, ThresholdConfig, TrustedDealer};
+    use keep_core::frost_bip32::legacy_chaincode;
 
     const NET: Network = Network::Regtest;
 
@@ -422,8 +438,15 @@ mod tests {
     }
 
     fn bip86(group: &[u8; 32]) -> FrostWallet {
-        let desc = DescriptorExport::from_frost_wallet(group, None, NET).unwrap();
-        FrostWallet::new(*group, desc.external_descriptor(), NET).unwrap()
+        let desc = DescriptorExport::from_frost_wallet(group, &legacy_chaincode(group), None, NET)
+            .unwrap();
+        FrostWallet::new(
+            *group,
+            legacy_chaincode(group),
+            desc.external_descriptor(),
+            NET,
+        )
+        .unwrap()
     }
 
     fn fp(group: &[u8; 32]) -> Fingerprint {
@@ -431,7 +454,7 @@ mod tests {
     }
 
     fn child(group: &[u8; 32], path: &[u32]) -> ([u8; 32], ScriptBuf) {
-        let internal = taproot::internal_key(group, path).unwrap();
+        let internal = taproot::internal_key(group, &legacy_chaincode(group), path).unwrap();
         (
             internal,
             TaprootTweak::default().script_pubkey(&internal).unwrap(),
@@ -516,6 +539,7 @@ mod tests {
                 sign_key_path_spend_with_local_shares(
                     &shares[..2],
                     h,
+                    &legacy_chaincode(shares[0].group_pubkey()),
                     &s.path,
                     s.tweak,
                     &s.script_pubkey,
@@ -703,6 +727,7 @@ mod tests {
         let good = sign_key_path_spend_with_local_shares(
             &shares[..2],
             &hashes[0],
+            &legacy_chaincode(shares[0].group_pubkey()),
             &spends[0].path,
             spends[0].tweak,
             &spends[0].script_pubkey,
@@ -717,7 +742,7 @@ mod tests {
         let (shares, group) = new_group();
         let recovery_key = hex::encode(&foreign().as_bytes()[2..34]);
         let descriptor = format!("tr({},pk({recovery_key}))", hex::encode(group));
-        let wallet = FrostWallet::new(group, &descriptor, NET).unwrap();
+        let wallet = FrostWallet::new(group, legacy_chaincode(&group), &descriptor, NET).unwrap();
         let (script_pubkey, merkle_root) = &wallet.singles[0];
         assert!(merkle_root.is_some());
         let mut p = psbt(
@@ -742,14 +767,25 @@ mod tests {
     fn a_descriptor_that_is_not_the_groups_is_refused() {
         let (_, group) = new_group();
         let (_, other) = new_group();
-        let theirs = DescriptorExport::from_frost_wallet(&other, None, NET).unwrap();
-        assert!(FrostWallet::new(group, theirs.external_descriptor(), NET).is_err());
-        let key = hex::encode(&foreign().as_bytes()[2..34]);
-        assert!(FrostWallet::new(group, &format!("tr({key})"), NET).is_err());
+        let theirs =
+            DescriptorExport::from_frost_wallet(&other, &legacy_chaincode(&other), None, NET)
+                .unwrap();
         assert!(FrostWallet::new(
             group,
-            "wpkh(02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5)",
+            legacy_chaincode(&group),
+            theirs.external_descriptor(),
             NET
+        )
+        .is_err());
+        let key = hex::encode(&foreign().as_bytes()[2..34]);
+        assert!(
+            FrostWallet::new(group, legacy_chaincode(&group), &format!("tr({key})"), NET).is_err()
+        );
+        assert!(FrostWallet::new(
+            group,
+            legacy_chaincode(&group),
+            "wpkh(02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5)",
+            NET,
         )
         .is_err());
         let mut ours = bip86(&group);
@@ -757,6 +793,59 @@ mod tests {
             ours.add_older(theirs.external_descriptor()).is_err(),
             "every stored version must be the group's"
         );
+    }
+
+    #[test]
+    fn the_wallet_derives_its_outputs_under_its_own_chaincode() {
+        let (shares, group) = new_group();
+        let chaincode = [7u8; 32];
+        let legacy =
+            DescriptorExport::from_frost_wallet(&group, &legacy_chaincode(&group), None, NET)
+                .unwrap();
+        assert!(FrostWallet::new(group, chaincode, legacy.external_descriptor(), NET).is_err());
+
+        let desc = DescriptorExport::from_frost_wallet(&group, &chaincode, None, NET).unwrap();
+        assert!(FrostWallet::new(
+            group,
+            legacy_chaincode(&group),
+            desc.external_descriptor(),
+            NET
+        )
+        .is_err());
+        let wallet = FrostWallet::new(group, chaincode, desc.external_descriptor(), NET).unwrap();
+        assert_eq!(wallet.chaincode(), chaincode);
+
+        let key = taproot::internal_key(&group, &chaincode, &[0, 3]).unwrap();
+        let spk = TaprootTweak::default().script_pubkey(&key).unwrap();
+        let (_, legacy_spk) = child(&group, &[0, 3]);
+        assert_ne!(spk, legacy_spk);
+        let mut p = psbt(
+            vec![
+                (spk.clone(), Some(origin(&group, key, "86'/1'/0'/0/3"))),
+                (
+                    legacy_spk,
+                    Some(origin(&group, child(&group, &[0, 3]).0, "86'/1'/0'/0/3")),
+                ),
+            ],
+            None,
+        );
+        let (analysis, spends) = wallet.analyze(&p).unwrap();
+        assert_eq!(analysis.signable_inputs, vec![0]);
+        assert_eq!(spends[0].path, vec![0, 3]);
+        assert_eq!(spends[0].script_pubkey, spk);
+
+        let hashes = sighashes(&p, &spends).unwrap();
+        let sig = sign_key_path_spend_with_local_shares(
+            &shares[..2],
+            &hashes[0],
+            &chaincode,
+            &spends[0].path,
+            spends[0].tweak,
+            &spends[0].script_pubkey,
+        )
+        .unwrap();
+        apply_signatures(&mut p, &spends, &hashes, &[sig]).unwrap();
+        assert!(p.inputs[0].tap_key_sig.is_some());
     }
 
     fn recovery_descriptor(group: &[u8; 32], recovery_seed: u8) -> String {
@@ -783,7 +872,7 @@ mod tests {
             recovery_descriptor(&group, 21),
             recovery_descriptor(&group, 22),
         );
-        let mut wallet = FrostWallet::new(group, &new, NET).unwrap();
+        let mut wallet = FrostWallet::new(group, legacy_chaincode(&group), &new, NET).unwrap();
         wallet.add_older(&old).unwrap();
         let (new_spk, old_spk) = (wallet.singles[0].0.clone(), wallet.singles[1].0.clone());
         let (k0, s0) = child(&group, &[0, 3]);

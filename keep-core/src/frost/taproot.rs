@@ -71,6 +71,8 @@ pub struct KeyPathSpendRequest {
     pub sighash: [u8; 32],
     /// The path below the group key (empty for the group key itself).
     pub path: Vec<u32>,
+    /// The chaincode of the group xpub `path` is derived under.
+    pub chaincode: [u8; 32],
     /// The BIP-341 tweak of the spent output.
     pub tweak: TaprootTweak,
     /// The scriptPubKey the input spends; the signature must verify under its
@@ -82,11 +84,11 @@ pub struct KeyPathSpendRequest {
 
 /// The taproot internal key at `path` below the x-only `group` key: the group
 /// key itself for an empty path.
-pub fn internal_key(group: &[u8; 32], path: &[u32]) -> Result<[u8; 32]> {
+pub fn internal_key(group: &[u8; 32], chaincode: &[u8; 32], path: &[u32]) -> Result<[u8; 32]> {
     if path.is_empty() {
         Ok(*group)
     } else {
-        Ok(derive_child(group, path)?.child_pubkey)
+        Ok(derive_child(group, chaincode, path)?.child_pubkey)
     }
 }
 
@@ -95,10 +97,11 @@ pub fn internal_key(group: &[u8; 32], path: &[u32]) -> Result<[u8; 32]> {
 pub fn spend_key_package(
     kp: &KeyPackage,
     group: &[u8; 32],
+    chaincode: &[u8; 32],
     path: &[u32],
     tweak: Option<TaprootTweak>,
 ) -> Result<KeyPackage> {
-    let kp = tweak_key_package_at_path(kp, group, path)?;
+    let kp = tweak_key_package_at_path(kp, group, chaincode, path)?;
     Ok(match tweak {
         Some(t) => t.tweak_key_package(kp),
         None => kp,
@@ -109,10 +112,11 @@ pub fn spend_key_package(
 pub fn spend_public_key_package(
     pkp: &PublicKeyPackage,
     group: &[u8; 32],
+    chaincode: &[u8; 32],
     path: &[u32],
     tweak: Option<TaprootTweak>,
 ) -> Result<PublicKeyPackage> {
-    let pkp = tweak_public_key_package_at_path(pkp, group, path)?;
+    let pkp = tweak_public_key_package_at_path(pkp, group, chaincode, path)?;
     Ok(match tweak {
         Some(t) => t.tweak_public_key_package(pkp),
         None => pkp,
@@ -155,6 +159,7 @@ pub fn output_key(script_pubkey: &ScriptBuf) -> Result<XOnlyPublicKey> {
 pub fn sign_key_path_spend_with_local_shares(
     shares: &[SharePackage],
     sighash: &[u8; 32],
+    chaincode: &[u8; 32],
     path: &[u32],
     tweak: TaprootTweak,
     script_pubkey: &ScriptBuf,
@@ -171,7 +176,7 @@ pub fn sign_key_path_spend_with_local_shares(
         )));
     }
     let group = x_only(first.pubkey_package()?.verifying_key())?;
-    if tweak.script_pubkey(&internal_key(&group, path)?)? != *script_pubkey {
+    if tweak.script_pubkey(&internal_key(&group, chaincode, path)?)? != *script_pubkey {
         return Err(KeepError::Frost(
             "scriptPubKey is not this group's output for the path and tweak".into(),
         ));
@@ -179,7 +184,7 @@ pub fn sign_key_path_spend_with_local_shares(
 
     let key_packages = shares[..threshold]
         .iter()
-        .map(|s| spend_key_package(&s.key_package()?, &group, path, Some(tweak)))
+        .map(|s| spend_key_package(&s.key_package()?, &group, chaincode, path, Some(tweak)))
         .collect::<Result<Vec<_>>>()?;
     let signature = super::signing::aggregate_local(&key_packages, sighash)?;
 
@@ -213,6 +218,7 @@ pub fn verify_key_path_signature(
 mod tests {
     use super::*;
     use crate::frost::{ThresholdConfig, TrustedDealer};
+    use crate::frost_bip32::legacy_chaincode;
     use bitcoin::key::TapTweak;
     use frost_secp256k1_tr::{round2, SigningPackage};
     use std::collections::BTreeMap;
@@ -273,14 +279,22 @@ mod tests {
             let shares = dealer_shares_with_parity(odd);
             let group = group_of(&shares);
             let path = [1u32, 4];
-            let child = derive_child(&group, &path).unwrap().child_pubkey;
+            let child = derive_child(&group, &legacy_chaincode(&group), &path)
+                .unwrap()
+                .child_pubkey;
             let tweak = TaprootTweak::default();
             let spk = tweak.script_pubkey(&child).unwrap();
             let sighash = [0x42u8; 32];
 
-            let sig =
-                sign_key_path_spend_with_local_shares(&shares[1..], &sighash, &path, tweak, &spk)
-                    .unwrap();
+            let sig = sign_key_path_spend_with_local_shares(
+                &shares[1..],
+                &sighash,
+                &legacy_chaincode(&group),
+                &path,
+                tweak,
+                &spk,
+            )
+            .unwrap();
             verify_key_path_signature(&sig, &sighash, &spk).unwrap();
             assert!(!verifies_under(&sig, &sighash, &child), "odd={odd}");
         }
@@ -295,9 +309,15 @@ mod tests {
             let spk = tweak.script_pubkey(&group).unwrap();
             let sighash = [0x24u8; 32];
 
-            let sig =
-                sign_key_path_spend_with_local_shares(&shares[..2], &sighash, &[], tweak, &spk)
-                    .unwrap();
+            let sig = sign_key_path_spend_with_local_shares(
+                &shares[..2],
+                &sighash,
+                &legacy_chaincode(&group),
+                &[],
+                tweak,
+                &spk,
+            )
+            .unwrap();
             verify_key_path_signature(&sig, &sighash, &spk).unwrap();
             let bip86 = TaprootTweak::default().script_pubkey(&group).unwrap();
             assert!(verify_key_path_signature(&sig, &sighash, &bip86).is_err());
@@ -315,14 +335,22 @@ mod tests {
             let internal = if path.is_empty() {
                 group
             } else {
-                derive_child(&group, &path).unwrap().child_pubkey
+                derive_child(&group, &legacy_chaincode(&group), &path)
+                    .unwrap()
+                    .child_pubkey
             };
             let tweak = TaprootTweak::new(root);
             let spk = tweak.script_pubkey(&internal).unwrap();
             let sighash = [0x99u8; 32];
-            let sig =
-                sign_key_path_spend_with_local_shares(&shares[..2], &sighash, &path, tweak, &spk)
-                    .unwrap();
+            let sig = sign_key_path_spend_with_local_shares(
+                &shares[..2],
+                &sighash,
+                &legacy_chaincode(&group),
+                &path,
+                tweak,
+                &spk,
+            )
+            .unwrap();
             verify_key_path_signature(&sig, &sighash, &spk).unwrap();
         }
     }
@@ -332,8 +360,12 @@ mod tests {
         let shares = dealer_shares(2, 3);
         let group = group_of(&shares);
         let path = [0u32, 1];
-        let child = derive_child(&group, &path).unwrap().child_pubkey;
-        let other_child = derive_child(&group, &[0, 2]).unwrap().child_pubkey;
+        let child = derive_child(&group, &legacy_chaincode(&group), &path)
+            .unwrap()
+            .child_pubkey;
+        let other_child = derive_child(&group, &legacy_chaincode(&group), &[0, 2])
+            .unwrap()
+            .child_pubkey;
         let sighash = [1u8; 32];
         for (tweak, spk) in [
             (
@@ -356,12 +388,56 @@ mod tests {
             assert!(sign_key_path_spend_with_local_shares(
                 &shares[..2],
                 &sighash,
+                &legacy_chaincode(&group),
                 &path,
                 tweak,
-                &spk
+                &spk,
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn the_spend_is_signed_under_the_requested_chaincode() {
+        let shares = dealer_shares(2, 3);
+        let group = group_of(&shares);
+        let path = [0u32, 1];
+        let chaincode = [7u8; 32];
+        let legacy = legacy_chaincode(&group);
+        assert_ne!(chaincode, legacy);
+        let tweak = TaprootTweak::default();
+        let sighash = [3u8; 32];
+        let spk_under = |cc: &[u8; 32]| {
+            tweak
+                .script_pubkey(&internal_key(&group, cc, &path).unwrap())
+                .unwrap()
+        };
+        let legacy_spk = spk_under(&legacy);
+        let spk = spk_under(&chaincode);
+        assert_ne!(spk, legacy_spk);
+
+        for (cc, script) in [(&chaincode, &legacy_spk), (&legacy, &spk)] {
+            assert!(sign_key_path_spend_with_local_shares(
+                &shares[..2],
+                &sighash,
+                cc,
+                &path,
+                tweak,
+                script
+            )
+            .is_err());
+        }
+        let sig = sign_key_path_spend_with_local_shares(
+            &shares[..2],
+            &sighash,
+            &chaincode,
+            &path,
+            tweak,
+            &spk,
+        )
+        .unwrap();
+        verify_key_path_signature(&sig, &sighash, &spk).unwrap();
+        assert!(verify_key_path_signature(&sig, &sighash, &legacy_spk).is_err());
     }
 
     /// The coordinator's side: shares tweaked independently by each signer,
@@ -378,6 +454,7 @@ mod tests {
                 tweak_public_key_package_at_path(
                     &shares[0].pubkey_package().unwrap(),
                     &group,
+                    &legacy_chaincode(&group),
                     &path,
                 )
                 .unwrap(),
@@ -386,8 +463,13 @@ mod tests {
                 .iter()
                 .map(|s| {
                     tweak.tweak_key_package(
-                        tweak_key_package_at_path(&s.key_package().unwrap(), &group, &path)
-                            .unwrap(),
+                        tweak_key_package_at_path(
+                            &s.key_package().unwrap(),
+                            &group,
+                            &legacy_chaincode(&group),
+                            &path,
+                        )
+                        .unwrap(),
                     )
                 })
                 .collect();
@@ -410,7 +492,9 @@ mod tests {
             let sig = frost_secp256k1_tr::aggregate(&package, &sig_shares, &pkp).unwrap();
             let sig: [u8; 64] = sig.serialize().unwrap().try_into().unwrap();
 
-            let child = derive_child(&group, &path).unwrap().child_pubkey;
+            let child = derive_child(&group, &legacy_chaincode(&group), &path)
+                .unwrap()
+                .child_pubkey;
             let spk = tweak.script_pubkey(&child).unwrap();
             verify_key_path_signature(&sig, &sighash, &spk).unwrap();
             assert_eq!(

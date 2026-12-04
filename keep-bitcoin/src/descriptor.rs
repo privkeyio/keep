@@ -6,7 +6,6 @@ use bitcoin::bip32::{ChainCode, ChildNumber, Fingerprint, Xpub};
 use bitcoin::hashes::{hash160, Hash};
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{Network, NetworkKind, XOnlyPublicKey};
-use keep_core::frost_bip32::deterministic_chaincode;
 use miniscript::{Descriptor, DescriptorPublicKey};
 
 use crate::address::AddressDerivation;
@@ -62,6 +61,7 @@ impl DescriptorExport {
 
     pub fn from_frost_wallet(
         group_pubkey: &[u8; 32],
+        chaincode: &[u8; 32],
         recovery: Option<&RecoveryConfig>,
         network: Network,
     ) -> Result<Self> {
@@ -72,13 +72,13 @@ impl DescriptorExport {
         let (descriptor, checksum) = match recovery {
             None => {
                 // #487 PR 4/4: emit a BIP-86-style HD taproot descriptor over
-                // the FROST group's own xpub (built from the deterministic
-                // chaincode in PR 1) so `/0/*` and `/1/*` derive distinct
-                // receive- and change-address chains. Downstream wallets
-                // walk the xpub with the standard BIP-32 rules, and the
-                // FROST signing loop applies the matching composite tweak
-                // (PR 2 + PR 3) at spend time.
-                let xpub = group_xpub_string(group_pubkey, network)?;
+                // the FROST group's own xpub (built from `chaincode`) so
+                // `/0/*` and `/1/*` derive distinct receive- and
+                // change-address chains. Downstream wallets walk the xpub
+                // with the standard BIP-32 rules, and the FROST signing loop
+                // applies the matching composite tweak (PR 2 + PR 3) at
+                // spend time.
+                let xpub = group_xpub_string(group_pubkey, chaincode, network)?;
                 let coin_type = if network == Network::Bitcoin { 0 } else { 1 };
                 canonicalize_descriptor(&format!(
                     "tr([{fingerprint}/86'/{coin_type}'/0']{xpub}/0/*)"
@@ -111,8 +111,12 @@ impl DescriptorExport {
     /// so callers exporting to other wallets (Sparrow, Electrum, BDK) can
     /// hand off just the xpub without also parsing back the wrapping
     /// descriptor.
-    pub fn frost_group_xpub(group_pubkey: &[u8; 32], network: Network) -> Result<String> {
-        group_xpub_string(group_pubkey, network)
+    pub fn frost_group_xpub(
+        group_pubkey: &[u8; 32],
+        chaincode: &[u8; 32],
+        network: Network,
+    ) -> Result<String> {
+        group_xpub_string(group_pubkey, chaincode, network)
     }
 
     pub fn external_descriptor(&self) -> &str {
@@ -281,15 +285,19 @@ pub fn change_script_at_index(
 }
 
 /// Build the raw Base58Check-encoded xpub for a FROST group by combining its
-/// x-only pubkey (lifted to its +even secp256k1 point) with the deterministic
-/// chaincode from #487 PR1. Depth 0, no parent, child number 0: this is the
-/// group's own xpub, not a derivation of anything above it.
+/// x-only pubkey (lifted to its +even secp256k1 point) with `chaincode`.
+/// Depth 0, no parent, child number 0: this is the group's own xpub, not a
+/// derivation of anything above it.
 ///
 /// Downstream wallets consume the xpub through the normal BIP-32 rules, and
 /// keep-frost-net's sign path applies the matching composite tweak (PR 2 +
 /// PR 3) so a `/0/N` receive-address spend produces a signature that BIP-340
 /// verifies against the address's key.
-fn group_xpub_string(group_pubkey: &[u8; 32], network: Network) -> Result<String> {
+fn group_xpub_string(
+    group_pubkey: &[u8; 32],
+    chaincode: &[u8; 32],
+    network: Network,
+) -> Result<String> {
     let network_kind = if network == Network::Bitcoin {
         NetworkKind::Main
     } else {
@@ -300,7 +308,7 @@ fn group_xpub_string(group_pubkey: &[u8; 32], network: Network) -> Result<String
     compressed[1..].copy_from_slice(group_pubkey);
     let public_key = PublicKey::from_slice(&compressed)
         .map_err(|e| BitcoinError::Descriptor(format!("group pubkey not on curve: {e}")))?;
-    let chain_code = ChainCode::from(deterministic_chaincode(group_pubkey));
+    let chain_code = ChainCode::from(*chaincode);
     let xpub = Xpub {
         network: network_kind,
         depth: 0,
@@ -382,6 +390,7 @@ fn canonicalize_descriptor(body: &str) -> Result<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keep_core::frost_bip32::legacy_chaincode;
 
     #[test]
     fn test_descriptor_export() {
@@ -413,8 +422,13 @@ mod tests {
             network: Network::Testnet,
         };
         // Real wallet descriptors are definite: tr(<xonly>,<tree>), no wildcard.
-        let export =
-            DescriptorExport::from_frost_wallet(&group, Some(&config), Network::Testnet).unwrap();
+        let export = DescriptorExport::from_frost_wallet(
+            &group,
+            &legacy_chaincode(&group),
+            Some(&config),
+            Network::Testnet,
+        )
+        .unwrap();
 
         let addr = descriptor_address(&export.descriptor, Network::Testnet).unwrap();
         assert!(addr.to_string().starts_with("tb1p"));
@@ -457,7 +471,7 @@ mod tests {
 
     /// #487 PR 4: the address a downstream wallet derives from the emitted
     /// descriptor at `/0/N` MUST have the x-only pubkey that
-    /// `keep_core::frost::bip32_signing::derive_child(group, &[0, N])`
+    /// `keep_core::frost::bip32_signing::derive_child(group, chaincode, &[0, N])`
     /// produces. If these ever drift, wallets receive to addresses that
     /// keep cannot sign for. Cross-check by pinning the descriptor and
     /// deriving both sides for a few leaves.
@@ -468,10 +482,18 @@ mod tests {
         use keep_core::frost::bip32_signing::derive_child;
 
         let group = test_group_pubkey();
-        let export = DescriptorExport::from_frost_wallet(&group, None, Network::Testnet).unwrap();
+        let export = DescriptorExport::from_frost_wallet(
+            &group,
+            &legacy_chaincode(&group),
+            None,
+            Network::Testnet,
+        )
+        .unwrap();
 
         // Extract the xpub embedded in the descriptor.
-        let xpub_str = DescriptorExport::frost_group_xpub(&group, Network::Testnet).unwrap();
+        let xpub_str =
+            DescriptorExport::frost_group_xpub(&group, &legacy_chaincode(&group), Network::Testnet)
+                .unwrap();
         let xpub: Xpub = xpub_str.parse().unwrap();
         assert!(
             export.descriptor.contains(xpub_str.as_str()),
@@ -480,7 +502,10 @@ mod tests {
 
         let secp = Secp256k1::verification_only();
         for leaf in [0u32, 1, 5, 100] {
-            let child_pubkey_bip32_signing = derive_child(&group, &[0, leaf]).unwrap().child_pubkey;
+            let child_pubkey_bip32_signing =
+                derive_child(&group, &legacy_chaincode(&group), &[0, leaf])
+                    .unwrap()
+                    .child_pubkey;
 
             let path = DerivationPath::from(vec![
                 ChildNumber::from_normal_idx(0).unwrap(),
@@ -495,7 +520,9 @@ mod tests {
             );
 
             let change_pubkey_bip32_signing =
-                derive_child(&group, &[1, leaf]).unwrap().child_pubkey;
+                derive_child(&group, &legacy_chaincode(&group), &[1, leaf])
+                    .unwrap()
+                    .child_pubkey;
 
             let change_path = DerivationPath::from(vec![
                 ChildNumber::from_normal_idx(1).unwrap(),
@@ -518,7 +545,13 @@ mod tests {
     #[test]
     fn change_script_at_index_uses_internal_branch() {
         let group = test_group_pubkey();
-        let export = DescriptorExport::from_frost_wallet(&group, None, Network::Testnet).unwrap();
+        let export = DescriptorExport::from_frost_wallet(
+            &group,
+            &legacy_chaincode(&group),
+            None,
+            Network::Testnet,
+        )
+        .unwrap();
         let external = export.external_descriptor();
         let net = Network::Testnet;
 
@@ -567,7 +600,13 @@ mod tests {
     #[test]
     fn frost_wallet_mainnet_descriptor_uses_coin_type_0() {
         let group = test_group_pubkey();
-        let export = DescriptorExport::from_frost_wallet(&group, None, Network::Bitcoin).unwrap();
+        let export = DescriptorExport::from_frost_wallet(
+            &group,
+            &legacy_chaincode(&group),
+            None,
+            Network::Bitcoin,
+        )
+        .unwrap();
 
         let fingerprint = export.fingerprint;
         assert!(
@@ -598,7 +637,9 @@ mod tests {
         use bitcoin::secp256k1::Secp256k1;
 
         let group = test_group_pubkey();
-        let xpub_str = DescriptorExport::frost_group_xpub(&group, Network::Testnet).unwrap();
+        let xpub_str =
+            DescriptorExport::frost_group_xpub(&group, &legacy_chaincode(&group), Network::Testnet)
+                .unwrap();
         let xpub: Xpub = xpub_str.parse().unwrap();
         let secp = Secp256k1::verification_only();
 
@@ -641,6 +682,99 @@ mod tests {
         kp.x_only_public_key().0.serialize()
     }
 
+    #[test]
+    fn legacy_chaincode_wallet_golden_values() {
+        use keep_core::frost::taproot::{internal_key, TaprootTweak};
+
+        let group = test_group_pubkey();
+        assert_eq!(
+            hex::encode(group),
+            "5be5e9478209674a96e60f1f037f6176540fd001fa1d64694770c56a7709c42c"
+        );
+        let chaincode = legacy_chaincode(&group);
+        let net = Network::Testnet;
+
+        assert_eq!(
+            DescriptorExport::frost_group_xpub(&group, &chaincode, net).unwrap(),
+            "tpubD6NzVbkrYhZ4XGBb8FhN5LCpWXaJ3fmWtGVTodD2qVbRe42xDpc42GWgLj1tf6t57pbsqMaPqEd7F7QQusq59PBRfesEQUqkJX3SpoKK3Js"
+        );
+        assert_eq!(
+            DescriptorExport::frost_group_xpub(&group, &chaincode, Network::Bitcoin).unwrap(),
+            "xpub661MyMwAqRbcFTzjg4iGsQsTBQUe4HGTLduAT59tVaqXtmNF9bkxspqr6gw78bvqKv4yDn4XJ8o4YvuoX1yqFwj8c47vixBWiZT34jytT3g"
+        );
+
+        let export = DescriptorExport::from_frost_wallet(&group, &chaincode, None, net).unwrap();
+        assert_eq!(
+            export.descriptor,
+            "tr([9943c0d2/86'/1'/0']tpubD6NzVbkrYhZ4XGBb8FhN5LCpWXaJ3fmWtGVTodD2qVbRe42xDpc42GWgLj1tf6t57pbsqMaPqEd7F7QQusq59PBRfesEQUqkJX3SpoKK3Js/0/*)#tqpv30cu"
+        );
+
+        let receive = "tb1p0xttfvf8zd55kkue2e8n0x2327verlcytp9f4la9efz94adfkftsptkhf3";
+        let change = "tb1pj6ymwtvpuv0rrk2pdmc3y9mvjf2f28ne6g7d6c40vyfgmgcn5q9sfak6ps";
+        let internal = export.internal_descriptor().unwrap();
+        assert_eq!(
+            descriptor_address_at_index(export.external_descriptor(), net, 0)
+                .unwrap()
+                .to_string(),
+            receive
+        );
+        assert_eq!(
+            descriptor_address_at_index(&internal, net, 0)
+                .unwrap()
+                .to_string(),
+            change
+        );
+
+        for (path, expected) in [([0u32, 0], receive), ([1, 0], change)] {
+            let key = internal_key(&group, &chaincode, &path).unwrap();
+            let spk = TaprootTweak::default().script_pubkey(&key).unwrap();
+            assert_eq!(
+                bitcoin::Address::from_script(&spk, net)
+                    .unwrap()
+                    .to_string(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn frost_wallet_uses_the_given_chaincode() {
+        use keep_core::frost::taproot::{internal_key, TaprootTweak};
+
+        let group = test_group_pubkey();
+        let chaincode = [7u8; 32];
+        let legacy = legacy_chaincode(&group);
+        assert_ne!(chaincode, legacy);
+        let net = Network::Testnet;
+
+        let xpub: Xpub = DescriptorExport::frost_group_xpub(&group, &chaincode, net)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(xpub.chain_code.to_bytes(), chaincode);
+
+        let export = DescriptorExport::from_frost_wallet(&group, &chaincode, None, net).unwrap();
+        assert!(export.descriptor.contains(&xpub.to_string()));
+        let internal = export.internal_descriptor().unwrap();
+        let script = |cc: &[u8; 32], path: [u32; 2]| {
+            TaprootTweak::default()
+                .script_pubkey(&internal_key(&group, cc, &path).unwrap())
+                .unwrap()
+        };
+        for n in [0u32, 3] {
+            let receive = descriptor_address_at_index(export.external_descriptor(), net, n)
+                .unwrap()
+                .script_pubkey();
+            let change = descriptor_address_at_index(&internal, net, n)
+                .unwrap()
+                .script_pubkey();
+            assert_eq!(receive, script(&chaincode, [0, n]));
+            assert_eq!(change, script(&chaincode, [1, n]));
+            assert_ne!(receive, script(&legacy, [0, n]));
+            assert_ne!(change, script(&legacy, [1, n]));
+        }
+    }
+
     fn test_keypair(seed: u8) -> [u8; 32] {
         use bitcoin::secp256k1::{Keypair, Secp256k1};
         let secp = Secp256k1::new();
@@ -657,8 +791,13 @@ mod tests {
         // than a static `tr(xonly)`, so `/0/*` and `/1/*` derive distinct
         // receive- and change-address chains.
         let group_pk = test_group_pubkey();
-        let export =
-            DescriptorExport::from_frost_wallet(&group_pk, None, Network::Testnet).unwrap();
+        let export = DescriptorExport::from_frost_wallet(
+            &group_pk,
+            &legacy_chaincode(&group_pk),
+            None,
+            Network::Testnet,
+        )
+        .unwrap();
 
         // Fingerprint is the same lift-then-hash rule as always.
         let fingerprint = DescriptorExport::pubkey_fingerprint(&group_pk);
@@ -703,9 +842,13 @@ mod tests {
             network: Network::Testnet,
         };
 
-        let export =
-            DescriptorExport::from_frost_wallet(&group_pk, Some(&config), Network::Testnet)
-                .unwrap();
+        let export = DescriptorExport::from_frost_wallet(
+            &group_pk,
+            &legacy_chaincode(&group_pk),
+            Some(&config),
+            Network::Testnet,
+        )
+        .unwrap();
 
         let xonly = XOnlyPublicKey::from_slice(&group_pk).unwrap();
         assert!(export.descriptor.starts_with(&format!("tr({xonly},")));
@@ -860,8 +1003,13 @@ mod tests {
             network: Network::Signet,
         };
 
-        let export =
-            DescriptorExport::from_frost_wallet(&group_pk, Some(&config), Network::Signet).unwrap();
+        let export = DescriptorExport::from_frost_wallet(
+            &group_pk,
+            &legacy_chaincode(&group_pk),
+            Some(&config),
+            Network::Signet,
+        )
+        .unwrap();
 
         let external = export.external_descriptor().to_string();
 
@@ -897,8 +1045,13 @@ mod tests {
     #[test]
     fn test_frost_wallet_descriptor_has_checksum() {
         let group_pk = test_group_pubkey();
-        let export =
-            DescriptorExport::from_frost_wallet(&group_pk, None, Network::Testnet).unwrap();
+        let export = DescriptorExport::from_frost_wallet(
+            &group_pk,
+            &legacy_chaincode(&group_pk),
+            None,
+            Network::Testnet,
+        )
+        .unwrap();
 
         assert!(export.descriptor.contains('#'));
         assert_eq!(export.checksum.len(), 8);
@@ -938,9 +1091,13 @@ mod tests {
                         .collect(),
                     network: Network::Testnet,
                 };
-                let export =
-                    DescriptorExport::from_frost_wallet(&group_pk, Some(&config), Network::Testnet)
-                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                let export = DescriptorExport::from_frost_wallet(
+                    &group_pk,
+                    &legacy_chaincode(&group_pk),
+                    Some(&config),
+                    Network::Testnet,
+                )
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
                 let (reparsed, _) = canonicalize_descriptor(&export.descriptor)
                     .unwrap_or_else(|e| panic!("{label}: {e}"));
                 assert_eq!(reparsed, export.descriptor, "{label}");

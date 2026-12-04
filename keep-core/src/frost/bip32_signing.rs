@@ -38,7 +38,7 @@ use zeroize::Zeroizing;
 
 use super::SharePackage;
 use crate::error::{KeepError, Result};
-use crate::frost_bip32::{derive_path_composite, deterministic_chaincode, CompositeDerivation};
+use crate::frost_bip32::{derive_path_composite, CompositeDerivation};
 
 /// Parity-adjust the aggregate BIP-32 tweak for the group's true verifying
 /// key and return it as a `bitcoin::secp256k1::Scalar` for both the point
@@ -148,11 +148,13 @@ fn tweak_key_package(kp: &KeyPackage, tweak: &[u8; 32]) -> Result<KeyPackage> {
 }
 
 /// Derive the child pubkey and aggregate tweak for a group at a given BIP-32
-/// unhardened path, using the deterministic chaincode
-/// (`crate::frost_bip32::deterministic_chaincode`).
-pub fn derive_child(group_pubkey: &[u8; 32], path: &[u32]) -> Result<CompositeDerivation> {
-    let cc = deterministic_chaincode(group_pubkey);
-    derive_path_composite(group_pubkey, &cc, path)
+/// unhardened path below the group xpub built from `chaincode`.
+pub fn derive_child(
+    group_pubkey: &[u8; 32],
+    chaincode: &[u8; 32],
+    path: &[u32],
+) -> Result<CompositeDerivation> {
+    derive_path_composite(group_pubkey, chaincode, path)
         .map_err(|e| KeepError::Frost(format!("BIP-32 child derivation failed: {e}")))
 }
 
@@ -163,12 +165,13 @@ pub fn derive_child(group_pubkey: &[u8; 32], path: &[u32]) -> Result<CompositeDe
 pub fn tweak_key_package_at_path(
     kp: &KeyPackage,
     group_pubkey: &[u8; 32],
+    chaincode: &[u8; 32],
     path: &[u32],
 ) -> Result<KeyPackage> {
     if path.is_empty() {
         return Ok(kp.clone());
     }
-    let composite = derive_child(group_pubkey, path)?;
+    let composite = derive_child(group_pubkey, chaincode, path)?;
     tweak_key_package(kp, &composite.aggregate_tweak)
 }
 
@@ -179,12 +182,13 @@ pub fn tweak_key_package_at_path(
 pub fn tweak_public_key_package_at_path(
     pkp: &PublicKeyPackage,
     group_pubkey: &[u8; 32],
+    chaincode: &[u8; 32],
     path: &[u32],
 ) -> Result<PublicKeyPackage> {
     if path.is_empty() {
         return Ok(pkp.clone());
     }
-    let composite = derive_child(group_pubkey, path)?;
+    let composite = derive_child(group_pubkey, chaincode, path)?;
     let secp = Secp256k1::verification_only();
 
     // Same y-parity handling as `tweak_key_package`: when the group's real
@@ -241,6 +245,7 @@ pub fn tweak_public_key_package_at_path(
 pub fn sign_with_local_shares_at_path(
     shares: &[SharePackage],
     message: &[u8],
+    chaincode: &[u8; 32],
     path: &[u32],
 ) -> Result<[u8; 64]> {
     if shares.is_empty() {
@@ -266,7 +271,7 @@ pub fn sign_with_local_shares_at_path(
     let signing_shares = &shares[..threshold];
 
     let group_pubkey = shares[0].group_pubkey();
-    let composite = derive_child(group_pubkey, path)?;
+    let composite = derive_child(group_pubkey, chaincode, path)?;
 
     // Deserialize + tweak every KeyPackage up front so a single bad share
     // fails before we mutate any signing state.
@@ -302,6 +307,7 @@ pub fn sign_with_local_shares_at_path(
 mod tests {
     use super::*;
     use crate::frost::{ThresholdConfig, TrustedDealer};
+    use crate::frost_bip32::legacy_chaincode;
 
     fn make_shares(threshold: u16, total: u16) -> Vec<SharePackage> {
         let config = ThresholdConfig::new(threshold, total).unwrap();
@@ -320,9 +326,15 @@ mod tests {
         let group = *shares[0].group_pubkey();
         let message = [0x11u8; 32];
 
-        let sig = sign_with_local_shares_at_path(&shares[..2], &message, &[0, 5]).unwrap();
+        let sig = sign_with_local_shares_at_path(
+            &shares[..2],
+            &message,
+            &legacy_chaincode(shares[0].group_pubkey()),
+            &[0, 5],
+        )
+        .unwrap();
 
-        let composite = derive_child(&group, &[0, 5]).unwrap();
+        let composite = derive_child(&group, &legacy_chaincode(&group), &[0, 5]).unwrap();
         // Redundant with the check baked into the helper, but leaves an
         // explicit at-rest assertion in the test suite that a
         // /0/5-derived signature verifies where a /0/5-derived address
@@ -343,7 +355,13 @@ mod tests {
         let group = *shares[0].group_pubkey();
         let message = [0x22u8; 32];
 
-        let sig = sign_with_local_shares_at_path(&shares[..2], &message, &[0, 7]).unwrap();
+        let sig = sign_with_local_shares_at_path(
+            &shares[..2],
+            &message,
+            &legacy_chaincode(shares[0].group_pubkey()),
+            &[0, 7],
+        )
+        .unwrap();
 
         let secp = Secp256k1::verification_only();
         let sig = Signature::from_slice(&sig).unwrap();
@@ -365,12 +383,28 @@ mod tests {
         let group = *shares[0].group_pubkey();
         let message = [0x33u8; 32];
 
-        let sig_ext = sign_with_local_shares_at_path(&shares[..2], &message, &[0, 4]).unwrap();
-        let sig_int = sign_with_local_shares_at_path(&shares[..2], &message, &[1, 4]).unwrap();
+        let sig_ext = sign_with_local_shares_at_path(
+            &shares[..2],
+            &message,
+            &legacy_chaincode(shares[0].group_pubkey()),
+            &[0, 4],
+        )
+        .unwrap();
+        let sig_int = sign_with_local_shares_at_path(
+            &shares[..2],
+            &message,
+            &legacy_chaincode(shares[0].group_pubkey()),
+            &[1, 4],
+        )
+        .unwrap();
         assert_ne!(sig_ext, sig_int);
 
-        let ext_child = derive_child(&group, &[0, 4]).unwrap().child_pubkey;
-        let int_child = derive_child(&group, &[1, 4]).unwrap().child_pubkey;
+        let ext_child = derive_child(&group, &legacy_chaincode(&group), &[0, 4])
+            .unwrap()
+            .child_pubkey;
+        let int_child = derive_child(&group, &legacy_chaincode(&group), &[1, 4])
+            .unwrap()
+            .child_pubkey;
         assert_ne!(ext_child, int_child);
     }
 
@@ -383,9 +417,15 @@ mod tests {
         let group = *shares[0].group_pubkey();
         let message = [0x44u8; 32];
 
-        let sig = sign_with_local_shares_at_path(&shares[..3], &message, &[1, 99]).unwrap();
+        let sig = sign_with_local_shares_at_path(
+            &shares[..3],
+            &message,
+            &legacy_chaincode(shares[0].group_pubkey()),
+            &[1, 99],
+        )
+        .unwrap();
 
-        let composite = derive_child(&group, &[1, 99]).unwrap();
+        let composite = derive_child(&group, &legacy_chaincode(&group), &[1, 99]).unwrap();
         let secp = Secp256k1::verification_only();
         let sig = Signature::from_slice(&sig).unwrap();
         let xonly = XOnlyPublicKey::from_slice(&composite.child_pubkey).unwrap();
@@ -416,9 +456,15 @@ mod tests {
             exercised_odd_y = true;
             let group = *shares[0].group_pubkey();
 
-            let sig = sign_with_local_shares_at_path(&shares[..2], &message, &[0, 9]).unwrap();
+            let sig = sign_with_local_shares_at_path(
+                &shares[..2],
+                &message,
+                &legacy_chaincode(shares[0].group_pubkey()),
+                &[0, 9],
+            )
+            .unwrap();
 
-            let composite = derive_child(&group, &[0, 9]).unwrap();
+            let composite = derive_child(&group, &legacy_chaincode(&group), &[0, 9]).unwrap();
             let secp = Secp256k1::verification_only();
             let sig = Signature::from_slice(&sig).unwrap();
             let xonly = XOnlyPublicKey::from_slice(&composite.child_pubkey).unwrap();
@@ -463,12 +509,20 @@ mod tests {
             let group = *shares[0].group_pubkey();
 
             let pkp = shares[0].pubkey_package().unwrap();
-            let tweaked_pkp = tweak_public_key_package_at_path(&pkp, &group, &path).unwrap();
+            let tweaked_pkp =
+                tweak_public_key_package_at_path(&pkp, &group, &legacy_chaincode(&group), &path)
+                    .unwrap();
 
             let tweaked_kps: Vec<KeyPackage> = shares[..2]
                 .iter()
                 .map(|s| {
-                    tweak_key_package_at_path(&s.key_package().unwrap(), &group, &path).unwrap()
+                    tweak_key_package_at_path(
+                        &s.key_package().unwrap(),
+                        &group,
+                        &legacy_chaincode(&group),
+                        &path,
+                    )
+                    .unwrap()
                 })
                 .collect();
 
@@ -495,7 +549,7 @@ mod tests {
                 frost_secp256k1_tr::aggregate(&signing_package, &sig_shares, &tweaked_pkp).unwrap();
             let serialized = signature.serialize().unwrap();
 
-            let composite = derive_child(&group, &path).unwrap();
+            let composite = derive_child(&group, &legacy_chaincode(&group), &path).unwrap();
             let secp = Secp256k1::verification_only();
             let sig = Signature::from_slice(serialized.as_slice()).unwrap();
             let xonly = XOnlyPublicKey::from_slice(&composite.child_pubkey).unwrap();
@@ -509,14 +563,84 @@ mod tests {
         );
     }
 
+    /// With a chaincode other than the legacy one, the tweaked shares sign under
+    /// the key `bitcoin::bip32::Xpub::derive_pub` gives for an xpub carrying
+    /// that chaincode, and the tweaked public key package verifies under it.
+    #[test]
+    fn non_legacy_chaincode_signs_under_the_bip32_reference_child() {
+        use bitcoin::bip32::{ChainCode, ChildNumber, DerivationPath, Xpub};
+        use bitcoin::NetworkKind;
+
+        let shares = make_shares(2, 3);
+        let group = *shares[0].group_pubkey();
+        let chaincode = [7u8; 32];
+        assert_ne!(chaincode, legacy_chaincode(&group));
+        let path = [1u32, 6];
+
+        let mut compressed = [0u8; 33];
+        compressed[0] = 0x02;
+        compressed[1..].copy_from_slice(&group);
+        let xpub = Xpub {
+            network: NetworkKind::Main,
+            depth: 0,
+            parent_fingerprint: Default::default(),
+            child_number: ChildNumber::from_normal_idx(0).unwrap(),
+            public_key: bitcoin::secp256k1::PublicKey::from_slice(&compressed).unwrap(),
+            chain_code: ChainCode::from(chaincode),
+        };
+        let secp = Secp256k1::verification_only();
+        let bip32_path: DerivationPath = path
+            .iter()
+            .map(|i| ChildNumber::from_normal_idx(*i).unwrap())
+            .collect::<Vec<_>>()
+            .into();
+        let reference = xpub
+            .derive_pub(&secp, &bip32_path)
+            .unwrap()
+            .public_key
+            .x_only_public_key()
+            .0;
+
+        let child = derive_child(&group, &chaincode, &path)
+            .unwrap()
+            .child_pubkey;
+        assert_eq!(child, reference.serialize());
+        let legacy_child = derive_child(&group, &legacy_chaincode(&group), &path)
+            .unwrap()
+            .child_pubkey;
+        assert_ne!(child, legacy_child);
+
+        let message = [0x99u8; 32];
+        let sig =
+            sign_with_local_shares_at_path(&shares[..2], &message, &chaincode, &path).unwrap();
+        let sig = Signature::from_slice(&sig).unwrap();
+        let msg = Message::from_digest(message);
+        secp.verify_schnorr(&sig, &msg, &reference).unwrap();
+
+        let pkp = tweak_public_key_package_at_path(
+            &shares[0].pubkey_package().unwrap(),
+            &group,
+            &chaincode,
+            &path,
+        )
+        .unwrap();
+        let vk = pkp.verifying_key().serialize().unwrap();
+        assert_eq!(&vk[1..33], &reference.serialize()[..]);
+    }
+
     /// Fewer shares than the threshold refuses without ever computing a
     /// composite tweak or emitting a partial signature.
     #[test]
     fn below_threshold_refuses() {
         let shares = make_shares(2, 3);
         let message = [0x55u8; 32];
-        let err = sign_with_local_shares_at_path(&shares[..1], &message, &[0, 0])
-            .expect_err("below threshold must be refused");
+        let err = sign_with_local_shares_at_path(
+            &shares[..1],
+            &message,
+            &legacy_chaincode(shares[0].group_pubkey()),
+            &[0, 0],
+        )
+        .expect_err("below threshold must be refused");
         assert!(matches!(err, KeepError::Frost(_)));
     }
 
@@ -525,8 +649,13 @@ mod tests {
     fn empty_path_refuses() {
         let shares = make_shares(2, 3);
         let message = [0x66u8; 32];
-        let err = sign_with_local_shares_at_path(&shares[..2], &message, &[])
-            .expect_err("empty path must be refused");
+        let err = sign_with_local_shares_at_path(
+            &shares[..2],
+            &message,
+            &legacy_chaincode(shares[0].group_pubkey()),
+            &[],
+        )
+        .expect_err("empty path must be refused");
         assert!(matches!(err, KeepError::Frost(_)));
     }
 }

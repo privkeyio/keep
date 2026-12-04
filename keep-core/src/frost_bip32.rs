@@ -71,12 +71,12 @@ pub const HARDENED_INDEX_START: u32 = 0x8000_0000;
 /// path (see #487) from forcing unbounded HMAC-SHA512 + EC work on a signer.
 pub const MAX_DERIVATION_DEPTH: usize = 255;
 
-/// Derive the deterministic 32-byte chaincode for a FROST group key.
+/// Chaincode used by groups created before per-group chaincodes.
 ///
 /// `group_pubkey` is the BIP-340 x-only 32-byte aggregated FROST group key.
 /// The result is a domain-separated sha256 hash so a chaincode collision
 /// implies a sha256 collision.
-pub fn deterministic_chaincode(group_pubkey: &[u8; 32]) -> [u8; 32] {
+pub fn legacy_chaincode(group_pubkey: &[u8; 32]) -> [u8; 32] {
     let mut engine = sha256::Hash::engine();
     engine.input(CHAINCODE_DOMAIN);
     engine.input(group_pubkey);
@@ -353,8 +353,8 @@ mod tests {
     #[test]
     fn chaincode_is_deterministic() {
         let group = stable_group_pubkey();
-        let cc1 = deterministic_chaincode(&group);
-        let cc2 = deterministic_chaincode(&group);
+        let cc1 = legacy_chaincode(&group);
+        let cc2 = legacy_chaincode(&group);
         assert_eq!(cc1, cc2);
     }
 
@@ -365,7 +365,7 @@ mod tests {
         let a = stable_group_pubkey();
         let mut b = a;
         b[0] ^= 0x01;
-        assert_ne!(deterministic_chaincode(&a), deterministic_chaincode(&b));
+        assert_ne!(legacy_chaincode(&a), legacy_chaincode(&b));
     }
 
     /// Hardened indexes are refused, not silently accepted. This is
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn hardened_index_refused() {
         let group = stable_group_pubkey();
-        let cc = deterministic_chaincode(&group);
+        let cc = legacy_chaincode(&group);
         let err = derive_child(&group, &cc, HARDENED_INDEX_START)
             .expect_err("hardened index must be refused");
         assert!(matches!(err, KeepError::Frost(_)));
@@ -387,7 +387,7 @@ mod tests {
     #[test]
     fn distinct_indexes_yield_distinct_child_pubkeys() {
         let group = stable_group_pubkey();
-        let cc = deterministic_chaincode(&group);
+        let cc = legacy_chaincode(&group);
         let a = derive_child(&group, &cc, 0).unwrap().child_pubkey;
         let b = derive_child(&group, &cc, 1).unwrap().child_pubkey;
         let c = derive_child(&group, &cc, 2).unwrap().child_pubkey;
@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn external_and_internal_chains_diverge_at_matching_leaf() {
         let group = stable_group_pubkey();
-        let cc = deterministic_chaincode(&group);
+        let cc = legacy_chaincode(&group);
         for leaf in 0u32..8 {
             let external = derive_path(&group, &cc, &[0, leaf]).unwrap().child_pubkey;
             let internal = derive_path(&group, &cc, &[1, leaf]).unwrap().child_pubkey;
@@ -435,7 +435,7 @@ mod tests {
     /// Assert our derivation matches `bitcoin::bip32::Xpub::derive_pub` byte for
     /// byte across a spread of single- and multi-level unhardened paths.
     fn assert_matches_bip32_reference(group: [u8; 32]) {
-        let cc = deterministic_chaincode(&group);
+        let cc = legacy_chaincode(&group);
         let xpub = ref_xpub_for(&group, &cc);
         let secp = Secp256k1::verification_only();
 
@@ -494,7 +494,7 @@ mod tests {
                 let sk = SecretKey::from_slice(&[seed; 32]).ok()?;
                 let (xonly, _) = sk.x_only_public_key(&secp);
                 let g = xonly.serialize();
-                let cc = deterministic_chaincode(&g);
+                let cc = legacy_chaincode(&g);
                 let child0 = ref_xpub_for(&g, &cc)
                     .derive_pub(&secp, &[ChildNumber::from_normal_idx(0).unwrap()])
                     .unwrap();
@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn tweak_reproduces_child_when_applied_to_parent() {
         let group = stable_group_pubkey();
-        let cc = deterministic_chaincode(&group);
+        let cc = legacy_chaincode(&group);
         let step = derive_child(&group, &cc, 7).unwrap();
 
         let mut compressed = [0u8; 33];
@@ -531,7 +531,7 @@ mod tests {
     #[test]
     fn empty_path_refused() {
         let group = stable_group_pubkey();
-        let cc = deterministic_chaincode(&group);
+        let cc = legacy_chaincode(&group);
         assert!(derive_path(&group, &cc, &[]).is_err());
         assert!(derive_path_composite(&group, &cc, &[]).is_err());
     }
@@ -541,7 +541,7 @@ mod tests {
     #[test]
     fn overlong_path_refused() {
         let group = stable_group_pubkey();
-        let cc = deterministic_chaincode(&group);
+        let cc = legacy_chaincode(&group);
         let too_long = vec![0u32; MAX_DERIVATION_DEPTH + 1];
         assert!(derive_path(&group, &cc, &too_long).is_err());
         assert!(derive_path_composite(&group, &cc, &too_long).is_err());
@@ -555,7 +555,7 @@ mod tests {
     #[test]
     fn composite_tweak_reproduces_terminal_child_point() {
         let group = stable_group_pubkey();
-        let cc = deterministic_chaincode(&group);
+        let cc = legacy_chaincode(&group);
         for path in &[
             &[0u32][..],
             &[1u32][..],
@@ -602,7 +602,7 @@ mod tests {
     #[test]
     fn composite_matches_stepwise_tweak_at_depth_one() {
         let group = stable_group_pubkey();
-        let cc = deterministic_chaincode(&group);
+        let cc = legacy_chaincode(&group);
         for &index in &[0u32, 1, 2, 7, 42, 100_000] {
             let step = derive_child(&group, &cc, index).unwrap();
             let composite = derive_path_composite(&group, &cc, &[index]).unwrap();
@@ -615,7 +615,7 @@ mod tests {
     #[test]
     fn composite_tweaks_differ_across_paths() {
         let group = stable_group_pubkey();
-        let cc = deterministic_chaincode(&group);
+        let cc = legacy_chaincode(&group);
         let a = derive_path_composite(&group, &cc, &[0, 0])
             .unwrap()
             .aggregate_tweak;

@@ -88,8 +88,12 @@ async fn derivation_path_signing_completes_over_memory_transport() {
         Err(_) => panic!("BIP-32 signing timed out"),
     };
 
-    let composite =
-        keep_core::frost::bip32_signing::derive_child(&group_pubkey, &derivation_path).unwrap();
+    let composite = keep_core::frost::bip32_signing::derive_child(
+        &group_pubkey,
+        &keep_core::frost_bip32::legacy_chaincode(&group_pubkey),
+        &derivation_path,
+    )
+    .unwrap();
 
     use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1, XOnlyPublicKey};
     let secp = Secp256k1::verification_only();
