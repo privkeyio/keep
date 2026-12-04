@@ -5385,6 +5385,7 @@ mod tests {
             structured_payload: None,
             derivation_path: Vec::new(),
             taproot_tweak: None,
+            wallet_chain: None,
         };
         let peer = nostr_sdk::Keys::generate().public_key();
         hooks.pre_sign(&session).unwrap();
@@ -5456,6 +5457,7 @@ mod tests {
             structured_payload: None,
             derivation_path: Vec::new(),
             taproot_tweak: None,
+            wallet_chain: None,
         };
         let mut answer = |engage: bool| {
             let mobile = Arc::clone(&mobile);

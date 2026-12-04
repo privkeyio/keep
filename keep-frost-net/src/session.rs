@@ -11,6 +11,7 @@ use frost_secp256k1_tr::{
     Identifier, Signature, SigningPackage,
 };
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::error::{FrostNetError, Result};
 use crate::nonce_store::NonceStore;
@@ -57,8 +58,17 @@ pub fn derive_session_id_salted(
 /// first byte is below 0x80 and no path can be read as a tweak or the reverse.
 const SALT_TAPROOT_MARKER: [u8; 3] = [0xff, b'T', b'R'];
 
-fn salt_suffix(path: &[u32], tweak: Option<&TaprootTweakPayload>) -> Vec<u8> {
-    let mut suffix = Vec::with_capacity(path.len() * 4 + 36);
+/// Marks the wallet chain in a session salt, after the path and the tweak. The
+/// tweak's encoding is 4 or 36 bytes and the chain's 35, so a salt with a chain
+/// is never a multiple of four past the attempt while one without is.
+const SALT_CHAIN_MARKER: [u8; 3] = [0xff, b'W', b'C'];
+
+fn salt_suffix(
+    path: &[u32],
+    tweak: Option<&TaprootTweakPayload>,
+    wallet_chain: Option<&[u8; 32]>,
+) -> Vec<u8> {
+    let mut suffix = Vec::with_capacity(path.len() * 4 + 71);
     for index in path {
         suffix.extend_from_slice(&index.to_be_bytes());
     }
@@ -72,27 +82,42 @@ fn salt_suffix(path: &[u32], tweak: Option<&TaprootTweakPayload>) -> Vec<u8> {
             }
         }
     }
+    if let Some(chain) = wallet_chain {
+        suffix.extend_from_slice(&SALT_CHAIN_MARKER);
+        suffix.extend_from_slice(chain);
+    }
     suffix
 }
 
 /// The salt a requester sends with `attempt` of a request at `path` with
-/// `tweak`: empty for a first attempt under the group key itself (the id peers
-/// that predate salting derive), otherwise the attempt followed by the path and
-/// the tweak. Folding the path and tweak in gives requests for different keys
-/// over one digest distinct session ids.
-pub fn session_salt(attempt: u64, path: &[u32], tweak: Option<&TaprootTweakPayload>) -> Vec<u8> {
-    if attempt == 0 && path.is_empty() && tweak.is_none() {
+/// `tweak` on `wallet_chain`: empty for a first attempt under the group key
+/// itself (the id peers that predate salting derive), otherwise the attempt
+/// followed by the path, the tweak and the chain. Folding them in gives
+/// requests for different keys over one digest distinct session ids. With no
+/// chain (the legacy one) the salt is the one peers that predate chains send.
+pub fn session_salt(
+    attempt: u64,
+    path: &[u32],
+    tweak: Option<&TaprootTweakPayload>,
+    wallet_chain: Option<&[u8; 32]>,
+) -> Vec<u8> {
+    if attempt == 0 && path.is_empty() && tweak.is_none() && wallet_chain.is_none() {
         return Vec::new();
     }
     let mut salt = attempt.to_be_bytes().to_vec();
-    salt.extend_from_slice(&salt_suffix(path, tweak));
+    salt.extend_from_slice(&salt_suffix(path, tweak, wallet_chain));
     salt
 }
 
-/// Whether `salt` is one [`session_salt`] produces for `path` and `tweak` at
-/// some attempt, so the session id the responder validates against it is bound
-/// to the key the request asks it to sign with.
-pub fn salt_binds(salt: &[u8], path: &[u32], tweak: Option<&TaprootTweakPayload>) -> bool {
+/// Whether `salt` is one [`session_salt`] produces for `path`, `tweak` and
+/// `wallet_chain` at some attempt, so the session id the responder validates
+/// against it is bound to the key the request asks it to sign with.
+pub fn salt_binds(
+    salt: &[u8],
+    path: &[u32],
+    tweak: Option<&TaprootTweakPayload>,
+    wallet_chain: Option<&[u8; 32]>,
+) -> bool {
     // The marker is unambiguous only after unhardened path indexes.
     if path
         .iter()
@@ -101,9 +126,9 @@ pub fn salt_binds(salt: &[u8], path: &[u32], tweak: Option<&TaprootTweakPayload>
         return false;
     }
     if salt.is_empty() {
-        return path.is_empty() && tweak.is_none();
+        return path.is_empty() && tweak.is_none() && wallet_chain.is_none();
     }
-    salt.len() >= 8 && salt[8..] == salt_suffix(path, tweak)[..]
+    salt.len() >= 8 && salt[8..] == salt_suffix(path, tweak, wallet_chain)[..]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +182,10 @@ pub struct NetworkSession {
     /// The BIP-341 tweak of a key-path spend, applied after the path tweak, so
     /// round 2 and aggregation use the key the round-1 commitment was made for.
     taproot_tweak: Option<TaprootTweakPayload>,
+    /// The chaincode `derivation_path` derives under, resolved from this node's
+    /// own state when the session was created. Never cached: a session with a
+    /// path is not restored from the cache.
+    wallet_chaincode: Option<Zeroizing<[u8; 32]>>,
     state: SessionState,
     created_at: Instant,
     timeout: Duration,
@@ -184,6 +213,7 @@ impl NetworkSession {
             participants,
             derivation_path: Vec::new(),
             taproot_tweak: None,
+            wallet_chaincode: None,
             state: SessionState::AwaitingCommitments,
             created_at: Instant::now(),
             timeout: Duration::from_secs(30),
@@ -254,6 +284,14 @@ impl NetworkSession {
 
     pub fn set_taproot_tweak(&mut self, tweak: Option<TaprootTweakPayload>) {
         self.taproot_tweak = tweak;
+    }
+
+    pub fn wallet_chaincode(&self) -> Option<&[u8; 32]> {
+        self.wallet_chaincode.as_deref()
+    }
+
+    pub fn set_wallet_chaincode(&mut self, chaincode: [u8; 32]) {
+        self.wallet_chaincode = Some(Zeroizing::new(chaincode));
     }
 
     pub fn state(&self) -> SessionState {
@@ -706,6 +744,7 @@ impl NetworkSession {
             participants: cached.participants,
             derivation_path: cached.derivation_path,
             taproot_tweak: cached.taproot_tweak,
+            wallet_chaincode: None,
             state: cached.state,
             created_at: Instant::now(),
             timeout: Duration::from_secs(30),
@@ -1046,52 +1085,69 @@ mod tests {
     use super::*;
     use crate::nonce_store::MemoryNonceStore;
 
-    /// Every (path, tweak) combination gets its own salt, at every attempt, and
-    /// only that salt is accepted for it. Includes the pair a marker that could
-    /// start a path index would confuse: a tweak against a path one index longer
-    /// whose last index spells the marker and flag. Paths here are unhardened,
-    /// as protocol validation guarantees before any salt is checked.
+    /// Every (path, tweak, chain) combination gets its own salt, at every
+    /// attempt, and only that salt is accepted for it. Includes the pair a
+    /// marker that could start a path index would confuse: a tweak against a
+    /// path one index longer whose last index spells the marker and flag. Paths
+    /// here are unhardened, as protocol validation guarantees before any salt
+    /// is checked. A salt without a chain is what a peer that predates chains
+    /// sends and checks, so a chain's salt never binds without it.
     #[test]
-    fn salts_bind_the_path_and_taproot_tweak() {
+    fn salts_bind_the_path_taproot_tweak_and_wallet_chain() {
         let root = |b: u8| TaprootTweakPayload {
             merkle_root: Some([b; 32]),
         };
         let bip86 = TaprootTweakPayload::default();
         let long_path: Vec<u32> = (0..8).map(|i| 0x7452_0100 + i).collect();
-        let combos: Vec<(Vec<u32>, Option<TaprootTweakPayload>)> = vec![
-            (vec![], None),
-            (vec![0, 1], None),
-            (vec![0, 1], Some(bip86)),
-            (vec![0, 1], Some(root(1))),
-            (vec![0, 1], Some(root(2))),
-            (vec![], Some(bip86)),
-            (vec![], Some(root(1))),
-            (long_path.clone(), None),
-            (long_path, Some(bip86)),
-            (vec![0, 1, 0x7452_0100], None),
-        ];
+        let chain_a = [0xa1u8; 32];
+        let mut combos = Vec::new();
+        for chain in [None, Some(chain_a), Some([0xb2u8; 32])] {
+            for (path, tweak) in [
+                (vec![], None),
+                (vec![0, 1], None),
+                (vec![0, 1], Some(bip86)),
+                (vec![0, 1], Some(root(1))),
+                (vec![0, 1], Some(root(2))),
+                (vec![], Some(bip86)),
+                (vec![], Some(root(1))),
+                (long_path.clone(), None),
+                (long_path.clone(), Some(bip86)),
+                (vec![0, 1, 0x7452_0100], None),
+            ] {
+                combos.push((path, tweak, chain));
+            }
+        }
         let mut seen = HashSet::new();
         for attempt in [0u64, 1, 7] {
-            for (path, tweak) in &combos {
-                let salt = session_salt(attempt, path, tweak.as_ref());
-                assert!(seen.insert(salt.clone()), "{attempt} {path:?} {tweak:?}");
-                for (other_path, other_tweak) in &combos {
+            for (path, tweak, chain) in &combos {
+                let salt = session_salt(attempt, path, tweak.as_ref(), chain.as_ref());
+                assert!(
+                    seen.insert(salt.clone()),
+                    "{attempt} {path:?} {tweak:?} {chain:?}"
+                );
+                for (other_path, other_tweak, other_chain) in &combos {
                     assert_eq!(
-                        salt_binds(&salt, other_path, other_tweak.as_ref()),
-                        (other_path, other_tweak) == (path, tweak),
-                        "{attempt} {path:?} {tweak:?} vs {other_path:?} {other_tweak:?}"
+                        salt_binds(
+                            &salt,
+                            other_path,
+                            other_tweak.as_ref(),
+                            other_chain.as_ref()
+                        ),
+                        (other_path, other_tweak, other_chain) == (path, tweak, chain),
+                        "{attempt} {path:?} {tweak:?} {chain:?} vs {other_path:?} {other_tweak:?} {other_chain:?}"
                     );
                 }
             }
         }
         assert!(
-            session_salt(0, &[], None).is_empty(),
+            session_salt(0, &[], None, None).is_empty(),
             "the pre-salt id is kept"
         );
         assert_eq!(
-            session_salt(0, &[0, 5], None)[8..],
+            session_salt(0, &[0, 5], None, None)[8..],
             [0, 0, 0, 0, 0, 0, 0, 5]
         );
+        assert!(!session_salt(0, &[], None, Some(&chain_a)).is_empty());
     }
 
     #[test]
@@ -1114,8 +1170,8 @@ mod tests {
     fn a_hardened_path_never_binds_a_salt() {
         let hardened = [0u32, crate::protocol::BIP32_HARDENED_INDEX_START];
         for tweak in [None, Some(TaprootTweakPayload::default())] {
-            let salt = session_salt(0, &hardened, tweak.as_ref());
-            assert!(!salt_binds(&salt, &hardened, tweak.as_ref()));
+            let salt = session_salt(0, &hardened, tweak.as_ref(), None);
+            assert!(!salt_binds(&salt, &hardened, tweak.as_ref(), None));
         }
     }
 

@@ -2906,34 +2906,6 @@ fn test_wallet_sign_local_spends_every_stored_chain() {
     assert!(output_contains(&out, "(change)"), "{out:?}");
     assert_eq!(signed_key_path_inputs(&read_psbt(&signed)), vec![0, 1]);
 
-    // Over the network the other chain's input is refused before the prompt
-    // and before any round.
-    let file = dir.path().join("network.psbt");
-    write_psbt(&file, &psbt);
-    let signed = dir.path().join("network.psbt.signed");
-    let out = KeepCmd::new(&bin)
-        .path(&vault)
-        .args([
-            "wallet",
-            "sign",
-            "--group",
-            &npub,
-            "--psbt",
-            file.to_str().unwrap(),
-            "-o",
-            signed.to_str().unwrap(),
-            "--any-network",
-        ])
-        .run();
-    assert_failure(&out);
-    assert!(output_contains(&out, "input(s) 1 "), "{out:?}");
-    assert!(
-        output_contains(&out, "sign this PSBT with --local"),
-        "{out:?}"
-    );
-    assert!(!output_contains(&out, "pass --yes"), "{out:?}");
-    assert!(!signed.exists());
-
     let out = KeepCmd::new(&bin)
         .path(&vault)
         .args(["signer", "--group", &npub, "getdescriptors"])

@@ -141,8 +141,13 @@ async fn spend_of(
         keep_frost_net::test_support::key_spend_payload_of(spent, sighash_type, vout);
     let result = timeout(
         Duration::from_secs(30),
-        g.requester
-            .request_key_path_spend(sighash.to_vec(), payload, path.to_vec(), tweak),
+        g.requester.request_key_path_spend(
+            sighash.to_vec(),
+            payload,
+            &keep_core::frost_bip32::legacy_chaincode(&g.group_pubkey),
+            path.to_vec(),
+            tweak,
+        ),
     )
     .await
     .expect("the request must finish");
