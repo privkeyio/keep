@@ -267,6 +267,132 @@ async fn wallet_sign_spends_with_a_co_signer_that_opts_in() {
     assert!(!refused.exists());
 }
 
+/// Stores `version` in the vault at `vault`.
+fn store_version(vault: &Path, version: &keep_core::wallet::WalletDescriptor) {
+    let mut keep = keep_core::Keep::open(vault).unwrap();
+    keep.unlock(PASSWORD).unwrap();
+    keep.store_wallet_descriptor(version).unwrap();
+    keep.lock();
+}
+
+/// A PSBT whose input 0 spends the group's legacy chain at `/0/2` and whose
+/// input 1 spends `chaincode`'s chain at `/0/2`, with a bare origin.
+fn two_chain_psbt(group: &[u8; 32], chaincode: &[u8; 32]) -> bitcoin::Psbt {
+    use bitcoin::bip32::{DerivationPath, Fingerprint};
+    use keep_core::frost::taproot::{internal_key, TaprootTweak};
+    use std::str::FromStr;
+
+    let mut psbt = frost_wallet_psbt(group, 1, &[[0, 2], [0, 2]]);
+    let key = internal_key(group, chaincode, &[0, 2]).unwrap();
+    let xonly = bitcoin::XOnlyPublicKey::from_slice(&key).unwrap();
+    let fp =
+        Fingerprint::from_str(&keep_bitcoin::DescriptorExport::pubkey_fingerprint(group)).unwrap();
+    psbt.inputs[1].witness_utxo.as_mut().unwrap().script_pubkey =
+        TaprootTweak::default().script_pubkey(&key).unwrap();
+    psbt.inputs[1].tap_internal_key = Some(xonly);
+    psbt.inputs[1].tap_key_origins = [(
+        xonly,
+        (vec![], (fp, DerivationPath::from_str("0/2").unwrap())),
+    )]
+    .into();
+    psbt
+}
+
+/// A group whose latest stored version is on another chaincode signs a PSBT
+/// spending both that chain and the legacy one over the network. A co-signer
+/// without the other chain stored refuses it and says why, and once it stores
+/// the version it co-signs both inputs.
+#[tokio::test(flavor = "multi_thread")]
+async fn wallet_sign_spends_every_stored_chain_over_the_network() {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+    let relay = common::start_mock_relay().await;
+    let relay_url = relay.url().await.to_string();
+    let dir = TempDir::new().unwrap();
+    let Group {
+        requester,
+        cosigner,
+        npub,
+        group,
+    } = Group::new(dir.path());
+
+    let chaincode = [7u8; 32];
+    let (v1, v2) = {
+        let mut keep = keep_core::Keep::open(&requester).unwrap();
+        keep.unlock(PASSWORD).unwrap();
+        let v1 = keep.get_wallet_descriptor(&group).unwrap().unwrap();
+        keep.lock();
+        let export = keep_bitcoin::DescriptorExport::from_frost_wallet(
+            &group,
+            &chaincode,
+            None,
+            keep_bitcoin::Network::Regtest,
+        )
+        .unwrap();
+        let mut v2 = v1.clone();
+        v2.external_descriptor = export.descriptor.clone();
+        v2.internal_descriptor = export.internal_descriptor().unwrap();
+        v2.version = v1.version + 1;
+        (v1, v2)
+    };
+    store_version(&requester, &v2);
+    store_version(&cosigner, &v1);
+
+    let psbt_file = dir.path().join("two-chains.psbt");
+    let spend = two_chain_psbt(&group, &chaincode);
+    let (destinations, consumed, fee) = exact_policy(&spend);
+    write_psbt(&psbt_file, &spend);
+    let sign = |output: &Path| {
+        let mut cmd = keep(&requester);
+        cmd.args([
+            "wallet",
+            "sign",
+            "--group",
+            &npub,
+            "--psbt",
+            psbt_file.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+            "--relay",
+            &relay_url,
+            "--share",
+            "1",
+            "--timeout",
+            "60",
+            "--any-network",
+            "--yes",
+        ]);
+        cmd.output().expect("run wallet sign")
+    };
+    let policy = Some((destinations.as_slice(), consumed, fee, consumed * 2));
+
+    {
+        let _co_signer = CoSigner::start(&cosigner, &npub, &relay_url, policy);
+        let refused = dir.path().join("refused.psbt");
+        let out = sign(&refused);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "the co-signer lacks the chain");
+        assert!(
+            stderr.contains("wallet chain not available on this co-signer")
+                && stderr.contains("(peer 2)"),
+            "{stderr}"
+        );
+        assert!(!refused.exists());
+    }
+
+    store_version(&cosigner, &v2);
+    let _co_signer = CoSigner::start(&cosigner, &npub, &relay_url, policy);
+    let signed = dir.path().join("signed.psbt");
+    let out = sign(&signed);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(signed_key_path_inputs(&read_psbt(&signed)), vec![0, 1]);
+}
+
 /// `keep signer` as Bitcoin Knots runs it with `-signer=`: it lists the group,
 /// hands over the stored descriptors, refuses another chain or fingerprint, and
 /// answers `signtx` on standard input with a PSBT signed through a co-signer on

@@ -374,6 +374,9 @@ pub struct NetworkConfig {
     pub key_spend: keep_frost_net::KeySpendPolicy,
     /// Rolling 24-hour total across the spends `key_spend` approves.
     pub key_spend_window: keep_frost_net::KeySpendWindow,
+    /// Where the node reads the group's stored wallet versions, to resolve the
+    /// wallet chain a sign request names.
+    pub wallet_descriptors: keep_frost_net::WalletDescriptorSource,
 }
 
 /// What `spawn_network_frost` reports back once the co-signer is up.
@@ -583,7 +586,7 @@ pub fn spawn_network_frost(
                 match KfpNode::new_pinned(cfg.share, frost_relays.clone(), None, pinning.clone())
                     .await
                 {
-                    Ok(n) => Arc::new(n),
+                    Ok(n) => Arc::new(n.with_wallet_descriptor_source(cfg.wallet_descriptors)),
                     Err(e) => {
                         let _ = info_tx.send(Err(StartupError::Failed(format!("frost node: {e}"))));
                         return;
@@ -1336,6 +1339,7 @@ mod tests {
             structured_payload: None,
             derivation_path: Vec::new(),
             taproot_tweak: None,
+            wallet_chain: None,
         }
     }
 

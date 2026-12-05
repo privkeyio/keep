@@ -34,6 +34,12 @@ pub const MAX_CAPABILITY_LENGTH: usize = 64;
 /// peers announcing it are chosen for a tweaked session: a peer that predates the
 /// field drops it and would sign untweaked, which no aggregate can use.
 pub const CAPABILITY_TAPROOT_TWEAK: &str = "taproot-tweak";
+/// Announced by nodes that resolve a request's `wallet_chain` and fold it into
+/// the session salt, always alongside [`CAPABILITY_TAPROOT_TWEAK`]. Only peers
+/// announcing it are chosen for a request naming a wallet chain: a peer that
+/// predates the field fails the salt check and only logs it, so the requester
+/// would wait out the round.
+pub const CAPABILITY_WALLET_CHAIN: &str = "wallet-chain";
 /// Announced by nodes that understand [`SignApprovalPendingPayload`]. A
 /// co-signer sends one only to a requester announcing it, and gives such a
 /// requester's round up to the longer approval cap.
@@ -363,6 +369,9 @@ fn validate_sign_request(p: &SignRequestPayload) -> Result<(), &'static str> {
         && (p.message_type != MSG_TYPE_BITCOIN_SIGHASH || p.structured_payload.is_none())
     {
         return Err("A taproot tweak needs a bitcoin-sighash request with its PSBT payload");
+    }
+    if p.wallet_chain.is_some() && p.derivation_path.is_empty() {
+        return Err("A wallet chain needs a derivation path to derive under it");
     }
     if p.participants.len() > MAX_PARTICIPANTS {
         return Err("Participants list exceeds maximum size");
@@ -1035,6 +1044,7 @@ impl AnnouncePayload {
                 "sign".into(),
                 CAPABILITY_TAPROOT_TWEAK.into(),
                 CAPABILITY_APPROVAL_PENDING.into(),
+                CAPABILITY_WALLET_CHAIN.into(),
             ],
             name: None,
             attestation: None,
@@ -1195,6 +1205,27 @@ pub struct SignRequestPayload {
     /// committing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taproot_tweak: Option<TaprootTweakPayload>,
+    /// The [`wallet_chain_id`] of the chaincode `derivation_path` derives under,
+    /// never the chaincode itself. Absent means the legacy chaincode, which is
+    /// what peers that predate it derive under. Each signer maps the id to a
+    /// chaincode from its own state and refuses one it does not know, so a
+    /// requester cannot choose the chaincode a co-signer derives with.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "hex_bytes_option"
+    )]
+    pub wallet_chain: Option<[u8; 32]>,
+}
+
+/// The id a sign request names a wallet chain by: a tagged hash of its
+/// chaincode, so the request does not reveal the chaincode.
+pub fn wallet_chain_id(chaincode: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"keep-wallet-chain-id");
+    hasher.update(chaincode);
+    hasher.finalize().into()
 }
 
 /// The BIP-341 tweak of a key-path spend: no script tree (BIP-86) or the tree's
@@ -1288,7 +1319,15 @@ impl SignRequestPayload {
             structured_payload: None,
             derivation_path: Vec::new(),
             taproot_tweak: None,
+            wallet_chain: None,
         }
+    }
+
+    /// Name the wallet chain `derivation_path` derives under by its
+    /// [`wallet_chain_id`]. `None` is the legacy chain.
+    pub fn with_wallet_chain(mut self, wallet_chain: Option<[u8; 32]>) -> Self {
+        self.wallet_chain = wallet_chain;
+        self
     }
 
     /// Ask for a key-path spend of a taproot output with this tweak.
@@ -2789,6 +2828,33 @@ mod tests {
         }
     }
 
+    /// A request names its wallet chain by a hex id that never is the chaincode,
+    /// and a legacy request leaves it out, so it is the bytes peers that
+    /// predate chains send and read. A chain without a path is refused.
+    #[test]
+    fn the_wallet_chain_wire_format() {
+        let chaincode = [0x42u8; 32];
+        let id = wallet_chain_id(&chaincode);
+        assert_ne!(id, chaincode);
+        let legacy =
+            tweaked_request(MSG_TYPE_BITCOIN_SIGHASH, true).with_derivation_path(vec![0, 1]);
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert!(json.get("wallet_chain").is_none(), "{json}");
+        let back: SignRequestPayload = serde_json::from_value(json).unwrap();
+        assert_eq!(back.wallet_chain, None);
+
+        let on_chain = legacy.clone().with_wallet_chain(Some(id));
+        let json = serde_json::to_value(&on_chain).unwrap();
+        assert_eq!(json["wallet_chain"], serde_json::json!(hex::encode(id)));
+        assert!(!json.to_string().contains(&hex::encode(chaincode)));
+        let back: SignRequestPayload = serde_json::from_value(json).unwrap();
+        assert_eq!(back.wallet_chain, Some(id));
+        assert!(KfpMessage::SignRequest(on_chain).validate().is_ok());
+
+        let pathless = tweaked_request(MSG_TYPE_BITCOIN_SIGHASH, true).with_wallet_chain(Some(id));
+        assert!(KfpMessage::SignRequest(pathless).validate().is_err());
+    }
+
     #[test]
     fn the_taproot_tweak_wire_format() {
         let root = [0xabu8; 32];
@@ -2846,6 +2912,10 @@ mod tests {
             .capabilities
             .iter()
             .any(|c| c == CAPABILITY_APPROVAL_PENDING));
+        assert!(announce
+            .capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_WALLET_CHAIN));
         assert!(announce.capabilities.iter().any(|c| c == "sign"));
     }
 
