@@ -477,9 +477,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // total, so it co-signing key-path spends would let a member spend each
     // node's total in turn. Only the active node approves them.
     let standby = state_relay.is_some() && env_or("KEEP_STATE_ROLE", "active") != "active";
-    if standby {
-        drop_saved_spend_totals(&vault_path)?;
-    }
 
     // First-run provisioning: create the vault if this is a fresh install
     // (e.g. first StartOS boot) rather than crashing.
@@ -513,6 +510,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => return Err(e.into()),
     };
     keep.unlock(&password)?;
+    // Once the vault is this node's, so a standby pointed at another node's
+    // vault is refused before it can drop that node's totals.
+    if standby {
+        drop_saved_spend_totals(&vault_path)?;
+    }
     tracing::info!(path = %vault_path.display(), "vault unlocked");
 
     let (events, _) = broadcast::channel(256);

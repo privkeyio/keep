@@ -172,7 +172,9 @@ impl KeySpendWindow {
     /// missing file is a first run and starts empty, unless `missing_starts_full`,
     /// which a node that may have taken over from another one sets: the
     /// window it would have inherited is unknown, so it is taken to be spent
-    /// until a full window has passed.
+    /// until a full window has passed. That is held in memory only, so each
+    /// such start holds a full window from itself and a start that fails
+    /// leaves nothing behind.
     ///
     /// Times are saved as wall-clock seconds, which is all that survives a
     /// restart. A saved time after the current clock, as after the clock was
@@ -222,13 +224,9 @@ impl KeySpendWindow {
                     txid: Txid::from_raw_hash(Hash::all_zeros()),
                     amount: window.max_total,
                 });
-                if let Err(e) = window.save(&state) {
-                    // The rename may have landed with only the directory sync
-                    // failing. Left there, the marker would be held from this
-                    // failed start rather than the one that serves.
-                    let _ = std::fs::remove_file(path);
-                    return Err(e);
-                }
+                // Not saved here but with the first charge: a start that fails
+                // before serving then leaves nothing behind, and a restart
+                // before any charge holds a full window from itself again.
             }
             return Ok(window);
         };
@@ -729,7 +727,7 @@ mod tests {
 
     // A node that may have taken over from another has no way to know what the
     // other approved, so it counts the window as spent rather than empty, and
-    // keeps counting it so across its own restarts until a window has passed.
+    // holds a full window from each start until a charge has been saved.
     #[test]
     fn a_missing_file_starts_empty_unless_the_node_may_have_taken_over() {
         let dir = tempfile::tempdir().unwrap();
@@ -740,6 +738,7 @@ mod tests {
         let path = dir.path().join("promoted.json");
         let promoted = KeySpendWindow::open(&path, 100_000, true).unwrap();
         assert!(!promoted.check_and_record(tx(1), sats(1)));
+        assert!(!path.exists(), "a failed start leaves nothing behind");
         drop(promoted);
 
         let restarted = KeySpendWindow::open(&path, 100_000, true).unwrap();
