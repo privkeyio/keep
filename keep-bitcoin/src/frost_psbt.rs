@@ -4,11 +4,11 @@
 //! PSBTs that spend a FROST group's own taproot outputs on the key path.
 //!
 //! A group's wallet descriptor is either `tr([fp/86'/coin'/0']<group xpub>/0/*)`
-//! (keep's BIP-86 wallet: the xpub is the group key with keep's deterministic
-//! chaincode, so a key origin's last two steps are the path below the group key)
-//! or `tr(<group>, <recovery tree>)`. [`FrostWallet`] finds the inputs that spend
-//! one of those outputs, checking the spent scriptPubKey rather than trusting the
-//! PSBT's key origins, and recognizes change the same way.
+//! or `tr([fp]<group xpub>/0/*)` (keep's BIP-86 wallet: the xpub is the depth-0
+//! group key with a chaincode, so a key origin's last two steps are the path below
+//! the group key) or `tr(<group>, <recovery tree>)`. [`FrostWallet`] finds the
+//! inputs that spend one of those outputs, checking the spent scriptPubKey rather
+//! than trusting the PSBT's key origins, and recognizes change the same way.
 
 use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint, KeySource};
 use bitcoin::hashes::Hash;
@@ -24,6 +24,10 @@ use std::str::FromStr;
 type TapKeyOrigins =
     BTreeMap<bitcoin::XOnlyPublicKey, (Vec<bitcoin::taproot::TapLeafHash>, KeySource)>;
 
+/// How the group signs an input: the path below the group key, the chaincode
+/// it derives under and the BIP-341 tweak.
+type GroupSpend = (Vec<u32>, [u8; 32], TaprootTweak);
+
 use crate::address::coin_type;
 use crate::descriptor::{descriptor_address_at_index, DescriptorExport};
 use crate::error::{BitcoinError, Result};
@@ -32,32 +36,92 @@ use crate::psbt::{
     MAX_WALLET_ORIGINS,
 };
 
-/// One input the group signs: the path below the group key, the BIP-341 tweak,
-/// the scriptPubKey it spends and the sighash type the PSBT asks for.
+/// One input the group signs: the path below the group key and the chaincode
+/// it derives under (unused for the group key itself), the BIP-341 tweak, the
+/// scriptPubKey it spends and the sighash type the PSBT asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyPathSpend {
     pub input: usize,
     pub path: Vec<u32>,
+    pub chaincode: [u8; 32],
     pub tweak: TaprootTweak,
     pub script_pubkey: ScriptBuf,
     pub sighash_type: TapSighashType,
 }
 
+/// The chaincode of the group xpub a `tr(<xpub>...)` descriptor derives from, or
+/// `None` when its internal key is not an extended key. The xpub must be the
+/// group key itself: depth 0, its key the even lift of `group`.
+pub fn descriptor_chaincode(group: &[u8; 32], descriptor: &str) -> Result<Option<[u8; 32]>> {
+    let body = descriptor.split('#').next().unwrap_or(descriptor);
+    let parsed: Descriptor<DescriptorPublicKey> = body
+        .parse()
+        .map_err(|e| BitcoinError::Descriptor(format!("invalid descriptor: {e}")))?;
+    let Descriptor::Tr(tr) = &parsed else {
+        return Err(BitcoinError::Descriptor("not a taproot descriptor".into()));
+    };
+    let xkey = match tr.internal_key() {
+        DescriptorPublicKey::XPub(x) => &x.xkey,
+        DescriptorPublicKey::MultiXPub(x) => &x.xkey,
+        DescriptorPublicKey::Single(_) => return Ok(None),
+    };
+    let mut lifted = [0x02; 33];
+    lifted[1..].copy_from_slice(group);
+    if xkey.depth != 0 || xkey.public_key.serialize() != lifted {
+        return Err(BitcoinError::Descriptor(
+            "the descriptor's xpub is not this group's key at depth 0".into(),
+        ));
+    }
+    Ok(Some(xkey.chain_code.to_bytes()))
+}
+
+/// The chaincode of `descriptor` when it is a BIP-86 wallet of `group`: a ranged
+/// key-only `tr(<group xpub>/0/*)` whose first address is the group's under the
+/// xpub's chaincode. `None` for any other descriptor.
+pub fn bip86_wallet_chaincode(
+    group: &[u8; 32],
+    descriptor: &str,
+    network: Network,
+) -> Option<[u8; 32]> {
+    let body = descriptor.split('#').next().unwrap_or(descriptor);
+    let parsed: Descriptor<DescriptorPublicKey> = body.parse().ok()?;
+    let Descriptor::Tr(tr) = &parsed else {
+        return None;
+    };
+    if !parsed.has_wildcard() || tr.tap_tree().is_some() {
+        return None;
+    }
+    let chaincode = descriptor_chaincode(group, body).ok()??;
+    let key = taproot::internal_key(group, &chaincode, &[0, 0]).ok()?;
+    let first = TaprootTweak::default().script_pubkey(&key).ok()?;
+    (descriptor_address_at_index(body, network, 0)
+        .ok()?
+        .script_pubkey()
+        == first)
+        .then_some(chaincode)
+}
+
 /// A FROST group's taproot wallet. It spends the group's BIP-86 outputs (one per
-/// path below the group key, whatever descriptor is stored) and the outputs of
-/// every stored descriptor version, but recognizes change only for the latest
-/// version: a replaced version was often replaced because its recovery tree is no
-/// longer trusted, so paying it counts as money leaving.
+/// path below the group key) on each chaincode it holds, and the outputs of every
+/// stored descriptor version, but recognizes change only for the latest version:
+/// a replaced version was often replaced because its recovery tree is no longer
+/// trusted, so paying it counts as money leaving.
 pub struct FrostWallet {
     group: [u8; 32],
-    chaincode: [u8; 32],
     network: Network,
     fingerprint: Fingerprint,
+    /// The chaincodes whose BIP-86 outputs are spent, the one given to
+    /// [`Self::new`] first. Every chain shares the depth-0 fingerprint, so only
+    /// the derived script tells them apart. At most [`MAX_WALLET_ORIGINS`], so
+    /// the derivations one input or output costs stay under the same bound as
+    /// its origins.
+    chains: Vec<[u8; 32]>,
     /// The `tr(<group>[, <tree>])` outputs of every version: each spent with its
     /// tree's root.
     singles: Vec<(ScriptBuf, Option<[u8; 32]>)>,
-    /// The latest version is the BIP-86 wallet: its change chain is change.
-    bip86_change: bool,
+    /// The latest version's chain when it is a BIP-86 wallet: its change chain
+    /// is change.
+    change_chain: Option<[u8; 32]>,
     /// The latest version's single output, which is its change.
     single_change: Option<ScriptBuf>,
 }
@@ -69,8 +133,9 @@ fn keep_error(e: keep_core::error::KeepError) -> BitcoinError {
 impl FrostWallet {
     /// The wallet whose latest external descriptor is `latest`, which must be the
     /// group's (its first address is the group's, or its internal key is the
-    /// group key). Change is recognized for this version only. `chaincode` is
-    /// the chaincode of the group xpub the BIP-86 outputs derive from.
+    /// group key). Change is recognized for this version only. The BIP-86
+    /// outputs under `chaincode` are spent whatever `latest` is, and a BIP-86
+    /// `latest` must be on `chaincode`.
     pub fn new(
         group: [u8; 32],
         chaincode: [u8; 32],
@@ -81,24 +146,20 @@ impl FrostWallet {
             .map_err(|e| BitcoinError::Descriptor(format!("group fingerprint: {e}")))?;
         let mut wallet = Self {
             group,
-            chaincode,
             network,
             fingerprint,
+            chains: vec![chaincode],
             singles: Vec::new(),
-            bip86_change: false,
+            change_chain: None,
             single_change: None,
         };
         wallet.add(latest, true)?;
         Ok(wallet)
     }
 
-    /// The chaincode of the group xpub the wallet's BIP-86 outputs derive from.
-    pub fn chaincode(&self) -> [u8; 32] {
-        self.chaincode
-    }
-
     /// Also spend the outputs of an older stored version, which must be the
-    /// group's too; outputs paying it are not change.
+    /// group's too; outputs paying it are not change. A BIP-86 version on
+    /// another chaincode adds that chain.
     pub fn add_older(&mut self, external_descriptor: &str) -> Result<()> {
         self.add(external_descriptor, false)
     }
@@ -120,14 +181,32 @@ impl FrostWallet {
                     "a ranged descriptor with a script tree is not a keep FROST wallet".into(),
                 ));
             }
+            let chaincode = descriptor_chaincode(&self.group, body)?.ok_or_else(|| {
+                BitcoinError::Descriptor("a ranged descriptor without an xpub".into())
+            })?;
+            if latest && chaincode != self.chains[0] {
+                return Err(BitcoinError::Descriptor(
+                    "the descriptor's chaincode is not the wallet's".into(),
+                ));
+            }
             if descriptor_address_at_index(external_descriptor, self.network, 0)?.script_pubkey()
-                != self.bip86_script(&[0, 0])?
+                != self.bip86_script(&chaincode, &[0, 0])?
             {
                 return Err(BitcoinError::Descriptor(
                     "the descriptor is not this group's wallet".into(),
                 ));
             }
-            self.bip86_change |= latest;
+            if !self.chains.contains(&chaincode) {
+                if self.chains.len() >= MAX_WALLET_ORIGINS {
+                    return Err(BitcoinError::Descriptor(format!(
+                        "the group's descriptors name more than {MAX_WALLET_ORIGINS} chaincodes"
+                    )));
+                }
+                self.chains.push(chaincode);
+            }
+            if latest {
+                self.change_chain = Some(chaincode);
+            }
         } else {
             let definite = parsed
                 .at_derivation_index(0)
@@ -153,45 +232,55 @@ impl FrostWallet {
         Ok(())
     }
 
-    /// The BIP-86 output at `path` below the group key.
-    fn bip86_script(&self, path: &[u32]) -> Result<ScriptBuf> {
+    /// The BIP-86 output at `path` below the group key under `chaincode`.
+    fn bip86_script(&self, chaincode: &[u8; 32], path: &[u32]) -> Result<ScriptBuf> {
         TaprootTweak::default()
             .script_pubkey(
-                &taproot::internal_key(&self.group, &self.chaincode, path).map_err(keep_error)?,
+                &taproot::internal_key(&self.group, chaincode, path).map_err(keep_error)?,
             )
             .map_err(keep_error)
     }
 
     /// The path below the group key an origin names, if it has the wallet's
-    /// shape `86'/coin'/0'/{0,1}/i`.
+    /// shape: `86'/coin'/0'/{0,1}/i`, or `{0,1}/i` below a bare origin.
     fn group_path(&self, path: &DerivationPath) -> Option<Vec<u32>> {
         let coin = coin_type(self.network);
-        match path.as_ref() {
-            [ChildNumber::Hardened { index: 86 }, ChildNumber::Hardened { index: c }, ChildNumber::Hardened { index: 0 }, ChildNumber::Normal {
-                index: chain @ (0 | 1),
-            }, ChildNumber::Normal { index }]
+        let tail = match path.as_ref() {
+            [ChildNumber::Hardened { index: 86 }, ChildNumber::Hardened { index: c }, ChildNumber::Hardened { index: 0 }, tail @ ..]
                 if *c == coin =>
             {
-                Some(vec![*chain, *index])
+                tail
             }
+            tail => tail,
+        };
+        match tail {
+            [ChildNumber::Normal {
+                index: chain @ (0 | 1),
+            }, ChildNumber::Normal { index }] => Some(vec![*chain, *index]),
             _ => None,
         }
     }
 
-    /// The BIP-86 path below the group key an origin set names whose output is
-    /// `spent`, if any: the origins only name paths to try.
+    /// The BIP-86 path below the group key, and its chaincode, an origin set
+    /// names whose output is `spent`, if any: the origins only name paths to
+    /// try, and the chain is the one whose script at that path is `spent`.
     fn bip86_path(
         &self,
         origins: &TapKeyOrigins,
         spent: &ScriptBuf,
         change_only: bool,
-    ) -> Result<Option<Vec<u32>>> {
+    ) -> Result<Option<(Vec<u32>, [u8; 32])>> {
         if !spent.is_p2tr() {
             return Ok(None);
         }
+        let chains = if change_only {
+            self.change_chain.as_slice()
+        } else {
+            self.chains.as_slice()
+        };
         // Each origin naming the group on a path read here costs a tweak
-        // below, and the one whose key is the output's a derivation; a
-        // key-path output has one key.
+        // below, and the one whose key is the output's a derivation per
+        // chain; a key-path output has one key.
         let read = |path: &DerivationPath| {
             self.group_path(path).is_some_and(|p| {
                 !change_only || matches!(p.as_slice(), [1, i] if *i < CHANGE_INDEX_LIMIT)
@@ -220,8 +309,13 @@ impl FrostWallet {
             let named_output = TaprootTweak::default()
                 .script_pubkey(&key.serialize())
                 .map_err(keep_error)?;
-            if named_output == *spent && self.bip86_script(&group_path)? == *spent {
-                return Ok(Some(group_path));
+            if named_output != *spent {
+                continue;
+            }
+            for chaincode in chains {
+                if self.bip86_script(chaincode, &group_path)? == *spent {
+                    return Ok(Some((group_path, *chaincode)));
+                }
             }
         }
         Ok(None)
@@ -229,17 +323,17 @@ impl FrostWallet {
 
     /// How the group spends input `input`, if it is one of the group's outputs:
     /// the spent scriptPubKey decides.
-    fn spend_of(
-        &self,
-        input: &Input,
-        spent: &ScriptBuf,
-    ) -> Result<Option<(Vec<u32>, TaprootTweak)>> {
+    fn spend_of(&self, input: &Input, spent: &ScriptBuf) -> Result<Option<GroupSpend>> {
         for (script_pubkey, merkle_root) in &self.singles {
             let root_matches = input
                 .tap_merkle_root
                 .is_none_or(|r| Some(r.to_byte_array()) == *merkle_root);
             if spent == script_pubkey && root_matches {
-                return Ok(Some((Vec::new(), TaprootTweak::new(*merkle_root))));
+                return Ok(Some((
+                    Vec::new(),
+                    self.chains[0],
+                    TaprootTweak::new(*merkle_root),
+                )));
             }
         }
         if input.tap_merkle_root.is_some() {
@@ -247,15 +341,16 @@ impl FrostWallet {
         }
         Ok(self
             .bip86_path(&input.tap_key_origins, spent, false)?
-            .map(|path| (path, TaprootTweak::default())))
+            .map(|(path, chaincode)| (path, chaincode, TaprootTweak::default())))
     }
 
     /// Whether `output` pays the latest version's change: one of the first change
-    /// addresses of the BIP-86 wallet, which a watch-only wallet looks at, or a
-    /// recovery wallet's output. Origins only name the index to check.
+    /// addresses of the BIP-86 wallet on the latest version's chain, which a
+    /// watch-only wallet looks at, or a recovery wallet's output. Origins only
+    /// name the index to check.
     fn is_change(&self, output: &Output, script_pubkey: &ScriptBuf) -> bool {
         self.single_change.as_ref() == Some(script_pubkey)
-            || (self.bip86_change
+            || (self.change_chain.is_some()
                 && self
                     .bip86_path(&output.tap_key_origins, script_pubkey, true)
                     .is_ok_and(|path| path.is_some()))
@@ -308,10 +403,11 @@ impl FrostWallet {
                 .checked_add(utxo.value.to_sat())
                 .ok_or_else(|| BitcoinError::InvalidPsbt("input value overflow".into()))?;
             input_sats.push(utxo.value.to_sat());
-            if let Some((path, tweak)) = self.spend_of(input, &utxo.script_pubkey)? {
+            if let Some((path, chaincode, tweak)) = self.spend_of(input, &utxo.script_pubkey)? {
                 spends.push(KeyPathSpend {
                     input: i,
                     path,
+                    chaincode,
                     tweak,
                     script_pubkey: utxo.script_pubkey.clone(),
                     sighash_type: requested_sighash_type(psbt, i)?,
@@ -539,7 +635,7 @@ mod tests {
                 sign_key_path_spend_with_local_shares(
                     &shares[..2],
                     h,
-                    &legacy_chaincode(shares[0].group_pubkey()),
+                    &s.chaincode,
                     &s.path,
                     s.tweak,
                     &s.script_pubkey,
@@ -813,7 +909,6 @@ mod tests {
         )
         .is_err());
         let wallet = FrostWallet::new(group, chaincode, desc.external_descriptor(), NET).unwrap();
-        assert_eq!(wallet.chaincode(), chaincode);
 
         let key = taproot::internal_key(&group, &chaincode, &[0, 3]).unwrap();
         let spk = TaprootTweak::default().script_pubkey(&key).unwrap();
@@ -833,6 +928,7 @@ mod tests {
         assert_eq!(analysis.signable_inputs, vec![0]);
         assert_eq!(spends[0].path, vec![0, 3]);
         assert_eq!(spends[0].script_pubkey, spk);
+        assert_eq!(spends[0].chaincode, chaincode);
 
         let hashes = sighashes(&p, &spends).unwrap();
         let sig = sign_key_path_spend_with_local_shares(
@@ -1028,5 +1124,253 @@ mod tests {
         }
         let (_, spends) = wallet.analyze(&p).unwrap();
         assert!(spends.is_empty());
+    }
+
+    const OTHER_CHAINCODE: [u8; 32] = [7u8; 32];
+
+    fn child_on(group: &[u8; 32], chaincode: &[u8; 32], path: &[u32]) -> ([u8; 32], ScriptBuf) {
+        let internal = taproot::internal_key(group, chaincode, path).unwrap();
+        (
+            internal,
+            TaprootTweak::default().script_pubkey(&internal).unwrap(),
+        )
+    }
+
+    fn bip86_descriptor(group: &[u8; 32], chaincode: &[u8; 32]) -> String {
+        DescriptorExport::from_frost_wallet(group, chaincode, None, NET)
+            .unwrap()
+            .external_descriptor()
+            .to_string()
+    }
+
+    /// A wallet whose latest version is on `latest` and whose older one is on
+    /// `older`.
+    fn two_chains(group: &[u8; 32], latest: [u8; 32], older: [u8; 32]) -> FrostWallet {
+        let mut wallet =
+            FrostWallet::new(*group, latest, &bip86_descriptor(group, &latest), NET).unwrap();
+        wallet.add_older(&bip86_descriptor(group, &older)).unwrap();
+        wallet
+    }
+
+    #[test]
+    fn inputs_on_two_chains_at_one_path_sign_under_their_own_chaincode() {
+        let (shares, group) = new_group();
+        let legacy = legacy_chaincode(&group);
+        let wallet = two_chains(&group, OTHER_CHAINCODE, legacy);
+        let (kl, sl) = child_on(&group, &legacy, &[0, 3]);
+        let (ko, so) = child_on(&group, &OTHER_CHAINCODE, &[0, 3]);
+        assert_ne!(sl, so);
+        // Either origin form may name either chain: the spent script decides.
+        let mut p = psbt(
+            vec![
+                (sl.clone(), Some(origin(&group, kl, "86'/1'/0'/0/3"))),
+                (so.clone(), Some(origin(&group, ko, "0/3"))),
+                (sl.clone(), Some(origin(&group, kl, "0/3"))),
+                (so.clone(), Some(origin(&group, ko, "86'/1'/0'/0/3"))),
+            ],
+            None,
+        );
+        let (analysis, spends) = wallet.analyze(&p).unwrap();
+        assert_eq!(analysis.signable_inputs, vec![0, 1, 2, 3]);
+        for (spend, (chaincode, script)) in spends.iter().zip([
+            (legacy, &sl),
+            (OTHER_CHAINCODE, &so),
+            (legacy, &sl),
+            (OTHER_CHAINCODE, &so),
+        ]) {
+            assert_eq!(spend.path, vec![0, 3]);
+            assert_eq!(spend.chaincode, chaincode, "input {}", spend.input);
+            assert_eq!(&spend.script_pubkey, script);
+        }
+        // apply_signatures verifies each signature against its output key.
+        sign_all(&shares, &mut p, &spends);
+        assert!(p.inputs.iter().all(|i| i.tap_key_sig.is_some()));
+
+        // Signing every input under one chaincode does not verify.
+        let hashes = sighashes(&p, &spends).unwrap();
+        let wrong = sign_key_path_spend_with_local_shares(
+            &shares[..2],
+            &hashes[1],
+            &legacy,
+            &spends[1].path,
+            spends[1].tweak,
+            &spends[1].script_pubkey,
+        );
+        assert!(wrong.is_err());
+    }
+
+    #[test]
+    fn an_origin_on_a_script_of_neither_chain_is_not_signable() {
+        let (_, group) = new_group();
+        let wallet = two_chains(&group, OTHER_CHAINCODE, legacy_chaincode(&group));
+        let (k, s) = child_on(&group, &[9u8; 32], &[0, 3]);
+        for path in ["0/3", "86'/1'/0'/0/3"] {
+            let (analysis, spends) = wallet
+                .analyze(&psbt(
+                    vec![(s.clone(), Some(origin(&group, k, path)))],
+                    None,
+                ))
+                .unwrap();
+            assert!(analysis.signable_inputs.is_empty(), "{path}");
+            assert!(spends.is_empty(), "{path}");
+        }
+        // The real key of one chain named on a path of the other is refused too.
+        let (_, so) = child_on(&group, &OTHER_CHAINCODE, &[0, 3]);
+        let (kl, _) = child_on(&group, &legacy_chaincode(&group), &[0, 3]);
+        let (analysis, _) = wallet
+            .analyze(&psbt(vec![(so, Some(origin(&group, kl, "0/3")))], None))
+            .unwrap();
+        assert!(analysis.signable_inputs.is_empty());
+    }
+
+    #[test]
+    fn change_is_only_on_the_latest_versions_chain() {
+        let (_, group) = new_group();
+        let legacy = legacy_chaincode(&group);
+        for (latest, older) in [(OTHER_CHAINCODE, legacy), (legacy, OTHER_CHAINCODE)] {
+            let wallet = two_chains(&group, latest, older);
+            let (ki, si) = child_on(&group, &older, &[0, 3]);
+            let input = (si, Some(origin(&group, ki, "0/3")));
+            for (chaincode, change) in [(latest, true), (older, false)] {
+                let (k, s) = child_on(&group, &chaincode, &[1, 4]);
+                for path in ["1/4", "86'/1'/0'/1/4"] {
+                    let (analysis, spends) = wallet
+                        .analyze(&psbt(
+                            vec![input.clone()],
+                            Some((s.clone(), origin(&group, k, path))),
+                        ))
+                        .unwrap();
+                    assert_eq!(spends.len(), 1);
+                    assert_eq!(
+                        analysis.outputs[1].is_change,
+                        change,
+                        "latest is legacy: {}, paying {path} on the {} chain",
+                        latest == legacy,
+                        if change { "latest" } else { "older" }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_descriptor_whose_xpub_is_not_the_depth_0_group_key_is_refused() {
+        use bitcoin::bip32::{ChainCode, Xpub};
+        let (_, group) = new_group();
+        let (_, other) = new_group();
+        let legacy = legacy_chaincode(&group);
+        let xpub = |key: &[u8; 32], depth: u8| {
+            let mut lifted = [0x02; 33];
+            lifted[1..].copy_from_slice(key);
+            Xpub {
+                network: bitcoin::NetworkKind::Test,
+                depth,
+                parent_fingerprint: Fingerprint::from([0; 4]),
+                child_number: ChildNumber::from_normal_idx(0).unwrap(),
+                public_key: bitcoin::secp256k1::PublicKey::from_slice(&lifted).unwrap(),
+                chain_code: ChainCode::from(legacy),
+            }
+        };
+        let deeper = format!("tr({}/0/*)", xpub(&group, 1));
+        let theirs = format!("tr({}/0/*)", xpub(&other, 0));
+        let ours = format!("tr({}/0/*)", xpub(&group, 0));
+        assert_eq!(descriptor_chaincode(&group, &ours).unwrap(), Some(legacy));
+        assert_eq!(
+            descriptor_chaincode(&group, &format!("tr({})", hex::encode(group))).unwrap(),
+            None
+        );
+        for (label, desc) in [("depth 1", &deeper), ("another key", &theirs)] {
+            assert!(descriptor_chaincode(&group, desc).is_err(), "{label}");
+            assert!(
+                FrostWallet::new(group, legacy, desc, NET).is_err(),
+                "{label}"
+            );
+            assert!(bip86(&group).add_older(desc).is_err(), "{label}");
+        }
+        FrostWallet::new(group, legacy, &ours, NET).unwrap();
+    }
+
+    #[test]
+    fn derivation_work_stays_bounded_with_two_chains() {
+        let (_, group) = new_group();
+        let legacy = legacy_chaincode(&group);
+        let wallet = two_chains(&group, OTHER_CHAINCODE, legacy);
+        let (k0, s0) = child_on(&group, &legacy, &[0, 3]);
+        let (kc, sc) = child_on(&group, &OTHER_CHAINCODE, &[1, 8]);
+        let padded = |extra: u32| {
+            let mut p = psbt(
+                vec![(s0.clone(), Some(origin(&group, k0, "0/3")))],
+                Some((sc.clone(), origin(&group, kc, "1/8"))),
+            );
+            for (k, o) in forged(&group, extra, "0/9") {
+                p.inputs[0].tap_key_origins.insert(k, o);
+            }
+            for (k, o) in forged(&group, extra, "1/9") {
+                p.outputs[1].tap_key_origins.insert(k, o);
+            }
+            p
+        };
+        let (analysis, spends) = wallet
+            .analyze(&padded(MAX_WALLET_ORIGINS as u32 - 1))
+            .unwrap();
+        assert_eq!(spends.len(), 1);
+        assert_eq!(spends[0].chaincode, legacy);
+        assert!(analysis.outputs[1].is_change);
+        assert!(wallet.analyze(&padded(MAX_WALLET_ORIGINS as u32)).is_err());
+
+        let inputs = |n: usize| {
+            let mut p = psbt(vec![(s0.clone(), None); n], None);
+            let all = forged(&group, 4 * n as u32, "0/9");
+            for (input, chunk) in p.inputs.iter_mut().zip(all.chunks(4)) {
+                input.tap_key_origins = chunk.iter().cloned().collect();
+            }
+            p
+        };
+        assert!(wallet.analyze(&inputs(MAX_PSBT_WALLET_ORIGINS / 4)).is_ok());
+        assert!(wallet
+            .analyze(&inputs(MAX_PSBT_WALLET_ORIGINS / 4 + 1))
+            .is_err());
+
+        // The chains, and so the derivations one input costs, are bounded too.
+        let mut wallet = two_chains(&group, OTHER_CHAINCODE, legacy);
+        for seed in 1..=(MAX_WALLET_ORIGINS as u8 - 2) {
+            wallet
+                .add_older(&bip86_descriptor(&group, &[seed; 32]))
+                .unwrap();
+        }
+        assert_eq!(wallet.chains.len(), MAX_WALLET_ORIGINS);
+        wallet
+            .add_older(&bip86_descriptor(&group, &legacy))
+            .unwrap();
+        assert!(wallet
+            .add_older(&bip86_descriptor(&group, &[0xee; 32]))
+            .is_err());
+    }
+
+    #[test]
+    fn bip86_wallet_chaincode_names_only_the_groups_ranged_wallets() {
+        let (_, group) = new_group();
+        let (_, other) = new_group();
+        let legacy = legacy_chaincode(&group);
+        for chaincode in [legacy, OTHER_CHAINCODE] {
+            let desc = bip86_descriptor(&group, &chaincode);
+            assert_eq!(bip86_wallet_chaincode(&group, &desc, NET), Some(chaincode));
+            let internal = DescriptorExport::from_frost_wallet(&group, &chaincode, None, NET)
+                .unwrap()
+                .internal_descriptor()
+                .unwrap();
+            assert_eq!(bip86_wallet_chaincode(&group, &internal, NET), None);
+        }
+        let xpub = DescriptorExport::frost_group_xpub(&group, &legacy, NET).unwrap();
+        for desc in [
+            recovery_descriptor(&group, 21),
+            format!("tr({})", hex::encode(group)),
+            format!("tr({xpub})"),
+            format!("tr({xpub}/0/0)"),
+            bip86_descriptor(&other, &legacy_chaincode(&other)),
+            "not a descriptor".to_string(),
+        ] {
+            assert_eq!(bip86_wallet_chaincode(&group, &desc, NET), None, "{desc}");
+        }
     }
 }

@@ -2778,6 +2778,178 @@ fn test_wallet_sign_local_spends_the_groups_addresses() {
     assert_eq!(signed_key_path_inputs(&read_psbt(&signed)), vec![0, 1]);
 }
 
+/// A group whose stored versions are on two chaincodes: `keep wallet sign`
+/// signs an input of each chain at the same path under its own chaincode, takes
+/// change only on the latest version's chain, and `keep signer getdescriptors`
+/// lists both versions with the latest last.
+#[test]
+fn test_wallet_sign_local_spends_every_stored_chain() {
+    use bitcoin::bip32::DerivationPath;
+    use keep_core::frost::taproot::{internal_key, TaprootTweak};
+    use std::str::FromStr;
+
+    let bin = require_binary!();
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("frost-chains");
+    assert_success(&KeepCmd::new(&bin).path(&vault).args(["init"]).run());
+    let generated = KeepCmd::new(&bin)
+        .path(&vault)
+        .args([
+            "frost",
+            "generate",
+            "--threshold",
+            "2",
+            "--shares",
+            "3",
+            "--name",
+            "g",
+        ])
+        .run();
+    assert_success(&generated);
+    let npub = npub_in(&generated);
+    let group = keep_core::keys::npub_to_bytes(&npub).unwrap();
+    assert_success(
+        &KeepCmd::new(&bin)
+            .path(&vault)
+            .args([
+                "wallet",
+                "descriptor",
+                "--group",
+                &npub,
+                "--network",
+                "regtest",
+            ])
+            .run(),
+    );
+
+    let chaincode = [7u8; 32];
+    let (v1, v2) = {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        let v1 = keep.get_wallet_descriptor(&group).unwrap().unwrap();
+        let export = keep_bitcoin::DescriptorExport::from_frost_wallet(
+            &group,
+            &chaincode,
+            None,
+            keep_bitcoin::Network::Regtest,
+        )
+        .unwrap();
+        let mut v2 = v1.clone();
+        v2.external_descriptor = export.descriptor.clone();
+        v2.internal_descriptor = export.internal_descriptor().unwrap();
+        v2.version = v1.version + 1;
+        keep.store_wallet_descriptor(&v2).unwrap();
+        keep.lock();
+        (v1, v2)
+    };
+    assert!(v2.external_descriptor.starts_with("tr(["));
+    assert!(!v2.external_descriptor.contains("86'"));
+
+    let on_chain = |path: [u32; 2], origin: &str| {
+        let key = internal_key(&group, &chaincode, &path).unwrap();
+        let xonly = bitcoin::XOnlyPublicKey::from_slice(&key).unwrap();
+        let fp = bitcoin::bip32::Fingerprint::from_str(
+            &keep_bitcoin::DescriptorExport::pubkey_fingerprint(&group),
+        )
+        .unwrap();
+        (
+            TaprootTweak::default().script_pubkey(&key).unwrap(),
+            xonly,
+            (
+                Vec::<bitcoin::taproot::TapLeafHash>::new(),
+                (fp, DerivationPath::from_str(origin).unwrap()),
+            ),
+        )
+    };
+    // Input 0 is the legacy chain's /0/2, input 1 the other chain's /0/2.
+    let mut psbt = frost_wallet_psbt(&group, 1, &[[0, 2], [0, 2]]);
+    let (spk, key, origin) = on_chain([0, 2], "0/2");
+    psbt.inputs[1].witness_utxo.as_mut().unwrap().script_pubkey = spk;
+    psbt.inputs[1].tap_internal_key = Some(key);
+    psbt.inputs[1].tap_key_origins = [(key, origin)].into();
+
+    let sign = |name: &str, psbt: &bitcoin::Psbt| {
+        let file = dir.path().join(name);
+        write_psbt(&file, psbt);
+        let signed = dir.path().join(format!("{name}.signed"));
+        let out = KeepCmd::new(&bin)
+            .path(&vault)
+            .args([
+                "wallet",
+                "sign",
+                "--group",
+                &npub,
+                "--psbt",
+                file.to_str().unwrap(),
+                "-o",
+                signed.to_str().unwrap(),
+                "--local",
+                "--any-network",
+                "--yes",
+            ])
+            .run();
+        (out, signed)
+    };
+
+    // The fixture's change is the legacy chain's /1/5: an older version's.
+    let (out, signed) = sign("older-change.psbt", &psbt);
+    assert_success(&out);
+    assert!(output_contains(&out, "Signed 2 input(s)"));
+    assert!(!output_contains(&out, "(change)"), "{out:?}");
+    assert_eq!(signed_key_path_inputs(&read_psbt(&signed)), vec![0, 1]);
+
+    let (spk, key, origin) = on_chain([1, 5], "1/5");
+    psbt.unsigned_tx.output[1].script_pubkey = spk;
+    psbt.outputs[1].tap_key_origins = [(key, origin)].into();
+    let (out, signed) = sign("latest-change.psbt", &psbt);
+    assert_success(&out);
+    assert!(output_contains(&out, "(change)"), "{out:?}");
+    assert_eq!(signed_key_path_inputs(&read_psbt(&signed)), vec![0, 1]);
+
+    // Over the network the other chain's input is refused before the prompt
+    // and before any round.
+    let file = dir.path().join("network.psbt");
+    write_psbt(&file, &psbt);
+    let signed = dir.path().join("network.psbt.signed");
+    let out = KeepCmd::new(&bin)
+        .path(&vault)
+        .args([
+            "wallet",
+            "sign",
+            "--group",
+            &npub,
+            "--psbt",
+            file.to_str().unwrap(),
+            "-o",
+            signed.to_str().unwrap(),
+            "--any-network",
+        ])
+        .run();
+    assert_failure(&out);
+    assert!(output_contains(&out, "input(s) 1 "), "{out:?}");
+    assert!(
+        output_contains(&out, "sign this PSBT with --local"),
+        "{out:?}"
+    );
+    assert!(!output_contains(&out, "pass --yes"), "{out:?}");
+    assert!(!signed.exists());
+
+    let out = KeepCmd::new(&bin)
+        .path(&vault)
+        .args(["signer", "--group", &npub, "getdescriptors"])
+        .run();
+    assert_success(&out);
+    let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        reply["receive"],
+        serde_json::json!([v1.external_descriptor, v2.external_descriptor])
+    );
+    assert_eq!(
+        reply["internal"],
+        serde_json::json!([v1.internal_descriptor, v2.internal_descriptor])
+    );
+}
+
 /// `keep agent connect` refuses a vault secret in its environment, a token
 /// file others can read and a socket not the gateway's, starts when the
 /// gateway is not running yet, and never prints the token. It needs no vault,

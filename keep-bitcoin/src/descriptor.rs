@@ -78,11 +78,20 @@ impl DescriptorExport {
                 // with the standard BIP-32 rules, and the FROST signing loop
                 // applies the matching composite tweak (PR 2 + PR 3) at
                 // spend time.
+                //
+                // The xpub is the depth-0 group key itself. Groups on the legacy
+                // chaincode keep the nominal BIP-86 origin their stored
+                // descriptors already carry; any other chaincode gets a bare
+                // `[fp]` origin, which is what a depth-0 key's origin is.
                 let xpub = group_xpub_string(group_pubkey, chaincode, network)?;
-                let coin_type = if network == Network::Bitcoin { 0 } else { 1 };
-                canonicalize_descriptor(&format!(
-                    "tr([{fingerprint}/86'/{coin_type}'/0']{xpub}/0/*)"
-                ))?
+                let origin = if *chaincode == keep_core::frost_bip32::legacy_chaincode(group_pubkey)
+                {
+                    let coin_type = if network == Network::Bitcoin { 0 } else { 1 };
+                    format!("{fingerprint}/86'/{coin_type}'/0'")
+                } else {
+                    fingerprint.clone()
+                };
+                canonicalize_descriptor(&format!("tr([{origin}]{xpub}/0/*)"))?
             }
             Some(config) => {
                 let output = config.build_with_internal_key(&xonly)?;
@@ -153,6 +162,18 @@ impl DescriptorExport {
             ));
         }
         let internal = self.internal_descriptor()?;
+        let derivation = match key_origin_path(&self.descriptor) {
+            Some(path) if path.is_empty() => "m".to_string(),
+            Some(path) => format!("m/{path}"),
+            None => format!(
+                "m/86'/{}'/0'",
+                if self.network == Network::Bitcoin {
+                    0
+                } else {
+                    1
+                }
+            ),
+        };
 
         let json = serde_json::json!({
             "name": name,
@@ -165,7 +186,7 @@ impl DescriptorExport {
             },
             "keystore": {
                 "type": "bip39",
-                "derivation": format!("m/86'/{}'/0'", if self.network == Network::Bitcoin { 0 } else { 1 }),
+                "derivation": derivation,
             },
             "outputDescriptor": self.descriptor,
             "changeDescriptor": internal,
@@ -348,6 +369,20 @@ pub fn key_path_fingerprint(descriptor: &str) -> Result<Fingerprint> {
         Descriptor::Tr(tr) => Ok(tr.internal_key().master_fingerprint()),
         _ => Err(BitcoinError::Descriptor("not a taproot descriptor".into())),
     }
+}
+
+/// The origin path of a taproot descriptor's extended internal key, if it has
+/// one: empty for a bare `[fp]` origin.
+fn key_origin_path(descriptor: &str) -> Option<bitcoin::bip32::DerivationPath> {
+    let Ok(Descriptor::Tr(tr)) = parse_descriptor_body(descriptor) else {
+        return None;
+    };
+    let origin = match tr.internal_key() {
+        DescriptorPublicKey::XPub(x) => x.origin.as_ref(),
+        DescriptorPublicKey::MultiXPub(x) => x.origin.as_ref(),
+        DescriptorPublicKey::Single(_) => None,
+    };
+    origin.map(|(_, path)| path.clone())
 }
 
 /// The x-only key of a key-only taproot `tr(xpub/0/*)` descriptor, for a caller
@@ -772,6 +807,88 @@ mod tests {
             assert_eq!(change, script(&chaincode, [1, n]));
             assert_ne!(receive, script(&legacy, [0, n]));
             assert_ne!(change, script(&legacy, [1, n]));
+        }
+    }
+
+    #[test]
+    fn other_chaincode_wallet_has_a_bare_origin_in_every_form() {
+        use keep_core::frost::taproot::{internal_key, TaprootTweak};
+
+        let group = test_group_pubkey();
+        let chaincode = [7u8; 32];
+        let net = Network::Testnet;
+        let fp = DescriptorExport::pubkey_fingerprint(&group);
+        let xpub = DescriptorExport::frost_group_xpub(&group, &chaincode, net).unwrap();
+        let script = |path: [u32; 2]| {
+            TaprootTweak::default()
+                .script_pubkey(&internal_key(&group, &chaincode, &path).unwrap())
+                .unwrap()
+        };
+        let body = |d: &str| d.split('#').next().unwrap().to_string();
+
+        let export = DescriptorExport::from_frost_wallet(&group, &chaincode, None, net).unwrap();
+        assert_eq!(body(&export.descriptor), format!("tr([{fp}]{xpub}/0/*)"));
+        assert_eq!(
+            Descriptor::<DescriptorPublicKey>::from_str(&export.descriptor)
+                .unwrap()
+                .to_string(),
+            export.descriptor
+        );
+
+        let internal = export.internal_descriptor().unwrap();
+        assert_eq!(body(&internal), format!("tr([{fp}]{xpub}/1/*)"));
+        let multipath = export.multipath_descriptor().unwrap();
+        assert_eq!(body(&multipath), format!("tr([{fp}]{xpub}/<0;1>/*)"));
+        for n in [0u32, 4] {
+            assert_eq!(
+                descriptor_address_at_index(&export.descriptor, net, n)
+                    .unwrap()
+                    .script_pubkey(),
+                script([0, n])
+            );
+            assert_eq!(
+                descriptor_address_at_index(&internal, net, n)
+                    .unwrap()
+                    .script_pubkey(),
+                script([1, n])
+            );
+            assert_eq!(
+                change_script_at_index(&export.descriptor, net, n).unwrap(),
+                script([1, n])
+            );
+            assert_eq!(
+                change_script_at_index(&multipath, net, n).unwrap(),
+                script([1, n])
+            );
+        }
+
+        let json: serde_json::Value =
+            serde_json::from_str(&export.to_sparrow_json("w").unwrap()).unwrap();
+        assert_eq!(json["keystore"]["derivation"], "m");
+        assert_eq!(json["outputDescriptor"], export.descriptor);
+        assert_eq!(json["changeDescriptor"], internal);
+
+        for d in [&export.descriptor, &internal, &multipath] {
+            assert_eq!(key_path_fingerprint(d).unwrap().to_string(), fp);
+        }
+        let mut lifted = [2u8; 33];
+        lifted[1..].copy_from_slice(&group);
+        assert_eq!(
+            key_only_taproot_xpub_key(&export.descriptor).unwrap(),
+            lifted
+        );
+    }
+
+    #[test]
+    fn legacy_chaincode_sparrow_json_keeps_the_bip86_derivation() {
+        let group = test_group_pubkey();
+        for (net, coin) in [(Network::Testnet, 1), (Network::Bitcoin, 0)] {
+            let export =
+                DescriptorExport::from_frost_wallet(&group, &legacy_chaincode(&group), None, net)
+                    .unwrap();
+            let json: serde_json::Value =
+                serde_json::from_str(&export.to_sparrow_json("w").unwrap()).unwrap();
+            assert_eq!(json["keystore"]["derivation"], format!("m/86'/{coin}'/0'"));
         }
     }
 
