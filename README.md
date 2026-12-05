@@ -36,6 +36,33 @@ Keep runs as a CLI, a desktop app (Linux/macOS/Windows), a mobile library (Andro
 - **Hidden volumes**: Plausibly deniable storage, cryptographically undetectable
 - **Desktop app**: Iced GUI with system tray, QR scanning, NIP-49 import/export
 
+## Multisig Security & No Single Point of Failure
+
+**The baseline.** 2-of-3 multisig is the common standard for serious self-custody and business treasuries. Three keys sit on separate devices, in separate places, or with separate people. Any two can sign, so losing one is recoverable and stealing one is not enough.
+
+**How Keep does it.** Keep uses [FROST](https://www.rfc-editor.org/rfc/rfc9591) threshold Schnorr signatures (RFC 9591) over secp256k1, through the Zcash Foundation's `frost-secp256k1-tr` ciphersuite. Two of three shares together produce one ordinary [BIP-340](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki) signature for a [Taproot](https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki) key-path spend. Script multisig (P2WSH with `OP_CHECKMULTISIG`) puts every public key and two signatures on chain. A FROST key-path spend carries one signature, so it is smaller and on chain it looks like any single-sig Taproot spend. When the group is created with distributed key generation (`keep frost network dkg`), the full private key is never computed on any device.
+
+**No single point of failure** means no single device, server, person, relay, or provider can lose the funds or expose the keys on its own. Each share sits in its own encrypted vault. Nostr relays carry only end-to-end encrypted, signed coordination messages (see [Relay Trust](docs/SECURITY.md#relay-trust)), and you can use several relays or run your own. Keep needs no PrivKey server.
+
+**Standards.** Keep works with:
+
+- [PSBT](https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki) (BIP-174)
+- `tr()` output descriptors ([BIP-380](https://github.com/bitcoin/bips/blob/master/bip-0380.mediawiki)/[386](https://github.com/bitcoin/bips/blob/master/bip-0386.mediawiki)), with [BIP-86](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki) derivation and [BIP-389](https://github.com/bitcoin/bips/blob/master/bip-0389.mediawiki) multipath
+- [NIP-46](https://github.com/nostr-protocol/nips/blob/master/46.md) remote signing
+- `keep signer`, an external signer for Bitcoin Knots and Core (`-signer=`)
+
+**Recovery.** If one device is lost, the other two can still sign. Move the funds to a new group and treat the lost share as exposed. Keep cannot yet replace a single share in place: `keep frost refresh` needs every share. Wallets can also add timelocked recovery tiers (`--recovery '2of3@6mo'`). Each tier is a Taproot script leaf, `and_v(v:older(n),multi_a(...))`, under the FROST group key, and it becomes spendable only after the timelock. See [Wallet Descriptor Coordination](docs/USAGE.md#wallet-descriptor-coordination).
+
+| | Single-sig hardware wallet | Script multisig 2-of-3 (P2WSH) | Keep FROST 2-of-3 |
+|---|---|---|---|
+| Single point of failure | Yes: the device or its seed backup | No | No |
+| On-chain privacy | Looks like single-sig | Reveals the 2-of-3 script and all keys | Looks like single-sig Taproot |
+| Transaction size per input | Small (one sig) | Largest (3 keys + 2 sigs) | Same as single-sig Taproot (one sig) |
+| Full key ever in one place | Yes (on the device) | No: three separate keys | No with DKG. Yes, briefly, with trusted-dealer `frost generate` or `frost split` |
+| Recover from one lost device | Only from the seed backup | Yes, if the descriptor/xpubs are backed up | Yes, the remaining 2 sign; move funds to a new group |
+
+The threat model for shares (copied shares, exports, splitting) is in [`docs/SECURITY.md`](docs/SECURITY.md#frost-threat-model).
+
 ## Quick Start
 
 Install the CLI (Rust 1.89+):
