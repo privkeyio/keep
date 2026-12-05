@@ -53,32 +53,35 @@ fn active_only(
 }
 
 /// Where the active node keeps the group's daily key-path spend total. A
-/// standby keeps none and drops every one it kept while it was active, for any
-/// group in the vault and not only the one it serves now, so that once
-/// promoted for any of them it starts from "spent", as a node in a cluster
-/// does without a saved total, rather than from a total it last saw long ago.
-fn key_spend_state<'a>(
-    vault: &'a std::path::Path,
-    group_pubkey: &[u8; 32],
+/// standby keeps none (see [`drop_saved_spend_totals`]).
+fn key_spend_state(
+    vault: &std::path::Path,
     standby: bool,
     clustered: bool,
-) -> Result<Option<keep_frost_net::KeySpendStateDir<'a>>, String> {
-    if !standby {
-        return Ok(Some(keep_frost_net::KeySpendStateDir {
-            dir: vault,
-            may_have_taken_over: clustered,
-        }));
-    }
-    let saved = keep_frost_net::key_spend_state_path(vault, group_pubkey);
+) -> Option<keep_frost_net::KeySpendStateDir<'_>> {
+    (!standby).then_some(keep_frost_net::KeySpendStateDir {
+        dir: vault,
+        may_have_taken_over: clustered,
+    })
+}
+
+/// Drop every daily key-path spend total saved in `vault`, for any group and
+/// not only the one served now, so that once promoted for any of them this
+/// node starts from "spent", as a node in a cluster does without a saved
+/// total, rather than from a total it last saw long ago. A standby does this
+/// at startup, before it looks for a share, so setup mode does not skip it.
+fn drop_saved_spend_totals(vault: &std::path::Path) -> Result<(), String> {
+    let saved = keep_frost_net::key_spend_state_path(vault, &[0u8; 32]);
     let saved = saved
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_owned();
     let (prefix, suffix) = saved
-        .split_once(&hex::encode(group_pubkey))
+        .split_once(&hex::encode([0u8; 32]))
         .ok_or("the key-path spend total has no group in its name")?;
     let entries = match std::fs::read_dir(vault) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         entries => entries.map_err(|e| format!("{}: {e}", vault.display()))?,
     };
     for entry in entries {
@@ -99,8 +102,7 @@ fn key_spend_state<'a>(
     }
     // An unlink a crash undoes would bring back a total from before the
     // demotion.
-    keep_core::fsync_dir(&vault.join(saved)).map_err(|e| format!("{}: {e}", vault.display()))?;
-    Ok(None)
+    keep_core::fsync_dir(&vault.join(&saved)).map_err(|e| format!("{}: {e}", vault.display()))
 }
 
 /// Where and how much this co-signer approves key-path spends of the group's
@@ -475,6 +477,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // total, so it co-signing key-path spends would let a member spend each
     // node's total in turn. Only the active node approves them.
     let standby = state_relay.is_some() && env_or("KEEP_STATE_ROLE", "active") != "active";
+    if standby {
+        drop_saved_spend_totals(&vault_path)?;
+    }
 
     // First-run provisioning: create the vault if this is a fresh install
     // (e.g. first StartOS boot) rather than crashing.
@@ -568,11 +573,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // After every other step that can fail before serving, so a
                 // start that fails writes no takeover marker into the saved
                 // spend total.
-                let policy =
-                    key_spend_state(&vault_path, &group_pubkey, standby, state_relay.is_some())
-                        .and_then(|state| {
-                            key_spend_policy(|k| std::env::var(k).ok(), &group_pubkey, state)
-                        });
+                let policy = key_spend_policy(
+                    |k| std::env::var(k).ok(),
+                    &group_pubkey,
+                    key_spend_state(&vault_path, standby, state_relay.is_some()),
+                );
                 // A rejected spending policy is a completed failure like a
                 // rejected pin: restarting cannot fix it, so it leaves the
                 // admin UI up to say why while nothing signs.
@@ -954,16 +959,14 @@ mod tests {
         let dir = tempdir().unwrap();
         let (_, group) = group_xpub();
         let path = keep_frost_net::key_spend_state_path(dir.path(), &group);
-        let state = key_spend_state(dir.path(), &group, false, true)
-            .unwrap()
-            .unwrap();
+        let state = key_spend_state(dir.path(), false, true).unwrap();
         assert!(state.may_have_taken_over);
         assert!(
-            !key_spend_state(dir.path(), &group, false, false)
-                .unwrap()
+            !key_spend_state(dir.path(), false, false)
                 .unwrap()
                 .may_have_taken_over
         );
+        assert!(key_spend_state(dir.path(), true, true).is_none());
 
         std::fs::write(&path, b"{}").unwrap();
         let other = keep_frost_net::key_spend_state_path(dir.path(), &[7u8; 32]);
@@ -972,16 +975,13 @@ mod tests {
         std::fs::write(&unrelated, b"x").unwrap();
         let notes = dir.path().join("key-spend-notes.json");
         std::fs::write(&notes, b"x").unwrap();
-        assert!(key_spend_state(dir.path(), &group, true, true)
-            .unwrap()
-            .is_none());
+        drop_saved_spend_totals(dir.path()).unwrap();
         assert!(!path.exists(), "a standby drops the total it kept");
         assert!(!other.exists(), "and any other group's");
         assert!(unrelated.exists());
         assert!(notes.exists(), "only a group's total is dropped");
-        assert!(key_spend_state(dir.path(), &group, true, true)
-            .unwrap()
-            .is_none());
+        drop_saved_spend_totals(dir.path()).unwrap();
+        drop_saved_spend_totals(&dir.path().join("missing")).unwrap();
     }
 
     #[test]

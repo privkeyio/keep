@@ -222,7 +222,13 @@ impl KeySpendWindow {
                     txid: Txid::from_raw_hash(Hash::all_zeros()),
                     amount: window.max_total,
                 });
-                window.save(&state)?;
+                if let Err(e) = window.save(&state) {
+                    // The rename may have landed with only the directory sync
+                    // failing. Left there, the marker would be held from this
+                    // failed start rather than the one that serves.
+                    let _ = std::fs::remove_file(path);
+                    return Err(e);
+                }
             }
             return Ok(window);
         };
@@ -248,7 +254,9 @@ impl KeySpendWindow {
             total = total
                 .checked_add(amount)
                 .ok_or_else(|| format!("{shown}: the saved total overflows"))?;
-            let age = Duration::from_secs(now_wall.saturating_sub(s.at));
+            // Saved times drop the fraction of a second, so one is taken off
+            // the age, holding a spend up to a second longer, never shorter.
+            let age = Duration::from_secs(now_wall.saturating_sub(s.at).saturating_sub(1));
             if age > window.window {
                 continue;
             }
