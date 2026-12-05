@@ -71,6 +71,11 @@ pub fn refresh_shares(shares: &[SharePackage]) -> Result<(Vec<SharePackage>, Pub
                 "Inconsistent total_shares across shares".into(),
             ));
         }
+        if share.metadata.wallet_chaincode != shares[0].metadata.wallet_chaincode {
+            return Err(KeepError::Frost(
+                "Inconsistent wallet chaincode across shares".into(),
+            ));
+        }
     }
 
     let share_count: u16 = shares
@@ -276,6 +281,19 @@ mod tests {
         for share in &refreshed {
             assert_eq!(share.metadata.wallet_chaincode, None);
         }
+
+        let copy = |s: &SharePackage| {
+            SharePackage::from_bytes(
+                s.metadata.clone(),
+                s.key_package_bytes().to_vec(),
+                s.pubkey_package_bytes().to_vec(),
+            )
+        };
+        let mixed = vec![copy(&with_chaincode[0]), copy(&shares[1])];
+        let Err(err) = refresh_shares(&mixed) else {
+            panic!("shares with different wallet chaincodes were refreshed");
+        };
+        assert!(err.to_string().contains("wallet chaincode"), "{err}");
     }
 
     #[test]
