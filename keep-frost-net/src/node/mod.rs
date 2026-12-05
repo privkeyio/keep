@@ -642,9 +642,9 @@ pub struct ServeHooks {
     /// spend; see [`KeySpendPolicy`](crate::KeySpendPolicy).
     pub key_path_spend: crate::KeySpendPolicy,
     /// Rolling total across the spends `key_path_spend` approves, so a member
-    /// that passes the per-spend bounds cannot simply pass them again. Held in
-    /// memory, so it starts empty on a restart, and it bounds this node rather
-    /// than the group; see [`KeySpendWindow`](crate::KeySpendWindow).
+    /// that passes the per-spend bounds cannot simply pass them again. Kept in
+    /// a file when opened with one, so a restart resumes it, and it bounds this
+    /// node rather than the group; see [`KeySpendWindow`](crate::KeySpendWindow).
     pub spend_window: crate::KeySpendWindow,
 }
 
@@ -727,6 +727,7 @@ impl ServeHooks {
                     paid_sats = approved.paid.to_sat(),
                     change_sats = approved.change.to_sat(),
                     fee_sats = approved.fee.to_sat(),
+                    change_index = ?approved.change_index,
                     "Co-signing a key-path spend within policy"
                 );
                 Some(approved)

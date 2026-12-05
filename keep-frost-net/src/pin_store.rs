@@ -597,11 +597,36 @@ fn corruption(path: &Path) -> Result<Option<Vec<String>>> {
 // symlink planted at its name is never followed or reused) and private from
 // the start, then renames it over `path` and syncs the directory so the
 // rename itself survives a crash.
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    replace_private(path, data)?;
+    // The rename already replaced the file, so this save has happened:
+    // failing it now would leave the live set behind the file, and the next
+    // save would silently undo this change. Only durability across a crash is
+    // at stake, so warn and report success.
+    if let Err(e) = keep_core::fsync_dir(path) {
+        tracing::warn!(path = %path.display(), error = %e, "could not sync the directory after saving");
+    }
+    Ok(())
+}
+
+/// [`write_private`] for a caller that must not go on unless the new file
+/// survives a crash: a directory that cannot be synced is an error.
+pub(crate) fn write_private_durable(path: &Path, data: &[u8]) -> Result<()> {
+    replace_private(path, data)?;
+    keep_core::fsync_dir(path).map_err(|e| {
+        FrostNetError::Transport(format!("sync the directory of {}: {e}", path.display()))
+    })
+}
+
+fn replace_private(path: &Path, data: &[u8]) -> Result<()> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let tmp = path.with_file_name(format!(
-        ".{FILE_NAME}.{}.{nonce}.{:x}.tmp",
+        ".{name}.{}.{nonce}.{:x}.tmp",
         std::process::id(),
         ::rand::random::<u64>()
     ));
@@ -629,13 +654,6 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
-    }
-    // The rename already replaced the file, so this save has happened:
-    // failing it now would leave the live set behind the file, and the next
-    // save would silently undo this change. Only durability across a crash is
-    // at stake, so warn and report success.
-    if let Err(e) = keep_core::fsync_dir(path) {
-        tracing::warn!(path = %path.display(), error = %e, "could not sync the pin directory after saving");
     }
     Ok(())
 }

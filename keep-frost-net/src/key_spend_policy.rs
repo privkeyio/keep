@@ -16,6 +16,7 @@
 //! the signature commits to every output. The outputs checked here are exactly
 //! the outputs the signature authorizes.
 
+use std::path::Path;
 use std::str::FromStr;
 
 use bitcoin::{Amount, ScriptBuf};
@@ -31,11 +32,57 @@ pub struct KeySpendPolicy {
     allowed_destinations: Vec<ScriptBuf>,
     max_consumed: Amount,
     max_fee: Amount,
-    /// The group wallet's change scripts, the first
-    /// [`keep_bitcoin::CHANGE_INDEX_LIMIT`] of its change branch, which an
-    /// output may pay back to without being listed. Empty, every output must
-    /// pay an allowed destination.
-    change_scripts: std::collections::BTreeSet<ScriptBuf>,
+    /// The group wallet's change branch, which an output may pay back to
+    /// without being listed. None, every output must pay an allowed
+    /// destination.
+    change: Option<ChangeBranch>,
+}
+
+/// The most unused change addresses a wallet can be said to keep ahead of
+/// its next change index.
+pub const MAX_CHANGE_LOOKAHEAD: u32 = 100_000;
+
+/// The most outputs of one spend that can be checked as change. A wallet
+/// pays change to one; each checked output costs a derivation.
+pub const MAX_CHANGE_OUTPUTS: usize = 4;
+
+/// One past the last index a non-hardened `/1/*` branch derives.
+const UNHARDENED_LIMIT: u64 = 0x8000_0000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChangeBranch {
+    descriptor: String,
+    from: u32,
+    lookahead: u32,
+}
+
+impl ChangeBranch {
+    /// One past the highest change index recognized: `lookahead` past
+    /// `from`, the operator's word for where the wallet's change has reached.
+    fn limit(&self) -> u64 {
+        (u64::from(self.from) + u64::from(self.lookahead)).min(UNHARDENED_LIMIT)
+    }
+
+    fn script_at(&self, index: u32) -> Result<ScriptBuf, String> {
+        keep_bitcoin::change_script_at_index(&self.descriptor, bitcoin::Network::Bitcoin, index)
+            .map_err(|e| format!("{e}"))
+    }
+}
+
+/// The file in vault directory `dir` that keeps `group_pubkey`'s rolling
+/// total between restarts.
+pub fn key_spend_state_path(dir: &Path, group_pubkey: &[u8; 32]) -> std::path::PathBuf {
+    dir.join(format!("key-spend-{}.json", hex::encode(group_pubkey)))
+}
+
+/// Where a policy keeps its rolling total between restarts.
+#[derive(Debug, Clone, Copy)]
+pub struct KeySpendStateDir<'a> {
+    /// The node's vault directory.
+    pub dir: &'a Path,
+    /// Whether this node may have taken over from another one, so a missing
+    /// file means a total it did not see rather than none.
+    pub may_have_taken_over: bool,
 }
 
 /// Why operator-supplied key-spend settings do not make a policy.
@@ -49,21 +96,36 @@ pub enum KeySpendConfigError {
     Destination(String),
     /// The change descriptor does not derive a change script.
     ChangeDescriptor(String),
+    /// The change lookahead is zero or over [`MAX_CHANGE_LOOKAHEAD`].
+    ChangeLookahead,
+    /// The change index to start from is past the change branch.
+    ChangeFrom,
+    /// The saved rolling total cannot be read or kept.
+    State(String),
 }
 
 impl KeySpendPolicy {
     /// The policy and its rolling daily window from an operator's settings:
     /// destinations, a per-spend cap, a fee cap and a daily total, all given
     /// together, and optionally the wallet descriptor whose change is
-    /// recognized. With none of them given, the default that refuses every
-    /// spend. Callers word the errors with their own flag or variable names.
+    /// recognized, with the wallet's next change index (default 0) and how
+    /// many unused change addresses it keeps ahead of it (default
+    /// [`keep_bitcoin::CHANGE_INDEX_LIMIT`]). With none of them
+    /// given, the default that refuses every spend. With `state`, the window
+    /// is kept in the vault directory, one file per group, so a restart
+    /// resumes it. Callers word the errors with their own flag or variable
+    /// names.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_config(
         destinations: &[String],
         max_sats: Option<u64>,
         max_fee_sats: Option<u64>,
         max_daily_sats: Option<u64>,
         change_descriptor: Option<&str>,
+        change_from: Option<u32>,
+        change_lookahead: Option<u32>,
         group_pubkey: &[u8; 32],
+        state: Option<KeySpendStateDir<'_>>,
     ) -> Result<(Self, crate::KeySpendWindow), KeySpendConfigError> {
         match (
             destinations.is_empty(),
@@ -71,22 +133,44 @@ impl KeySpendPolicy {
             max_fee_sats,
             max_daily_sats,
             change_descriptor,
+            change_from.is_some() || change_lookahead.is_some(),
         ) {
-            (true, None, None, None, None) => {
+            (true, None, None, None, None, false) => {
                 Ok((Self::default(), crate::KeySpendWindow::daily(0)))
             }
-            (false, Some(0), _, _, _) | (false, _, Some(0), _, _) | (false, _, _, Some(0), _) => {
-                Err(KeySpendConfigError::Zero)
-            }
-            (false, Some(max), Some(max_fee), Some(max_daily), change) => {
+            (false, Some(0), _, _, _, _)
+            | (false, _, Some(0), _, _, _)
+            | (false, _, _, Some(0), _, _) => Err(KeySpendConfigError::Zero),
+            (false, _, _, _, None, true) => Err(KeySpendConfigError::Partial),
+            (false, Some(max), Some(max_fee), Some(max_daily), change, _) => {
                 let mut policy = Self::from_addresses(destinations, max, max_fee)
                     .map_err(KeySpendConfigError::Destination)?;
                 if let Some(descriptor) = change {
+                    let lookahead = change_lookahead.unwrap_or(keep_bitcoin::CHANGE_INDEX_LIMIT);
+                    if lookahead == 0 || lookahead > MAX_CHANGE_LOOKAHEAD {
+                        return Err(KeySpendConfigError::ChangeLookahead);
+                    }
+                    let from = change_from.unwrap_or(0);
+                    if u64::from(from) >= UNHARDENED_LIMIT {
+                        return Err(KeySpendConfigError::ChangeFrom);
+                    }
                     policy = policy
-                        .with_change_descriptor(descriptor, group_pubkey)
+                        .with_change_descriptor(descriptor, group_pubkey, from, lookahead)
                         .map_err(KeySpendConfigError::ChangeDescriptor)?;
                 }
-                Ok((policy, crate::KeySpendWindow::daily(max_daily)))
+                // Last, so a refused configuration writes no state: a full
+                // window's marker written then would be held from that start
+                // rather than from the one that serves.
+                let window = match state {
+                    Some(state) => crate::KeySpendWindow::open(
+                        &key_spend_state_path(state.dir, group_pubkey),
+                        max_daily,
+                        state.may_have_taken_over,
+                    )
+                    .map_err(KeySpendConfigError::State)?,
+                    None => crate::KeySpendWindow::daily(max_daily),
+                };
+                Ok((policy, window))
             }
             _ => Err(KeySpendConfigError::Partial),
         }
@@ -95,11 +179,18 @@ impl KeySpendPolicy {
     /// Also approve outputs paying the change branch (`/1/*`) of `descriptor`,
     /// the group wallet's external (`/0/*`) descriptor, so a wallet that takes
     /// a fresh change address for every spend needs no address listed for it.
-    /// An output is change when its script is one of the first
-    /// [`keep_bitcoin::CHANGE_INDEX_LIMIT`] scripts of that branch, derived
-    /// here once, so a request costs a lookup and its key origins are never
-    /// trusted. Change past the limit is refused rather than exempted, so a
-    /// spend cannot move the balance to an index no wallet scans.
+    ///
+    /// An output is change when the key origin the PSBT gives it names a
+    /// change index, and the script derived here at that index is exactly the
+    /// output's. The origin only says where to look, so a false one fails the
+    /// comparison. The index must be below `lookahead` past `from`, the
+    /// wallet's next change index as the operator reads it from the wallet;
+    /// change further out is refused rather than exempted, so a spend cannot
+    /// move the balance to an index the wallet does not scan. The range never
+    /// moves by itself: without a node this co-signer cannot tell a spend it
+    /// approved from one the wallet saw, so a busy wallet's operator raises
+    /// `from` as its change advances. At most [`MAX_CHANGE_OUTPUTS`] outputs of
+    /// a spend are checked this way.
     ///
     /// Change escapes the caps and the daily total, so the descriptor must be
     /// this group's own: key-only, with `group_pubkey` as its extended key, and
@@ -111,6 +202,8 @@ impl KeySpendPolicy {
         mut self,
         descriptor: &str,
         group_pubkey: &[u8; 32],
+        from: u32,
+        lookahead: u32,
     ) -> Result<Self, String> {
         let key =
             keep_bitcoin::key_only_taproot_xpub_key(descriptor).map_err(|e| format!("{e}"))?;
@@ -118,14 +211,13 @@ impl KeySpendPolicy {
         if key[0] != 0x02 || key[1..] != group_pubkey[..] {
             return Err("the descriptor's key is not this group's key".into());
         }
-        let mut change_scripts = std::collections::BTreeSet::new();
-        for i in 0..keep_bitcoin::CHANGE_INDEX_LIMIT {
-            let script =
-                keep_bitcoin::change_script_at_index(descriptor, bitcoin::Network::Bitcoin, i)
-                    .map_err(|e| format!("{e}"))?;
-            change_scripts.insert(script);
-        }
-        self.change_scripts = change_scripts;
+        let branch = ChangeBranch {
+            descriptor: descriptor.to_owned(),
+            from,
+            lookahead,
+        };
+        branch.script_at(0)?;
+        self.change = Some(branch);
         Ok(self)
     }
 }
@@ -146,6 +238,8 @@ pub struct Approved {
     pub change: Amount,
     /// What is left for miners, the quantity `max_fee` bounds.
     pub fee: Amount,
+    /// The highest change index the outputs pay, if any pays change.
+    pub change_index: Option<u32>,
     /// The unsigned transaction this spend signs an input of.
     ///
     /// One transaction with several of the group's inputs is several signing
@@ -196,7 +290,7 @@ impl KeySpendPolicy {
             allowed_destinations,
             max_consumed,
             max_fee,
-            change_scripts: std::collections::BTreeSet::new(),
+            change: None,
         }
     }
 
@@ -256,15 +350,35 @@ impl KeySpendPolicy {
         })?;
         let spend = CommittedSpend::from_payload(payload)?;
         let mut change = Amount::ZERO;
+        let mut change_index = None;
+        let mut checked = 0;
         for (i, out) in spend.outputs.iter().enumerate() {
             if self.allowed_destinations.contains(&out.script_pubkey) {
                 continue;
             }
-            if self.change_scripts.contains(&out.script_pubkey) {
-                change = change
-                    .checked_add(out.value)
-                    .ok_or_else(|| "the change total overflows".to_owned())?;
-                continue;
+            if let (Some(branch), Some(index)) = (&self.change, spend.change_claims[i]) {
+                checked += 1;
+                if checked > MAX_CHANGE_OUTPUTS {
+                    return Err(format!(
+                        "more than {MAX_CHANGE_OUTPUTS} outputs claim to be the group's change"
+                    ));
+                }
+                let limit = branch.limit();
+                if u64::from(index) >= limit {
+                    return Err(format!(
+                        "output {i} pays change index {index}, at or past {limit}, the change from \
+                         index {} plus a lookahead of {}. If the wallet's change has reached it, \
+                         set the key-spend change-from setting to the wallet's next change index",
+                        branch.from, branch.lookahead
+                    ));
+                }
+                if branch.script_at(index)? == out.script_pubkey {
+                    change = change
+                        .checked_add(out.value)
+                        .ok_or_else(|| "the change total overflows".to_owned())?;
+                    change_index = Some(change_index.map_or(index, |h: u32| h.max(index)));
+                    continue;
+                }
             }
             return Err(format!(
                 "output {i} pays {}, which is not an allowed destination or the group's change",
@@ -315,6 +429,7 @@ impl KeySpendPolicy {
             paid,
             change,
             fee,
+            change_index,
             txid,
         })
     }
@@ -341,6 +456,9 @@ pub struct CommittedSpend {
     pub fee: Amount,
     /// The unsigned transaction's id.
     pub txid: bitcoin::Txid,
+    /// Per output, the change index its key origin claims (a path ending
+    /// `/1/i`), unverified: only a hint at which script to derive.
+    pub change_claims: Vec<Option<u32>>,
 }
 
 impl CommittedSpend {
@@ -396,8 +514,23 @@ impl CommittedSpend {
                 consumed.to_sat()
             )
         })?;
+        let change_claims = psbt
+            .outputs
+            .iter()
+            .map(|o| {
+                o.tap_key_origins.values().find_map(|(_, (_, path))| {
+                    match path.as_ref() {
+                        [.., bitcoin::bip32::ChildNumber::Normal { index: 1 }, bitcoin::bip32::ChildNumber::Normal { index }] => Some(*index),
+                        _ => None,
+                    }
+                })
+            })
+            .chain(std::iter::repeat(None))
+            .take(outputs.len())
+            .collect();
         Ok(Self {
             txid: psbt.unsigned_tx.compute_txid(),
+            change_claims,
             outputs,
             consumed,
             paid,
@@ -501,63 +634,121 @@ mod tests {
             .unwrap()
     }
 
+    const LOOKAHEAD: u32 = keep_bitcoin::CHANGE_INDEX_LIMIT;
+
     fn change_policy() -> KeySpendPolicy {
         policy()
-            .with_change_descriptor(&wallet_descriptor(), &group())
+            .with_change_descriptor(&wallet_descriptor(), &group(), 0, LOOKAHEAD)
             .unwrap()
+    }
+
+    /// `payload` with each `(output, index)` given a key origin claiming change
+    /// index `index`, as a wallet's PSBT names its change.
+    fn claimed(payload: Vec<u8>, claims: &[(usize, u32)]) -> Vec<u8> {
+        use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint};
+        let mut body: BitcoinSighashPayload = serde_json::from_slice(&payload).unwrap();
+        let mut psbt = Psbt::deserialize(&body.psbt).unwrap();
+        let key = wallet_xpub().public_key.x_only_public_key().0;
+        for (output, index) in claims {
+            let path: DerivationPath = vec![
+                ChildNumber::from_hardened_idx(86).unwrap(),
+                ChildNumber::from_hardened_idx(1).unwrap(),
+                ChildNumber::from_hardened_idx(0).unwrap(),
+                ChildNumber::Normal { index: 1 },
+                ChildNumber::Normal { index: *index },
+            ]
+            .into();
+            psbt.outputs[*output]
+                .tap_key_origins
+                .insert(key, (Vec::new(), (Fingerprint::default(), path)));
+        }
+        body.psbt = psbt.serialize();
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    /// A spend paying a destination and change at `index`, claimed as such.
+    fn with_change(index: u32) -> Vec<u8> {
+        claimed(
+            payload_spending(
+                1_000_000,
+                &[(spk(1), 60_000), (change_script(index), 939_000)],
+            ),
+            &[(1, index)],
+        )
     }
 
     #[test]
     fn change_paid_to_the_wallets_own_branch_is_approved_and_not_capped() {
         // 1 000 000 sats in: 60 000 to a destination, 1 000 in fees and the
         // rest back as change. Only 61 000 leaves, inside the 100 000 cap.
-        let p = payload_spending(1_000_000, &[(spk(1), 60_000), (change_script(3), 939_000)]);
-        let approved = change_policy().approve(Some(&p)).unwrap();
+        let approved = change_policy().approve(Some(&with_change(3))).unwrap();
         assert_eq!(approved.leaving, Amount::from_sat(61_000));
         assert_eq!(approved.change, Amount::from_sat(939_000));
         assert_eq!(approved.paid, Amount::from_sat(60_000));
         assert_eq!(approved.consumed, Amount::from_sat(1_000_000));
+        assert_eq!(approved.change_index, Some(3));
 
-        // The last index the limit allows is change too, and a spend paying
-        // only change moves nothing out but its fee.
-        let last = keep_bitcoin::CHANGE_INDEX_LIMIT - 1;
-        let p = payload_spending(1_000_000, &[(change_script(last), 999_000)]);
+        // The last index the lookahead allows is change too, and a spend
+        // paying only change moves nothing out but its fee.
+        let last = LOOKAHEAD - 1;
+        let p = claimed(
+            payload_spending(1_000_000, &[(change_script(last), 999_000)]),
+            &[(0, last)],
+        );
         let approved = change_policy().approve(Some(&p)).unwrap();
         assert_eq!(approved.leaving, Amount::from_sat(1_000));
     }
 
     #[test]
-    fn only_the_groups_own_change_within_the_limit_is_change() {
-        let refused = |change: ScriptBuf| {
-            let p = payload_spending(1_000_000, &[(spk(1), 60_000), (change, 939_000)]);
-            let err = change_policy().approve(Some(&p)).unwrap_err();
-            assert!(err.contains("not an allowed destination"), "{err}");
+    fn only_the_groups_own_change_within_the_lookahead_is_change() {
+        let refused = |change: ScriptBuf, index: u32| {
+            let p = claimed(
+                payload_spending(1_000_000, &[(spk(1), 60_000), (change, 939_000)]),
+                &[(1, index)],
+            );
+            change_policy().approve(Some(&p)).unwrap_err()
         };
         // Past the index a wallet scans, where the balance would vanish from view.
-        refused(change_script(keep_bitcoin::CHANGE_INDEX_LIMIT));
-        refused(change_script(2_000_000_000));
-        // A stranger's script.
-        refused(spk(8));
-        // The receive branch.
-        refused(
-            keep_bitcoin::descriptor_address_at_index(
-                &wallet_descriptor(),
-                bitcoin::Network::Testnet,
-                3,
-            )
-            .unwrap()
-            .script_pubkey(),
-        );
-        // Without a change descriptor, change must be listed like any output.
+        assert!(refused(change_script(LOOKAHEAD), LOOKAHEAD).contains("change-from"));
+        assert!(refused(change_script(2_000_000_000), 2_000_000_000).contains("change-from"));
+        // A claim the script does not bear out: a stranger's script, the
+        // receive branch, or the group's change at another index.
+        let receive = keep_bitcoin::descriptor_address_at_index(
+            &wallet_descriptor(),
+            bitcoin::Network::Testnet,
+            3,
+        )
+        .unwrap()
+        .script_pubkey();
+        for script in [spk(8), receive, change_script(4)] {
+            let err = refused(script, 3);
+            assert!(err.contains("not an allowed destination"), "{err}");
+        }
+        // The group's change with no claim is not looked for.
         let p = payload_spending(1_000_000, &[(spk(1), 60_000), (change_script(3), 939_000)]);
-        assert!(policy().approve(Some(&p)).is_err());
+        assert!(change_policy().approve(Some(&p)).is_err());
+        // Without a change descriptor, change must be listed like any output.
+        assert!(policy().approve(Some(&with_change(3))).is_err());
+    }
+
+    // Each claim costs a derivation, so a spend claiming change on every
+    // output cannot make one request cost thousands of them.
+    #[test]
+    fn a_spend_claiming_too_many_change_outputs_is_refused() {
+        let outputs: Vec<_> = (0..=MAX_CHANGE_OUTPUTS as u32)
+            .map(|i| (change_script(i), 1_000))
+            .collect();
+        let claims: Vec<_> = (0..=MAX_CHANGE_OUTPUTS).map(|i| (i, i as u32)).collect();
+        let p = claimed(payload_spending(1_000_000, &outputs), &claims);
+        let err = change_policy().approve(Some(&p)).unwrap_err();
+        assert!(err.contains("claim to be the group's change"), "{err}");
     }
 
     #[test]
     fn a_change_descriptor_must_be_the_groups_key_only_wallet() {
         let refused = |descriptor: &str, group: [u8; 32]| {
             policy()
-                .with_change_descriptor(descriptor, &group)
+                .with_change_descriptor(descriptor, &group, 0, LOOKAHEAD)
                 .map(|_| ())
                 .unwrap_err()
         };
@@ -596,11 +787,22 @@ mod tests {
     #[test]
     fn from_config_takes_destinations_and_caps_together() {
         let to = ["bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr".to_string()];
-        let (policy, _) =
-            KeySpendPolicy::from_config(&to, Some(10), Some(1), Some(10), None, &group()).unwrap();
+        let (policy, _) = KeySpendPolicy::from_config(
+            &to,
+            Some(10),
+            Some(1),
+            Some(10),
+            None,
+            None,
+            None,
+            &group(),
+            None,
+        )
+        .unwrap();
         assert!(!policy.refuses_everything());
         let (policy, _) =
-            KeySpendPolicy::from_config(&[], None, None, None, None, &group()).unwrap();
+            KeySpendPolicy::from_config(&[], None, None, None, None, None, None, &group(), None)
+                .unwrap();
         assert!(policy.refuses_everything());
         let err = |r: Result<_, KeySpendConfigError>| r.map(|_| ()).unwrap_err();
         assert_eq!(
@@ -610,7 +812,10 @@ mod tests {
                 None,
                 Some(10),
                 None,
-                &group()
+                None,
+                None,
+                &group(),
+                None
             )),
             KeySpendConfigError::Partial
         );
@@ -621,7 +826,10 @@ mod tests {
                 None,
                 None,
                 Some(&wallet_descriptor()),
-                &group()
+                None,
+                None,
+                &group(),
+                None
             )),
             KeySpendConfigError::Partial
         );
@@ -632,7 +840,10 @@ mod tests {
                 Some(0),
                 Some(10),
                 None,
-                &group()
+                None,
+                None,
+                &group(),
+                None
             )),
             KeySpendConfigError::Zero
         );
@@ -643,7 +854,10 @@ mod tests {
                 Some(1),
                 Some(10),
                 None,
-                &group()
+                None,
+                None,
+                &group(),
+                None
             )),
             KeySpendConfigError::Destination(_)
         ));
@@ -654,10 +868,206 @@ mod tests {
                 Some(1),
                 Some(10),
                 Some("tr(nope)"),
-                &group()
+                None,
+                None,
+                &group(),
+                None
             )),
             KeySpendConfigError::ChangeDescriptor(_)
         ));
+    }
+
+    /// The change index a spend paying change at `index` is approved with.
+    fn pays_change(p: &KeySpendPolicy, index: u32) -> Result<Option<u32>, String> {
+        p.approve(Some(&with_change(index))).map(|a| a.change_index)
+    }
+
+    fn change_from(from: u32, lookahead: u32) -> KeySpendPolicy {
+        policy()
+            .with_change_descriptor(&wallet_descriptor(), &group(), from, lookahead)
+            .unwrap()
+    }
+
+    // A wallet takes a fresh change address for every spend, so after enough
+    // of them its change is past any fixed range. The operator sets where it
+    // has reached, and the recognized change runs `lookahead` past that, with
+    // every lower index still recognized.
+    #[test]
+    fn recognized_change_runs_a_lookahead_past_the_operators_from() {
+        let p = change_from(0, 10);
+        assert_eq!(pays_change(&p, 9), Ok(Some(9)));
+        let err = pays_change(&p, 10).unwrap_err();
+        assert!(
+            err.contains("change-from"),
+            "the refusal names the setting: {err}"
+        );
+        let p = change_from(10, 10);
+        assert_eq!(pays_change(&p, 19), Ok(Some(19)));
+        assert!(pays_change(&p, 20).is_err());
+        assert_eq!(pays_change(&p, 0), Ok(Some(0)));
+
+        // A spend reports its highest change index.
+        let payload = claimed(
+            payload_spending(
+                1_000_000,
+                &[(change_script(2), 400_000), (change_script(7), 599_000)],
+            ),
+            &[(0, 2), (1, 7)],
+        );
+        assert_eq!(p.approve(Some(&payload)).unwrap().change_index, Some(7));
+        assert_eq!(
+            policy()
+                .approve(Some(&payload_spending(100_000, &[(spk(1), 99_000)])))
+                .unwrap()
+                .change_index,
+            None
+        );
+    }
+
+    // The claim is read from a key origin ending in /1/i, whichever of an
+    // output's origins names it, and from nothing else.
+    #[test]
+    fn a_change_claim_is_an_origin_ending_in_the_change_branch() {
+        use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint};
+        let p = change_from(0, 10);
+        let with_origins = |paths: Vec<Vec<u32>>| {
+            let payload =
+                payload_spending(1_000_000, &[(spk(1), 60_000), (change_script(3), 939_000)]);
+            let mut body: BitcoinSighashPayload = serde_json::from_slice(&payload).unwrap();
+            let mut psbt = Psbt::deserialize(&body.psbt).unwrap();
+            for (n, path) in paths.into_iter().enumerate() {
+                let secp = bitcoin::secp256k1::Secp256k1::new();
+                let sk = bitcoin::secp256k1::SecretKey::from_slice(&[n as u8 + 1; 32]).unwrap();
+                let key = bitcoin::secp256k1::Keypair::from_secret_key(&secp, &sk)
+                    .x_only_public_key()
+                    .0;
+                let path: DerivationPath = path
+                    .into_iter()
+                    .map(|i| ChildNumber::Normal { index: i })
+                    .collect::<Vec<_>>()
+                    .into();
+                psbt.outputs[1]
+                    .tap_key_origins
+                    .insert(key, (Vec::new(), (Fingerprint::default(), path)));
+            }
+            body.psbt = psbt.serialize();
+            p.approve(Some(&serde_json::to_vec(&body).unwrap()))
+        };
+        assert!(with_origins(vec![vec![0, 5], vec![1, 3]]).is_ok());
+        assert!(with_origins(vec![vec![1, 3], vec![0, 5]]).is_ok());
+        assert!(with_origins(vec![vec![1, 3, 0]]).is_err());
+        assert!(with_origins(vec![vec![0, 3]]).is_err());
+    }
+
+    #[test]
+    fn the_recognized_change_stops_at_the_end_of_the_branch() {
+        let p = change_from(0x7FFF_FFFE, 10);
+        assert_eq!(pays_change(&p, 0x7FFF_FFFF), Ok(Some(0x7FFF_FFFF)));
+        assert_eq!(pays_change(&p, 0), Ok(Some(0)));
+    }
+
+    #[test]
+    fn the_change_range_needs_a_descriptor_and_bounds() {
+        let to = ["bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr".to_string()];
+        let with = |descriptor: Option<&str>, from: Option<u32>, lookahead: Option<u32>| {
+            KeySpendPolicy::from_config(
+                &to,
+                Some(10),
+                Some(1),
+                Some(10),
+                descriptor,
+                from,
+                lookahead,
+                &group(),
+                None,
+            )
+            .map(|_| ())
+        };
+        let d = wallet_descriptor();
+        assert_eq!(with(None, None, Some(5)), Err(KeySpendConfigError::Partial));
+        assert_eq!(with(None, Some(5), None), Err(KeySpendConfigError::Partial));
+        assert_eq!(
+            with(Some(&d), None, Some(0)),
+            Err(KeySpendConfigError::ChangeLookahead)
+        );
+        assert_eq!(
+            with(Some(&d), None, Some(MAX_CHANGE_LOOKAHEAD + 1)),
+            Err(KeySpendConfigError::ChangeLookahead)
+        );
+        assert_eq!(
+            with(Some(&d), Some(0x8000_0000), None),
+            Err(KeySpendConfigError::ChangeFrom)
+        );
+        assert_eq!(with(Some(&d), Some(5_000), Some(5)), Ok(()));
+    }
+
+    // A configuration refused at startup writes no state: a full window's
+    // marker written then would be held from that start, not from the one
+    // that serves.
+    #[test]
+    fn a_refused_configuration_writes_no_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = ["bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr".to_string()];
+        let refused = KeySpendPolicy::from_config(
+            &to,
+            Some(10),
+            Some(1),
+            Some(10),
+            Some("tr(nope)"),
+            None,
+            None,
+            &group(),
+            Some(KeySpendStateDir {
+                dir: dir.path(),
+                may_have_taken_over: true,
+            }),
+        );
+        assert!(refused.is_err());
+        assert!(!key_spend_state_path(dir.path(), &group()).exists());
+    }
+
+    // End to end through the configuration a node starts from: what one run
+    // charged is where the next run starts.
+    #[test]
+    fn from_config_resumes_the_saved_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let address = "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr";
+        let to = [address.to_string()];
+        let dest = bitcoin::Address::from_str(address)
+            .unwrap()
+            .assume_checked()
+            .script_pubkey();
+        let descriptor = wallet_descriptor();
+        let start = || {
+            KeySpendPolicy::from_config(
+                &to,
+                Some(100_000),
+                Some(2_000),
+                Some(150_000),
+                Some(&descriptor),
+                Some(20),
+                Some(10),
+                &group(),
+                Some(KeySpendStateDir {
+                    dir: dir.path(),
+                    may_have_taken_over: false,
+                }),
+            )
+            .unwrap()
+        };
+        let spend = claimed(
+            payload_spending(1_000_000, &[(dest, 60_000), (change_script(29), 939_000)]),
+            &[(1, 29)],
+        );
+
+        let (policy, window) = start();
+        let approved = policy.approve(Some(&spend)).unwrap();
+        assert!(window.check_and_record(approved.txid, approved.leaving));
+        assert!(key_spend_state_path(dir.path(), &group()).exists());
+        drop((policy, window));
+
+        let (_, window) = start();
+        assert_eq!(window.recorded(), Amount::from_sat(61_000));
     }
 
     /// Allows two destinations, 100 000 sats consumed and 2 000 sats of fee.
@@ -692,6 +1102,7 @@ mod tests {
                 change: Amount::ZERO,
                 paid: Amount::from_sat(90_000),
                 fee: Amount::from_sat(1_000),
+                change_index: None,
                 txid: payload_txid(&p),
             }),
             "the amounts reported back are what the node logs as co-signed"
@@ -729,6 +1140,7 @@ mod tests {
                 change: Amount::ZERO,
                 paid: Amount::from_sat(99_000),
                 fee: Amount::from_sat(1_000),
+                change_index: None,
                 txid: payload_txid(&p),
             })
         );
@@ -752,6 +1164,7 @@ mod tests {
                 change: Amount::ZERO,
                 paid: Amount::from_sat(90_000),
                 fee: Amount::from_sat(1_000),
+                change_index: None,
                 txid: payload_txid(&duplicated),
             }),
             "two outputs to one destination pay the sum of both"
@@ -766,6 +1179,7 @@ mod tests {
                 change: Amount::ZERO,
                 paid: Amount::from_sat(90_000),
                 fee: Amount::from_sat(1_000),
+                change_index: None,
                 txid: payload_txid(&with_zero),
             }),
             "a zero-value output moves nothing in either direction"
@@ -859,6 +1273,7 @@ mod tests {
                 change: Amount::ZERO,
                 paid: Amount::from_sat(1),
                 fee: Amount::from_sat(9_999_999),
+                change_index: None,
                 txid: payload_txid(&p),
             }),
             "the operator asked for this, and the log says what it cost"
@@ -904,6 +1319,7 @@ mod tests {
                 change: Amount::ZERO,
                 paid: Amount::from_sat(1),
                 fee: Amount::from_sat(99_999),
+                change_index: None,
                 txid: payload_txid(&p),
             })
         );

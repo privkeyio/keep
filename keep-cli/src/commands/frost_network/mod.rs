@@ -74,6 +74,8 @@ pub fn cmd_frost_network_serve(
     key_spend_max_fee_sats: Option<u64>,
     key_spend_max_daily_sats: Option<u64>,
     key_spend_change_descriptor: Option<&str>,
+    key_spend_change_from: Option<u32>,
+    key_spend_change_lookahead: Option<u32>,
     attestation_config: Option<&Path>,
     insecure_no_attestation: bool,
     oprf_share_file: Option<&Path>,
@@ -118,7 +120,13 @@ pub fn cmd_frost_network_serve(
         key_spend_max_fee_sats,
         key_spend_max_daily_sats,
         key_spend_change_descriptor,
+        key_spend_change_from,
+        key_spend_change_lookahead,
         &keep_core::keys::npub_to_bytes(group_npub)?,
+        Some(keep_frost_net::KeySpendStateDir {
+            dir: path,
+            may_have_taken_over: false,
+        }),
     )
     .map_err(|e| {
         use keep_frost_net::KeySpendConfigError as E;
@@ -129,11 +137,19 @@ pub fn cmd_frost_network_serve(
                         this node may spend within"
                 .into(),
             E::Partial => "--key-spend-to, --key-spend-max-sats, --key-spend-max-fee-sats and \
-                           --key-spend-max-daily-sats go together, and \
-                           --key-spend-change-descriptor needs them; with any one missing \
-                           this node refuses every key-path spend, so serve none of them to \
-                           mean that deliberately"
+                           --key-spend-max-daily-sats go together, \
+                           --key-spend-change-descriptor needs them and \
+                           --key-spend-change-from and --key-spend-change-lookahead need \
+                           --key-spend-change-descriptor; \
+                           with any one missing this node refuses every key-path spend, so \
+                           serve none of them to mean that deliberately"
                 .into(),
+            E::ChangeLookahead => format!(
+                "--key-spend-change-lookahead must be from 1 to {}",
+                keep_frost_net::MAX_CHANGE_LOOKAHEAD
+            ),
+            E::ChangeFrom => "--key-spend-change-from must be below 2147483648".into(),
+            E::State(e) => format!("the saved key-path spend total: {e}"),
             E::Destination(e) => format!("--key-spend-to: {e}"),
             E::ChangeDescriptor(e) => format!("--key-spend-change-descriptor: {e}"),
         })
@@ -368,7 +384,7 @@ pub fn cmd_frost_network_serve(
                  destinations, and up to {} sats in total over any rolling 24 hours. \
                  That total bounds THIS node: a refused request fails over to another \
                  co-signer, whose total is its own, so divide by the number that opt \
-                 in. It is held in memory and starts empty after a restart. It bounds \
+                 in. It is saved in the vault directory, so a restart resumes it. It bounds \
                  signatures issued rather than funds at risk, since a signature does \
                  not expire and a member can broadcast a day's worth at once; and \
                  because the amounts come from prevouts the requester asserts, any \
@@ -2413,6 +2429,8 @@ mod tests {
                 false,
                 false,
                 &[],
+                None,
+                None,
                 None,
                 None,
                 None,

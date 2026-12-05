@@ -1156,7 +1156,8 @@ pub(crate) enum FrostNetworkCommands {
         /// This bounds the node's own participation, not the group's spending. A
         /// refused request makes the requester fail over to another co-signer,
         /// whose total is its own, so divide by the number of co-signers that
-        /// opt in. Held in memory, so it starts empty after a restart.
+        /// opt in. Saved in the vault directory on every approval, so a
+        /// restart resumes it, and an approval that cannot be saved is refused.
         ///
         /// It bounds signatures issued, not funds at risk: a signature does not
         /// expire, so a member can take the full total every day and broadcast
@@ -1172,13 +1173,29 @@ pub(crate) enum FrostNetworkCommands {
         key_spend_max_daily_sats: Option<u64>,
         /// The group wallet's external descriptor (`tr(.../0/*)`, as `keep
         /// wallet show` prints it), refused unless it is key-only with this
-        /// group's key. An output paying one of the first 1000 addresses of its
-        /// change branch counts as the group's change, so a wallet that takes a
+        /// group's key. An output whose PSBT key origin names a change index,
+        /// and that pays the change branch's script at that index, counts as
+        /// the group's change when the index is below
+        /// --key-spend-change-lookahead past --key-spend-change-from, so a
+        /// wallet that takes a
         /// fresh change address for every spend needs none listed, and the caps
         /// and the daily total count only what leaves the group. Needs the four
         /// flags above.
         #[arg(long, value_name = "DESCRIPTOR")]
         key_spend_change_descriptor: Option<String>,
+        /// The wallet's next change index, the next_index (not the end of
+        /// range) that Knots' or Core's listdescriptors shows for the change
+        /// descriptor. Default 0. The co-signer never
+        /// moves it by itself, since it cannot tell a spend it approved from one
+        /// the wallet saw, so raise it as a busy wallet's change advances.
+        /// Needs --key-spend-change-descriptor.
+        #[arg(long, value_name = "INDEX")]
+        key_spend_change_from: Option<u32>,
+        /// How many unused change addresses the wallet keeps ahead of its next
+        /// one, Knots' or Core's -keypool. Default 1000. Needs
+        /// --key-spend-change-descriptor.
+        #[arg(long, value_name = "N")]
+        key_spend_change_lookahead: Option<u32>,
         /// TOML file pinning each peer's TPM attestation key and the reference
         /// PCRs they must quote. The node verifies a peer's measured-boot state
         /// against this before answering its OPRF evaluation requests. Required
