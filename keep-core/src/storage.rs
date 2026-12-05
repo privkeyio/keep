@@ -2432,6 +2432,8 @@ const SHARE_FORMAT_MAGIC: &[u8; 4] = b"KSH1";
 const SHARE_FORMAT_V1: u8 = 1;
 /// Adds `ShareMetadata::group_subkey_secret`.
 const SHARE_FORMAT_V2: u8 = 2;
+/// Adds `ShareMetadata::wallet_chaincode`.
+const SHARE_FORMAT_V3: u8 = 3;
 
 /// `ShareMetadata` as stored in unprefixed and v1 blobs, before
 /// `group_subkey_secret` existed. bincode is positional, so those blobs are read
@@ -2462,25 +2464,133 @@ impl From<ShareMetadataV1> for crate::frost::ShareMetadata {
             sign_count: v1.sign_count,
             did_backup: v1.did_backup,
             group_subkey_secret: None,
+            wallet_chaincode: None,
+        }
+    }
+}
+
+/// `ShareMetadata` as stored in v2 blobs, before `wallet_chaincode` existed.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShareMetadataV2 {
+    identifier: u16,
+    threshold: u16,
+    total_shares: u16,
+    group_pubkey: [u8; 32],
+    name: String,
+    created_at: i64,
+    last_used: Option<i64>,
+    sign_count: u64,
+    did_backup: bool,
+    group_subkey_secret: Option<[u8; 32]>,
+}
+
+impl Drop for ShareMetadataV2 {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.group_subkey_secret);
+    }
+}
+
+impl From<ShareMetadataV2> for crate::frost::ShareMetadata {
+    fn from(mut v2: ShareMetadataV2) -> Self {
+        Self {
+            identifier: v2.identifier,
+            threshold: v2.threshold,
+            total_shares: v2.total_shares,
+            group_pubkey: v2.group_pubkey,
+            name: std::mem::take(&mut v2.name),
+            created_at: v2.created_at,
+            last_used: v2.last_used,
+            sign_count: v2.sign_count,
+            did_backup: v2.did_backup,
+            group_subkey_secret: v2.group_subkey_secret.take(),
+            wallet_chaincode: None,
         }
     }
 }
 
 /// Serialize a `StoredShare` with the explicit version prefix.
+///
+/// A share without a wallet chaincode is written in the v2 layout, so the
+/// previous release can still read it. Only a chaincode needs v3.
 pub(crate) fn serialize_stored_share(share: &StoredShare) -> Result<Vec<u8>> {
-    let body = bincode_options().serialize(share)?;
+    let (version, body) = if share.metadata.wallet_chaincode.is_some() {
+        (SHARE_FORMAT_V3, bincode_options().serialize(share)?)
+    } else {
+        (
+            SHARE_FORMAT_V2,
+            bincode_options().serialize(&StoredShareV2Ref::from(share))?,
+        )
+    };
     let mut out = Vec::with_capacity(SHARE_FORMAT_MAGIC.len() + 1 + body.len());
     out.extend_from_slice(SHARE_FORMAT_MAGIC);
-    out.push(SHARE_FORMAT_V2);
+    out.push(version);
     out.extend_from_slice(&body);
     Ok(out)
+}
+
+/// Borrowed v2 layout of a `StoredShare`, field for field the same as
+/// [`ShareMetadataV2`] in a v2 `StoredShare`.
+#[derive(serde::Serialize)]
+struct StoredShareV2Ref<'a> {
+    identifier: u16,
+    threshold: u16,
+    total_shares: u16,
+    group_pubkey: &'a [u8; 32],
+    name: &'a str,
+    created_at: i64,
+    last_used: Option<i64>,
+    sign_count: u64,
+    did_backup: bool,
+    group_subkey_secret: &'a Option<[u8; 32]>,
+    encrypted_key_package: &'a [u8],
+    pubkey_package: &'a [u8],
+    ciphersuite: crate::frost::Ciphersuite,
+}
+
+impl<'a> From<&'a StoredShare> for StoredShareV2Ref<'a> {
+    fn from(share: &'a StoredShare) -> Self {
+        let StoredShare {
+            metadata,
+            encrypted_key_package,
+            pubkey_package,
+            ciphersuite,
+        } = share;
+        let crate::frost::ShareMetadata {
+            identifier,
+            threshold,
+            total_shares,
+            group_pubkey,
+            name,
+            created_at,
+            last_used,
+            sign_count,
+            did_backup,
+            group_subkey_secret,
+            wallet_chaincode: _,
+        } = metadata;
+        Self {
+            identifier: *identifier,
+            threshold: *threshold,
+            total_shares: *total_shares,
+            group_pubkey,
+            name,
+            created_at: *created_at,
+            last_used: *last_used,
+            sign_count: *sign_count,
+            did_backup: *did_backup,
+            group_subkey_secret,
+            encrypted_key_package,
+            pubkey_package,
+            ciphersuite: *ciphersuite,
+        }
+    }
 }
 
 /// Deserialize a `StoredShare`, dispatching on the explicit version prefix.
 ///
 /// A blob carrying the `KSH1` magic is parsed strictly as the layout its
 /// version byte names: v1 is the layout before `group_subkey_secret`, v2 the
-/// current one. A blob without the magic is pre-versioning data: it is parsed as
+/// layout before `wallet_chaincode`, v3 the current one. A blob without the magic is pre-versioning data: it is parsed as
 /// the legacy three-field layout and the tag defaults to `Secp256k1Tr`. This is parse-don't-guess: the prefix names
 /// the layout instead of inferring it from a failed deserialization. The
 /// ciphersuite tag stays bound in the AEAD AAD, so a misclassification (e.g. an
@@ -2488,8 +2598,24 @@ pub(crate) fn serialize_stored_share(share: &StoredShare) -> Result<Vec<u8>> {
 /// than yielding a wrong key.
 pub(crate) fn deserialize_stored_share(bytes: &[u8]) -> Result<StoredShare> {
     match bytes.strip_prefix(SHARE_FORMAT_MAGIC.as_slice()) {
-        Some([SHARE_FORMAT_V2, body @ ..]) => {
+        Some([SHARE_FORMAT_V3, body @ ..]) => {
             Ok(bincode_options().deserialize::<StoredShare>(body)?)
+        }
+        Some([SHARE_FORMAT_V2, body @ ..]) => {
+            #[derive(serde::Deserialize)]
+            struct StoredShareV2 {
+                metadata: ShareMetadataV2,
+                encrypted_key_package: Vec<u8>,
+                pubkey_package: Vec<u8>,
+                ciphersuite: crate::frost::Ciphersuite,
+            }
+            let v2: StoredShareV2 = bincode_options().deserialize(body)?;
+            Ok(StoredShare {
+                metadata: v2.metadata.into(),
+                encrypted_key_package: v2.encrypted_key_package,
+                pubkey_package: v2.pubkey_package,
+                ciphersuite: v2.ciphersuite,
+            })
         }
         Some([SHARE_FORMAT_V1, body @ ..]) => {
             #[derive(serde::Deserialize)]
@@ -2584,9 +2710,84 @@ mod tests {
         assert_eq!(loaded.metadata.sign_count, 4);
         assert!(loaded.metadata.did_backup);
         assert_eq!(loaded.metadata.group_subkey_secret, None);
+        assert_eq!(loaded.metadata.wallet_chaincode, None);
         assert_eq!(loaded.encrypted_key_package, vec![5u8; 60]);
         assert_eq!(loaded.pubkey_package, vec![6u8; 33]);
         assert_eq!(loaded.ciphersuite, crate::frost::Ciphersuite::Ed25519);
+    }
+
+    #[test]
+    fn test_v2_stored_share_blob_loads_without_a_wallet_chaincode() {
+        #[derive(serde::Serialize)]
+        struct StoredShareV2 {
+            metadata: ShareMetadataV2,
+            encrypted_key_package: Vec<u8>,
+            pubkey_package: Vec<u8>,
+            ciphersuite: crate::frost::Ciphersuite,
+        }
+
+        let v1 = metadata_v1(3, "v2");
+        let v2 = StoredShareV2 {
+            metadata: ShareMetadataV2 {
+                identifier: v1.identifier,
+                threshold: v1.threshold,
+                total_shares: v1.total_shares,
+                group_pubkey: v1.group_pubkey,
+                name: v1.name.clone(),
+                created_at: v1.created_at,
+                last_used: v1.last_used,
+                sign_count: v1.sign_count,
+                did_backup: v1.did_backup,
+                group_subkey_secret: Some([9u8; 32]),
+            },
+            encrypted_key_package: vec![5u8; 60],
+            pubkey_package: vec![6u8; 33],
+            ciphersuite: crate::frost::Ciphersuite::Secp256k1Tr,
+        };
+        let mut blob = SHARE_FORMAT_MAGIC.to_vec();
+        blob.push(SHARE_FORMAT_V2);
+        blob.extend(bincode_options().serialize(&v2).unwrap());
+
+        let loaded = deserialize_stored_share(&blob).unwrap();
+        assert_eq!(
+            serialize_stored_share(&loaded).unwrap(),
+            blob,
+            "a share without a chaincode is written in exactly the v2 layout"
+        );
+        assert_eq!(loaded.metadata.identifier, 3);
+        assert_eq!(loaded.metadata.name, "v2");
+        assert_eq!(loaded.metadata.last_used, Some(1_700_000_100));
+        assert_eq!(loaded.metadata.sign_count, 4);
+        assert!(loaded.metadata.did_backup);
+        assert_eq!(loaded.metadata.group_subkey_secret, Some([9u8; 32]));
+        assert_eq!(loaded.metadata.wallet_chaincode, None);
+        assert_eq!(loaded.encrypted_key_package, vec![5u8; 60]);
+        assert_eq!(loaded.pubkey_package, vec![6u8; 33]);
+    }
+
+    #[test]
+    fn test_stored_share_uses_v3_only_with_a_wallet_chaincode() {
+        for (chaincode, version) in [
+            (None, SHARE_FORMAT_V2),
+            (Some([0x42u8; 32]), SHARE_FORMAT_V3),
+        ] {
+            let mut metadata = crate::frost::ShareMetadata::new(4, 2, 3, [4u8; 32], "v3".into())
+                .with_group_subkey_secret([9u8; 32]);
+            metadata.wallet_chaincode = chaincode;
+            let share = StoredShare {
+                metadata,
+                encrypted_key_package: vec![7u8; 50],
+                pubkey_package: vec![8u8; 33],
+                ciphersuite: crate::frost::Ciphersuite::Secp256k1Tr,
+            };
+            let blob = serialize_stored_share(&share).unwrap();
+            assert_eq!(blob[SHARE_FORMAT_MAGIC.len()], version);
+            let loaded = deserialize_stored_share(&blob).unwrap();
+            assert_eq!(loaded.metadata.wallet_chaincode, chaincode);
+            assert_eq!(loaded.metadata.group_subkey_secret, Some([9u8; 32]));
+            assert_eq!(loaded.metadata.identifier, 4);
+            assert_eq!(loaded.encrypted_key_package, vec![7u8; 50]);
+        }
     }
 
     #[test]
@@ -2634,6 +2835,7 @@ mod tests {
             let loaded = deserialize_stored_share(&blob).unwrap();
             assert_eq!(loaded.ciphersuite, crate::frost::Ciphersuite::Secp256k1Tr);
             assert_eq!(loaded.metadata.identifier, 1);
+            assert_eq!(loaded.metadata.wallet_chaincode, None);
             assert_eq!(loaded.encrypted_key_package, vec![1u8; 64]);
             assert_eq!(loaded.pubkey_package, vec![2u8; 33]);
         }

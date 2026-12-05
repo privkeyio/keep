@@ -4387,6 +4387,7 @@ impl KeepMobile {
                 pubkey_package: hex::encode(&stored.pubkey_package_bytes),
                 ciphersuite: stored.ciphersuite,
                 group_subkey_secret: share_meta.group_subkey_secret.map(hex::encode),
+                wallet_chaincode: share_meta.wallet_chaincode.map(hex::encode),
             });
         }
 
@@ -4756,6 +4757,14 @@ impl KeepMobile {
                             &decode_hex(s, "group_subkey_secret")?,
                             "group subkey secret",
                         )
+                    })
+                    .transpose()?,
+                wallet_chaincode: bs
+                    .wallet_chaincode
+                    .as_deref()
+                    .map(|s| {
+                        let bytes = Zeroizing::new(decode_hex(s, "wallet_chaincode")?);
+                        bytes_to_32(&bytes, "wallet chaincode")
                     })
                     .transpose()?,
             };
@@ -10748,6 +10757,7 @@ mod restore_backup_metadata_tests {
             pubkey_package: hex::encode([2u8; 48]),
             ciphersuite: Default::default(),
             group_subkey_secret: None,
+            wallet_chaincode: None,
         }
     }
 
@@ -11780,6 +11790,72 @@ mod restore_backup_metadata_tests {
         let raw = storage.load_share_by_key(key).expect("share stored");
         let stored: StoredShareData = serde_json::from_slice(&raw).expect("record parses");
         (Arc::clone(&storage), stored.metadata_json)
+    }
+
+    #[test]
+    fn a_backup_with_one_group_on_two_chaincodes_is_not_restored() {
+        let mut first = backup_share(false);
+        first.wallet_chaincode = Some(hex::encode([0x42u8; 32]));
+        let mut second = backup_share(false);
+        second.identifier = 2;
+        second.wallet_chaincode = Some(hex::encode([0xA5u8; 32]));
+        let bytes = keep_core::backup::create_backup_from_data(
+            vec![],
+            vec![first, second],
+            vec![],
+            vec![],
+            vec![],
+            keep_core::backup::BackupConfig {
+                kill_switch: false,
+                proxy: None,
+            },
+            vec![],
+            "correct horse battery staple",
+        )
+        .expect("backup should build");
+
+        let storage = Arc::new(RecordingStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage) as Arc<dyn SecureStorage>).unwrap();
+        assert!(mobile
+            .restore_backup(bytes, "correct horse battery staple".into())
+            .is_err());
+        assert!(storage.load_share_by_key(hex::encode([7u8; 32])).is_err());
+    }
+
+    #[test]
+    fn a_restored_share_keeps_its_wallet_chaincode_through_backup() {
+        let mut share = backup_share(false);
+        share.wallet_chaincode = Some(hex::encode([0x42u8; 32]));
+        let (storage, metadata_json) = restore_share(share);
+        let recorded: keep_core::frost::ShareMetadata =
+            serde_json::from_str(&metadata_json).expect("record parses");
+        assert_eq!(recorded.wallet_chaincode, Some([0x42u8; 32]));
+
+        let mobile = KeepMobile::new(Arc::clone(&storage) as Arc<dyn SecureStorage>).unwrap();
+        let bytes = mobile
+            .create_backup("correct horse battery staple".into())
+            .expect("backup should build");
+        let backup =
+            keep_core::backup::decrypt_backup(&bytes, "correct horse battery staple").unwrap();
+        assert_eq!(
+            backup.shares[0].wallet_chaincode.as_deref(),
+            Some(hex::encode([0x42u8; 32]).as_str())
+        );
+    }
+
+    #[test]
+    fn share_metadata_json_without_a_wallet_chaincode_loads_as_legacy() {
+        let (_, metadata_json) = restore_one(false);
+        let mut old: serde_json::Value = serde_json::from_str(&metadata_json).unwrap();
+        old.as_object_mut().unwrap().remove("wallet_chaincode");
+        let loaded: keep_core::frost::ShareMetadata = serde_json::from_value(old).unwrap();
+        assert_eq!(loaded.wallet_chaincode, None);
+
+        let mut with_chaincode = loaded.clone();
+        with_chaincode.wallet_chaincode = Some([0x42u8; 32]);
+        let json = serde_json::to_string(&with_chaincode).unwrap();
+        let loaded: keep_core::frost::ShareMetadata = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.wallet_chaincode, Some([0x42u8; 32]));
     }
 
     // A backup written before names were checked restores with its hidden

@@ -505,9 +505,9 @@
     importMsg = null
     importOk = false
     try {
-      await importShare(importData, importPass, importName)
+      const warning = await importShare(importData, importPass, importName)
       importOk = true
-      importMsg = null
+      importMsg = warning
       importData = ''
       importPass = ''
       importName = ''
@@ -1176,6 +1176,9 @@
             </span>
           {:else}
             <span>It's saved to the vault. The running co-signer is unaffected.</span>
+          {/if}
+          {#if importMsg}
+            <span>{importMsg}</span>
           {/if}
         </div>
       {:else if importMsg}

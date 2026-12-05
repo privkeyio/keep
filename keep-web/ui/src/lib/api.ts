@@ -115,7 +115,7 @@ export async function importShare(
   data: string,
   passphrase: string,
   name: string,
-): Promise<void> {
+): Promise<string | null> {
   const r = await api('/api/shares/import', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -124,6 +124,11 @@ export async function importShare(
   if (!r.ok && r.status !== 204) {
     throw await fail(r, 'import failed')
   }
+  if (r.status === 200) {
+    const body = await r.json()
+    return typeof body?.warning === 'string' ? body.warning : null
+  }
+  return null
 }
 
 export async function exportShare(

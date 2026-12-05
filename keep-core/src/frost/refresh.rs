@@ -29,6 +29,7 @@ fn rebuild_metadata(
     metadata.created_at = share.metadata.created_at;
     metadata.last_used = share.metadata.last_used;
     metadata.sign_count = share.metadata.sign_count;
+    metadata.wallet_chaincode = share.metadata.wallet_chaincode;
     metadata
 }
 
@@ -246,6 +247,35 @@ mod tests {
 
         let sig = sign_with_local_shares(&refreshed, b"refresh after legacy load").unwrap();
         assert_eq!(sig.len(), 64);
+    }
+
+    #[test]
+    fn test_refresh_keeps_the_wallet_chaincode() {
+        use crate::frost::share::SharePackage;
+
+        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three());
+        let (shares, _) = dealer.generate("chaincode").unwrap();
+        let with_chaincode: Vec<SharePackage> = shares
+            .iter()
+            .map(|s| {
+                let mut metadata = s.metadata.clone();
+                metadata.wallet_chaincode = Some([0x42u8; 32]);
+                SharePackage::from_bytes(
+                    metadata,
+                    s.key_package_bytes().to_vec(),
+                    s.pubkey_package_bytes().to_vec(),
+                )
+            })
+            .collect();
+
+        let (refreshed, _) = refresh_shares(&with_chaincode).unwrap();
+        for share in &refreshed {
+            assert_eq!(share.metadata.wallet_chaincode, Some([0x42u8; 32]));
+        }
+        let (refreshed, _) = refresh_shares(&shares).unwrap();
+        for share in &refreshed {
+            assert_eq!(share.metadata.wallet_chaincode, None);
+        }
     }
 
     #[test]

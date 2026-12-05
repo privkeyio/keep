@@ -487,7 +487,12 @@ pub async fn import_share(
     let name = body.name.unwrap_or_else(|| "imported".to_string());
     let mut keep = state.keep.lock().await;
     match keep.frost_import_share(&export, &body.passphrase, &name) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Some(warning)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "warning": warning.to_string() })),
+        )
+            .into_response(),
         Err(e) => {
             tracing::error!(error = %e, "frost_import_share failed");
             (err_status(&e), "failed to import share").into_response()

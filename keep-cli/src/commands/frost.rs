@@ -350,8 +350,11 @@ pub fn cmd_frost_import(out: &Output, path: &Path) -> Result<()> {
 
     let spinner = out.spinner("Decrypting and importing share...");
     let name = format!("imported-{}", export.identifier);
-    keep.frost_import_share(&export, import_password.expose_secret(), &name)?;
+    let warning = keep.frost_import_share(&export, import_password.expose_secret(), &name)?;
     spinner.finish();
+    if let Some(warning) = warning {
+        out.warn(&warning.to_string());
+    }
 
     out.newline();
     out.success(&format!(
