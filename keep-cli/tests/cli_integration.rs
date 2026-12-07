@@ -2668,6 +2668,136 @@ fn test_secret_add_refuses_a_value_too_large_to_store() {
 /// asks first: KEEP_YES does not skip the prompt. Off mainnet it signs only
 /// with `--any-network`, since the group's outputs are the same on mainnet.
 #[test]
+fn test_wallet_sign_message_proves_a_group_address_and_wallet_sign_refuses_one() {
+    use bitcoin::base64::{engine::general_purpose::STANDARD, Engine};
+    use bitcoin::hashes::Hash;
+    use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+
+    let bin = require_binary!();
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("frost-message");
+    assert_success(&KeepCmd::new(&bin).path(&vault).args(["init"]).run());
+    let generated = KeepCmd::new(&bin)
+        .path(&vault)
+        .args([
+            "frost",
+            "generate",
+            "--threshold",
+            "2",
+            "--shares",
+            "3",
+            "--name",
+            "g",
+        ])
+        .run();
+    assert_success(&generated);
+    let npub = npub_in(&generated);
+    let group = keep_core::keys::npub_to_bytes(&npub).unwrap();
+    assert_success(
+        &KeepCmd::new(&bin)
+            .path(&vault)
+            .args([
+                "wallet",
+                "descriptor",
+                "--group",
+                &npub,
+                "--network",
+                "regtest",
+            ])
+            .run(),
+    );
+    let descriptor = {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        keep.get_wallet_descriptor(&group)
+            .unwrap()
+            .unwrap()
+            .external_descriptor
+    };
+    let address =
+        keep_bitcoin::descriptor_address_at_index(&descriptor, bitcoin::Network::Regtest, 5)
+            .unwrap();
+    let message = "pay my rewards to lno1example";
+    let sign_message = |address: &str, flags: &[&str]| {
+        KeepCmd::new(&bin)
+            .path(&vault)
+            .args([
+                "wallet",
+                "sign-message",
+                "--group",
+                &npub,
+                "--address",
+                address,
+            ])
+            .args(["--message", message])
+            .args(flags)
+            .run()
+    };
+
+    // KEEP_YES is set and there is no terminal: only --yes signs.
+    let out = sign_message(&address.to_string(), &[]);
+    assert_failure(&out);
+    assert!(output_contains(&out, "pass --yes"), "{out:?}");
+
+    let out = sign_message(&address.to_string(), &["--yes"]);
+    assert_success(&out);
+    assert!(
+        output_contains(&out, "proves the same mainnet address"),
+        "{out:?}"
+    );
+    let signature = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .last()
+        .unwrap()
+        .trim()
+        .to_string();
+    let witness: bitcoin::Witness =
+        bitcoin::consensus::deserialize(&STANDARD.decode(&signature).unwrap()).unwrap();
+    let script_pubkey = address.script_pubkey();
+    let to_sign = keep_bitcoin::bip322::to_sign(&script_pubkey, message.as_bytes()).unwrap();
+    let sighash = SighashCache::new(&to_sign.unsigned_tx)
+        .taproot_key_spend_signature_hash(
+            0,
+            &Prevouts::All(&[to_sign.inputs[0].witness_utxo.clone().unwrap()]),
+            TapSighashType::Default,
+        )
+        .unwrap();
+    bitcoin::secp256k1::Secp256k1::verification_only()
+        .verify_schnorr(
+            &bitcoin::secp256k1::schnorr::Signature::from_slice(&witness[0]).unwrap(),
+            &bitcoin::secp256k1::Message::from_digest(sighash.to_byte_array()),
+            &bitcoin::XOnlyPublicKey::from_slice(&script_pubkey.as_bytes()[2..]).unwrap(),
+        )
+        .unwrap();
+
+    let past =
+        keep_bitcoin::descriptor_address_at_index(&descriptor, bitcoin::Network::Regtest, 1000)
+            .unwrap();
+    let out = sign_message(&past.to_string(), &["--yes"]);
+    assert_failure(&out);
+    assert!(output_contains(&out, "not among the first 1000"), "{out:?}");
+
+    // The same proof handed to wallet sign is refused, though it shows as a
+    // zero-value spend of the group's own output.
+    let file = dir.path().join("message.psbt");
+    write_psbt(&file, &to_sign);
+    let out = KeepCmd::new(&bin)
+        .path(&vault)
+        .args([
+            "wallet",
+            "sign",
+            "--group",
+            &npub,
+            "--psbt",
+            file.to_str().unwrap(),
+        ])
+        .args(["--local", "--any-network", "--yes"])
+        .run();
+    assert_failure(&out);
+    assert!(output_contains(&out, "BIP-322 message proof"), "{out:?}");
+}
+
+#[test]
 fn test_wallet_sign_local_spends_the_groups_addresses() {
     let bin = require_binary!();
     let dir = TempDir::new().unwrap();

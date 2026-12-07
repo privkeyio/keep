@@ -921,6 +921,12 @@ fn dispatch_wallet(
                 yes,
             )
         }
+        WalletCommands::SignMessage {
+            group,
+            address,
+            message,
+            yes,
+        } => commands::wallet::cmd_wallet_sign_message(out, path, &group, &address, &message, yes),
         WalletCommands::Spend {
             group,
             recovery_tier,

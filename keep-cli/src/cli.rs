@@ -933,6 +933,24 @@ pub(crate) enum WalletCommands {
         #[arg(long)]
         yes: bool,
     },
+    /// Sign a message for one of the group's addresses with a BIP-322 simple
+    /// signature, which Bitcoin Knots and Core `verifymessage` check, using
+    /// threshold shares held in this vault. It is printed as base64 with no
+    /// variant prefix.
+    SignMessage {
+        #[arg(short, long)]
+        group: String,
+        /// One of the group's addresses: a version's single output, or among
+        /// the first 1000 receive or change addresses of its wallet
+        #[arg(long)]
+        address: String,
+        /// The message, signed as these exact bytes
+        #[arg(short, long)]
+        message: String,
+        /// Sign without asking for confirmation. KEEP_YES does not skip this prompt.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Propose a recovery-tier (scriptpath) spend via WDC PSBT coordination
     Spend {
         #[arg(short, long, help = "FROST group npub or hex")]

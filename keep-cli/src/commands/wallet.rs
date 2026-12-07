@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -77,10 +78,85 @@ pub fn cmd_wallet_sign(
         share_index,
         relay,
         timeout_secs,
-        any_network,
-        yes,
+        Review::Spend { any_network, yes },
     )?;
     write_signed_psbt(out, &psbt, output_path, signed)
+}
+
+/// What the signer is shown and asked before a group's signing round.
+#[derive(Clone, Copy)]
+pub(crate) enum Review<'a> {
+    /// A PSBT, which may spend the group's coins on mainnet as well when its
+    /// wallet is on a test network.
+    Spend { any_network: bool, yes: bool },
+    /// A BIP-322 message for one of the group's addresses, whose `to_sign`
+    /// spends an output no transaction can create, so it is signed on any
+    /// network.
+    Message {
+        address: &'a str,
+        message: &'a str,
+        yes: bool,
+    },
+}
+
+/// The first receive and change addresses of each chain searched for the
+/// address a message is signed for.
+const MESSAGE_ADDRESS_LIMIT: u32 = 1000;
+
+/// Sign `message` for `address`, one of the group's, with a BIP-322 simple
+/// signature from threshold shares held in this vault. Co-signers refuse a
+/// message proof, since they are not shown the message.
+pub fn cmd_wallet_sign_message(
+    out: &Output,
+    path: &Path,
+    group: &str,
+    address: &str,
+    message: &str,
+    yes: bool,
+) -> Result<()> {
+    let group_pubkey = parse_group_id(group)?;
+    let keep = open_unlocked(out, path, || get_password("Enter password"))?;
+    let (wallet, network) = stored_group_wallet(&keep, &group_pubkey)?;
+    let script_pubkey = keep_bitcoin::bitcoin::Address::from_str(address)
+        .map_err(|e| KeepError::InvalidInput(format!("invalid address: {e}")))?
+        .require_network(network)
+        .map_err(|e| KeepError::InvalidInput(format!("address: {e}")))?
+        .script_pubkey();
+    let origins = wallet
+        .origins_for(&script_pubkey, MESSAGE_ADDRESS_LIMIT)
+        .map_err(|e| KeepError::Runtime(e.to_string()))?
+        .ok_or_else(|| {
+            KeepError::InvalidInput(format!(
+                "{address} is not among the first {MESSAGE_ADDRESS_LIMIT} receive or change \
+                 addresses of this group's wallet"
+            ))
+        })?;
+    let mut psbt = keep_bitcoin::bip322::to_sign(&script_pubkey, message.as_bytes())
+        .map_err(|e| KeepError::Runtime(e.to_string()))?;
+    psbt.inputs[0].tap_key_origins = origins;
+    let (psbt, _) = sign_group_psbt(
+        out,
+        path,
+        keep,
+        group_pubkey,
+        psbt,
+        true,
+        None,
+        "",
+        0,
+        Review::Message {
+            address,
+            message,
+            yes,
+        },
+    )?;
+    let signature = keep_bitcoin::bip322::simple_signature(&psbt)
+        .map_err(|e| KeepError::Runtime(e.to_string()))?;
+    out.newline();
+    out.success("Signed the message");
+    out.newline();
+    println!("{signature}");
+    Ok(())
 }
 
 /// The vault at `path`, unlocked with the password `password` supplies once the
@@ -113,38 +189,41 @@ pub(crate) fn sign_group_psbt(
     share_index: Option<u16>,
     relay: &str,
     timeout_secs: u64,
-    any_network: bool,
-    yes: bool,
+    review: Review<'_>,
 ) -> Result<(keep_bitcoin::bitcoin::Psbt, usize)> {
     use crate::commands::bitcoin::{confirm_sign, print_analysis};
     use keep_bitcoin::frost_psbt;
     use keep_core::frost::taproot::KeyPathSpendRequest;
 
-    // The latest version decides change; older ones still hold coins the group
-    // can spend, so their outputs are signable but paying them is not change.
-    let latest = keep
-        .get_wallet_descriptor(&group_pubkey)?
-        .ok_or_else(|| KeepError::KeyNotFound("no wallet descriptor for this group".into()))?;
-    let network = crate::commands::bitcoin::parse_network(&latest.network)?;
+    let (wallet, network) = stored_group_wallet(&keep, &group_pubkey)?;
+    let message_proof = keep_bitcoin::bip322::is_message_proof(&psbt.unsigned_tx);
+    if message_proof != matches!(review, Review::Message { .. }) {
+        return Err(KeepError::InvalidInput(if message_proof {
+            format!("this PSBT {}", keep_bitcoin::bip322::MESSAGE_PROOF_REFUSAL)
+        } else {
+            "a message is signed only over its own BIP-322 transaction".into()
+        }));
+    }
     // The group key and the unhardened path below it do not depend on the
     // network, so a test-network PSBT names the same outputs as mainnet.
-    if network != keep_bitcoin::Network::Bitcoin && !any_network {
-        return Err(KeepError::InvalidInput(format!(
-            "this group's wallet is on {network}, but its outputs are the same scripts on \
-             mainnet, so these signatures would spend them there too; pass --any-network \
-             to sign anyway"
-        )));
+    if let Review::Spend {
+        any_network: false, ..
+    } = review
+    {
+        if network != keep_bitcoin::Network::Bitcoin {
+            return Err(KeepError::InvalidInput(format!(
+                "this group's wallet is on {network}, but its outputs are the same scripts on \
+                 mainnet, so these signatures would spend them there too; pass --any-network \
+                 to sign anyway"
+            )));
+        }
     }
-    let wallet = group_frost_wallet(
-        group_pubkey,
-        &latest,
-        &keep.list_wallet_descriptor_versions(&group_pubkey)?,
-        network,
-    )?;
     let (analysis, spends) = wallet
         .analyze(&psbt)
         .map_err(|e| KeepError::Runtime(e.to_string()))?;
-    print_analysis(out, &analysis, true);
+    if let Review::Spend { .. } = review {
+        print_analysis(out, &analysis, true);
+    }
     if spends.is_empty() {
         return Err(KeepError::Runtime(
             "no input in this PSBT spends one of this group's addresses".into(),
@@ -153,17 +232,47 @@ pub(crate) fn sign_group_psbt(
     if !local {
         check_network_chaincodes(&group_pubkey, &spends)?;
     }
-    if network != keep_bitcoin::Network::Bitcoin {
-        out.warn(&format!(
-            "Addresses are shown for {network}, but these outputs are the same scripts on \
-             mainnet: if this PSBT spends mainnet coins, signing it spends them"
-        ));
+    match review {
+        Review::Spend { yes, .. } => {
+            if network != keep_bitcoin::Network::Bitcoin {
+                out.warn(&format!(
+                    "Addresses are shown for {network}, but these outputs are the same scripts \
+                     on mainnet: if this PSBT spends mainnet coins, signing it spends them"
+                ));
+            }
+            confirm_sign(yes, "Sign this PSBT?")?;
+        }
+        Review::Message {
+            address,
+            message,
+            yes,
+        } => {
+            out.newline();
+            out.header("BIP-322 Message");
+            out.field("Address", address);
+            out.field("Message", &format!("{message:?}"));
+            if network != keep_bitcoin::Network::Bitcoin {
+                out.warn(&format!(
+                    "The address is shown for {network}, but a BIP-322 signature commits only \
+                     to its script, so it proves the same mainnet address too"
+                ));
+            }
+            confirm_sign(yes, "Sign this message?")?;
+        }
     }
-    confirm_sign(yes)?;
 
     let sighashes =
         frost_psbt::sighashes(&psbt, &spends).map_err(|e| KeepError::Runtime(e.to_string()))?;
     let txid = psbt.unsigned_tx.compute_txid();
+    let context = |input: usize| match review {
+        Review::Spend { .. } => format!("key-path spend of txid {txid} input {input}"),
+        Review::Message {
+            address, message, ..
+        } => format!(
+            "BIP-322 message for {address}, message hash {}",
+            hex::encode(keep_bitcoin::bip322::message_hash(message.as_bytes()))
+        ),
+    };
     let requests: Vec<KeyPathSpendRequest> = spends
         .iter()
         .zip(&sighashes)
@@ -173,7 +282,7 @@ pub(crate) fn sign_group_psbt(
             chaincode: s.chaincode,
             tweak: s.tweak,
             script_pubkey: s.script_pubkey.clone(),
-            context: format!("key-path spend of txid {txid} input {}", s.input),
+            context: context(s.input),
         })
         .collect();
     let signatures = if local {
@@ -217,6 +326,26 @@ pub(crate) fn sign_group_psbt(
     frost_psbt::apply_signatures(&mut psbt, &spends, &sighashes, &signatures)
         .map_err(|e| KeepError::Runtime(e.to_string()))?;
     Ok((psbt, spends.len()))
+}
+
+/// The group's wallet over its stored versions, on the latest version's
+/// network. The latest version decides change; older ones still hold coins the
+/// group can spend, so their outputs are signable but paying them is not change.
+fn stored_group_wallet(
+    keep: &Keep,
+    group_pubkey: &[u8; 32],
+) -> Result<(keep_bitcoin::frost_psbt::FrostWallet, keep_bitcoin::Network)> {
+    let latest = keep
+        .get_wallet_descriptor(group_pubkey)?
+        .ok_or_else(|| KeepError::KeyNotFound("no wallet descriptor for this group".into()))?;
+    let network = crate::commands::bitcoin::parse_network(&latest.network)?;
+    let wallet = group_frost_wallet(
+        *group_pubkey,
+        &latest,
+        &keep.list_wallet_descriptor_versions(group_pubkey)?,
+        network,
+    )?;
+    Ok((wallet, network))
 }
 
 /// The group's wallet over its stored versions on `latest`'s network. Each

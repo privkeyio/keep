@@ -386,6 +386,45 @@ impl FrostWallet {
         Ok(())
     }
 
+    /// The key origins a PSBT input spending `script_pubkey` needs for
+    /// [`Self::analyze`] to sign it: one naming its path when it is among the
+    /// first `limit` receive or change outputs of a chain, none when it is a
+    /// version's single output, and `None` when it is not the group's.
+    pub fn origins_for(
+        &self,
+        script_pubkey: &ScriptBuf,
+        limit: u32,
+    ) -> Result<Option<TapKeyOrigins>> {
+        if self.singles.iter().any(|(s, _)| s == script_pubkey) {
+            return Ok(Some(TapKeyOrigins::new()));
+        }
+        if !script_pubkey.is_p2tr() {
+            return Ok(None);
+        }
+        for index in 0..limit {
+            for chain in [0, 1] {
+                let path = [chain, index];
+                for chaincode in &self.chains {
+                    if self.bip86_script(chaincode, &path)? != *script_pubkey {
+                        continue;
+                    }
+                    let key =
+                        taproot::internal_key(&self.group, chaincode, &path).map_err(keep_error)?;
+                    let key = bitcoin::XOnlyPublicKey::from_slice(&key)
+                        .map_err(|e| BitcoinError::Signing(e.to_string()))?;
+                    let origin = DerivationPath::from(vec![
+                        ChildNumber::Normal { index: chain },
+                        ChildNumber::Normal { index },
+                    ]);
+                    return Ok(Some(
+                        [(key, (Vec::new(), (self.fingerprint, origin)))].into(),
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// What the PSBT spends and pays, and the inputs the group signs. Every
     /// input needs its UTXO (BIP-341 sighashes commit to all of them), and the
     /// group's inputs may only ask for SIGHASH_DEFAULT or ALL.
@@ -1372,5 +1411,67 @@ mod tests {
         ] {
             assert_eq!(bip86_wallet_chaincode(&group, &desc, NET), None, "{desc}");
         }
+    }
+
+    /// A BIP-322 simple signature by the group for `script_pubkey`, checked
+    /// against the output key over a sighash computed here.
+    fn sign_message(shares: &[SharePackage], wallet: &FrostWallet, script_pubkey: &ScriptBuf) {
+        let mut p = crate::bip322::to_sign(script_pubkey, b"payout to the group").unwrap();
+        p.inputs[0].tap_key_origins = wallet.origins_for(script_pubkey, 10).unwrap().unwrap();
+        let (_, spends) = wallet.analyze(&p).unwrap();
+        assert_eq!(spends.len(), 1);
+        sign_all(shares, &mut p, &spends);
+
+        use bitcoin::base64::{engine::general_purpose::STANDARD, Engine};
+        let witness: Witness = bitcoin::consensus::deserialize(
+            &STANDARD
+                .decode(crate::bip322::simple_signature(&p).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(witness.len(), 1);
+        let sighash = SighashCache::new(&p.unsigned_tx)
+            .taproot_key_spend_signature_hash(
+                0,
+                &Prevouts::All(&[p.inputs[0].witness_utxo.clone().unwrap()]),
+                TapSighashType::Default,
+            )
+            .unwrap();
+        bitcoin::secp256k1::Secp256k1::verification_only()
+            .verify_schnorr(
+                &bitcoin::secp256k1::schnorr::Signature::from_slice(&witness[0]).unwrap(),
+                &bitcoin::secp256k1::Message::from_digest(sighash.to_byte_array()),
+                &XOnlyPublicKey::from_slice(&script_pubkey.as_bytes()[2..]).unwrap(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn the_group_signs_a_message_for_its_receive_change_and_recovery_addresses() {
+        let (shares, group) = new_group();
+        let wallet = bip86(&group);
+        sign_message(&shares, &wallet, &child(&group, &[0, 4]).1);
+        sign_message(&shares, &wallet, &child(&group, &[1, 9]).1);
+
+        let recovery_key = hex::encode(&foreign().as_bytes()[2..34]);
+        let descriptor = format!("tr({},pk({recovery_key}))", hex::encode(group));
+        let recovery = FrostWallet::new(group, legacy_chaincode(&group), &descriptor, NET).unwrap();
+        let script_pubkey = recovery.singles[0].0.clone();
+        sign_message(&shares, &recovery, &script_pubkey);
+    }
+
+    #[test]
+    fn an_address_past_the_limit_or_not_the_groups_has_no_origins() {
+        let (_, group) = new_group();
+        let wallet = bip86(&group);
+        assert!(wallet
+            .origins_for(&child(&group, &[0, 10]).1, 10)
+            .unwrap()
+            .is_none());
+        assert!(wallet
+            .origins_for(&child(&group, &[0, 9]).1, 10)
+            .unwrap()
+            .is_some());
+        assert!(wallet.origins_for(&foreign(), 10).unwrap().is_none());
     }
 }

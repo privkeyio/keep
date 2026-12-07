@@ -336,6 +336,16 @@ impl<'a> PsbtKeys<'a> {
     /// signature made before any is written, so a refusal never leaves a partly
     /// signed PSBT.
     pub fn sign(&self, psbt: &mut Psbt) -> Result<usize> {
+        // A BIP-322 message proof: its message can authorize where payouts go,
+        // and this signer is not shown it.
+        if let [only] = psbt.unsigned_tx.output.as_slice() {
+            if only.value.to_sat() == 0 && only.script_pubkey.is_op_return() {
+                return Err(EnclaveError::Signing(
+                    "its only output is a zero-value OP_RETURN, as a BIP-322 message proof's is"
+                        .into(),
+                ));
+            }
+        }
         self.check_wallet_origins(psbt)?;
         let prevouts: Vec<TxOut> =
             psbt.inputs
@@ -578,6 +588,15 @@ mod tests {
             verifies(&psbt, 0),
             "signature must verify against the output key"
         );
+    }
+
+    #[test]
+    fn a_bip322_message_proof_is_not_signed() {
+        let me = x_only(&SECRET);
+        let mut psbt = psbt(&[(p2tr(me), 0)], &[(ScriptBuf::new_op_return([]), 0)]);
+        let keys = PsbtKeys::new(&SECRET, Network::Bitcoin).unwrap();
+        assert!(keys.sign(&mut psbt).is_err());
+        assert!(psbt.inputs[0].tap_key_sig.is_none());
     }
 
     #[test]

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+pub mod bip322;
 pub mod chain_view;
 mod descriptor;
 mod error;
