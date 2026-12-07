@@ -568,7 +568,7 @@ Recovery tier syntax is `threshold-of-keys@timelock`, e.g. `2of3@6mo` or `3of5@1
 keep wallet sign-message --group npub1... --address bc1p... --message "text to sign"
 ```
 
-`wallet sign-message` makes a BIP-322 simple signature for one of the group's addresses: a single-output wallet's address, or one of the first 1000 receive or change addresses of its BIP-86 wallet. It prints the base64 witness without a variant prefix, which Bitcoin Knots and Core `verifymessage` check. It signs with threshold shares held in this vault, after showing the address and message and asking (only `--yes` skips it). Co-signers never sign a message proof, whose transaction pays only a zero-value OP_RETURN: a message can authorize where payouts go, and a co-signer is not shown it, so a phone or an unattended policy refuses one sent through `wallet sign` too.
+`wallet sign-message` makes a BIP-322 simple signature for one of the group's addresses: a single-output wallet's address, or one of the first 1000 receive or change addresses of its BIP-86 wallet. It prints the base64 witness without a variant prefix, which Bitcoin Knots and Core `verifymessage` check. It signs with threshold shares held in this vault, after showing the address and message and asking (only `--yes` skips it). No other signer signs a message proof, whose transaction pays only a zero-value OP_RETURN: a message can authorize where payouts go, and a signer shown only the transaction is not shown it. Co-signers (a phone or an unattended policy), `wallet sign`, `bitcoin sign`, the agent gateway and the enclave all refuse one. On a test-network wallet it warns that the signature also proves the same mainnet address, since BIP-322 commits only to the script.
 
 ---
 

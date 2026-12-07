@@ -481,17 +481,8 @@ impl CommittedSpend {
         if psbt.unsigned_tx.input.is_empty() {
             return Err("a spend with no inputs consumes nothing and signs nothing".into());
         }
-        // A BIP-322 message proof pays its one zero-value OP_RETURN and moves
-        // no money. Its message can authorize where payouts go, and a
-        // co-signer cannot show a message it is not sent.
-        if let [only] = outputs.as_slice() {
-            if only.value == Amount::ZERO && only.script_pubkey.is_op_return() {
-                return Err(
-                    "its only output is a zero-value OP_RETURN, as a BIP-322 message proof's is; \
-                     a co-signer does not sign a message it cannot show"
-                        .into(),
-                );
-            }
+        if keep_bitcoin::bip322::is_message_proof(&psbt.unsigned_tx) {
+            return Err(keep_bitcoin::bip322::MESSAGE_PROOF_REFUSAL.into());
         }
         let mut paid = Amount::ZERO;
         for out in &outputs {

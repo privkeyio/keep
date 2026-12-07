@@ -84,6 +84,7 @@ pub fn cmd_wallet_sign(
 }
 
 /// What the signer is shown and asked before a group's signing round.
+#[derive(Clone, Copy)]
 pub(crate) enum Review<'a> {
     /// A PSBT, which may spend the group's coins on mainnet as well when its
     /// wallet is on a test network.
@@ -195,6 +196,14 @@ pub(crate) fn sign_group_psbt(
     use keep_core::frost::taproot::KeyPathSpendRequest;
 
     let (wallet, network) = stored_group_wallet(&keep, &group_pubkey)?;
+    let message_proof = keep_bitcoin::bip322::is_message_proof(&psbt.unsigned_tx);
+    if message_proof != matches!(review, Review::Message { .. }) {
+        return Err(KeepError::InvalidInput(if message_proof {
+            format!("this PSBT {}", keep_bitcoin::bip322::MESSAGE_PROOF_REFUSAL)
+        } else {
+            "a message is signed only over its own BIP-322 transaction".into()
+        }));
+    }
     // The group key and the unhardened path below it do not depend on the
     // network, so a test-network PSBT names the same outputs as mainnet.
     if let Review::Spend {
@@ -242,6 +251,12 @@ pub(crate) fn sign_group_psbt(
             out.header("BIP-322 Message");
             out.field("Address", address);
             out.field("Message", &format!("{message:?}"));
+            if network != keep_bitcoin::Network::Bitcoin {
+                out.warn(&format!(
+                    "The address is shown for {network}, but a BIP-322 signature commits only \
+                     to its script, so it proves the same mainnet address too"
+                ));
+            }
             confirm_sign(yes, "Sign this message?")?;
         }
     }
@@ -249,6 +264,15 @@ pub(crate) fn sign_group_psbt(
     let sighashes =
         frost_psbt::sighashes(&psbt, &spends).map_err(|e| KeepError::Runtime(e.to_string()))?;
     let txid = psbt.unsigned_tx.compute_txid();
+    let context = |input: usize| match review {
+        Review::Spend { .. } => format!("key-path spend of txid {txid} input {input}"),
+        Review::Message {
+            address, message, ..
+        } => format!(
+            "BIP-322 message for {address}, message hash {}",
+            hex::encode(keep_bitcoin::bip322::message_hash(message.as_bytes()))
+        ),
+    };
     let requests: Vec<KeyPathSpendRequest> = spends
         .iter()
         .zip(&sighashes)
@@ -258,7 +282,7 @@ pub(crate) fn sign_group_psbt(
             chaincode: s.chaincode,
             tweak: s.tweak,
             script_pubkey: s.script_pubkey.clone(),
-            context: format!("key-path spend of txid {txid} input {}", s.input),
+            context: context(s.input),
         })
         .collect();
     let signatures = if local {

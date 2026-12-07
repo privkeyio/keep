@@ -18,6 +18,20 @@ use crate::error::{BitcoinError, Result};
 
 const TAG: &[u8] = b"BIP0322-signed-message";
 
+/// Whether `tx` has the shape of a BIP-322 `to_sign`, in any variant: its only
+/// output is a zero-value OP_RETURN, so it moves no money. Its message can
+/// authorize where payouts go, and a signer shown only the transaction is not
+/// shown the message, so only a command that builds it from the message signs
+/// one.
+pub fn is_message_proof(tx: &Transaction) -> bool {
+    matches!(tx.output.as_slice(), [only] if only.value == Amount::ZERO && only.script_pubkey.is_op_return())
+}
+
+/// The refusal for a PSBT that [`is_message_proof`] matches.
+pub const MESSAGE_PROOF_REFUSAL: &str =
+    "its only output is a zero-value OP_RETURN, as a BIP-322 message proof's is; \
+     a message is signed with wallet sign-message, which shows it";
+
 /// The BIP-340 tagged hash of `message` that `to_spend` commits to.
 pub fn message_hash(message: &[u8]) -> [u8; 32] {
     let tag = sha256::Hash::hash(TAG);
@@ -173,6 +187,36 @@ mod tests {
             simple_signature(&signed).unwrap(),
             "AUCJYOwOjxYAvatTAGYaVlNXBVyFuc4MwNQkOuK2tl8xhfKDONd0NjfYyNSYcRqeCp8hsAnCEPHAVEkO9h6vbQ/R"
         );
+    }
+
+    #[test]
+    fn every_bip322_variant_is_a_message_proof_and_a_spend_is_not() {
+        let challenge = script("bc1pss0zhytly75awhm6x2hhvd5lnzv3vssgrf9axfheq8ldyzn88ges79fler");
+        let simple = to_sign(&challenge, b"m").unwrap().unsigned_tx;
+        assert!(is_message_proof(&simple));
+        let mut full = simple.clone();
+        full.version = Version::TWO;
+        full.input[0].sequence = Sequence(144);
+        assert!(is_message_proof(&full));
+        let mut funds = full.clone();
+        funds.input.push(TxIn {
+            previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([7; 32]), 1),
+            ..simple.input[0].clone()
+        });
+        assert!(is_message_proof(&funds));
+
+        let mut tagged = simple.clone();
+        tagged.output.insert(
+            0,
+            TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: challenge.clone(),
+            },
+        );
+        assert!(!is_message_proof(&tagged));
+        let mut paying = simple;
+        paying.output[0].script_pubkey = challenge;
+        assert!(!is_message_proof(&paying));
     }
 
     #[test]
