@@ -481,6 +481,18 @@ impl CommittedSpend {
         if psbt.unsigned_tx.input.is_empty() {
             return Err("a spend with no inputs consumes nothing and signs nothing".into());
         }
+        // A BIP-322 message proof pays its one zero-value OP_RETURN and moves
+        // no money. Its message can authorize where payouts go, and a
+        // co-signer cannot show a message it is not sent.
+        if let [only] = outputs.as_slice() {
+            if only.value == Amount::ZERO && only.script_pubkey.is_op_return() {
+                return Err(
+                    "its only output is a zero-value OP_RETURN, as a BIP-322 message proof's is; \
+                     a co-signer does not sign a message it cannot show"
+                        .into(),
+                );
+            }
+        }
         let mut paid = Amount::ZERO;
         for out in &outputs {
             // Checked: a hostile payload can name output values summing past
@@ -675,6 +687,29 @@ mod tests {
             ),
             &[(1, index)],
         )
+    }
+
+    #[test]
+    fn a_bip322_message_proof_is_not_a_spend_a_co_signer_signs() {
+        // A message can authorize where payouts go, and neither the policy nor
+        // a phone's prompt is shown it.
+        for challenge in [spk(1), change_script(0)] {
+            let psbt =
+                keep_bitcoin::bip322::to_sign(&challenge, b"pay my rewards to lno1x").unwrap();
+            let payload = BitcoinSighashPayload::for_key_spend(
+                &psbt,
+                0,
+                bitcoin::sighash::TapSighashType::Default,
+            )
+            .unwrap();
+            let refused = CommittedSpend::from_payload(&payload).unwrap_err();
+            assert!(refused.contains("BIP-322"), "{refused}");
+            let refused = change_policy().approve(Some(&payload)).unwrap_err();
+            assert!(refused.contains("BIP-322"), "{refused}");
+        }
+        // A real spend may still carry an OP_RETURN beside its payment.
+        let tagged = payload(&[(spk(1), 50_000), (ScriptBuf::new_op_return([7u8; 4]), 0)]);
+        assert!(CommittedSpend::from_payload(&tagged).is_ok());
     }
 
     #[test]

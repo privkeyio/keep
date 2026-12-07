@@ -564,6 +564,12 @@ Recovery tier syntax is `threshold-of-keys@timelock`, e.g. `2of3@6mo` or `3of5@1
 
 `wallet sign` signs the inputs that spend the group's own outputs on the key path: an address of the stored descriptor (build the PSBT in a watch-only wallet that imported it, so each input carries its key origin), or the key path of a recovery-tier wallet. The spent scriptPubKey is checked against the group's output for that path, not trusted from the PSBT; other inputs are left unsigned, inputs must use sighash DEFAULT or ALL, and every input needs its UTXO. It shows each input, the outputs with change marked, the fee and at most how much leaves the wallet, then asks for confirmation (only `--yes` skips it). Over a relay it waits for enough co-signers that support key-path spends; each must opt in (`frost network serve --key-spend-to <ADDRESS> --key-spend-max-sats <SATS> --key-spend-max-fee-sats <SATS> --key-spend-max-daily-sats <SATS>`). An opted-in co-signer verifies the input is the group's own output and the sighash type, and applies its own destination and amount policy, so a spend is signed only if every output pays a destination that co-signer allows, the spend consumes no more than its cap, and the fee is within its fee cap. Within that policy any one member holding a share can spend, once threshold - 1 co-signers have opted in, bounded per spend by that co-signer's caps and across spends by its rolling daily total, which each co-signer keeps for itself rather than sharing. The signed PSBT carries a key-path signature per group input and is not finalized. The group's outputs are the same scripts on every network (only the descriptor's coin type label differs), so a signature made for a test-network PSBT also spends the same outputs on mainnet if the PSBT in fact spends mainnet coins; with a test-network descriptor, `wallet sign` refuses unless `--any-network` is passed, and then warns before asking.
 
+```bash
+keep wallet sign-message --group npub1... --address bc1p... --message "text to sign"
+```
+
+`wallet sign-message` makes a BIP-322 simple signature for one of the group's addresses: a single-output wallet's address, or one of the first 1000 receive or change addresses of its BIP-86 wallet. It prints the base64 witness without a variant prefix, which Bitcoin Knots and Core `verifymessage` check. It signs with threshold shares held in this vault, after showing the address and message and asking (only `--yes` skips it). Co-signers never sign a message proof, whose transaction pays only a zero-value OP_RETURN: a message can authorize where payouts go, and a co-signer is not shown it, so a phone or an unattended policy refuses one sent through `wallet sign` too.
+
 ---
 
 ## Audit Log
@@ -1238,7 +1244,7 @@ KEEP_HIDDEN_PASSWORD="hidden" keep --hidden list
 | `KEEP_NEW_PASSWORD` | New password for `keep rotate-password` |
 | `KEEP_NSEC` | The nsec for `keep import`, instead of the prompt |
 | `KEEP_DURESS_PASSWORD` | Duress credential for `keep frost network duress-provision` |
-| `KEEP_YES` | Auto-confirm non-destructive prompts in scripts (not `keep bitcoin sign` or `keep wallet sign`, which need `--yes`) |
+| `KEEP_YES` | Auto-confirm non-destructive prompts in scripts (not `keep bitcoin sign`, `keep wallet sign` or `keep wallet sign-message`, which need `--yes`) |
 | `KEEP_STRICT_CERT_PINNING` | `1` or `true` refuses a `wss://` relay with no recorded certificate pin (see [Relay Trust](./SECURITY.md#relay-trust)) |
 | `KEEP_ENCLAVE_MOCK` | `1` allows `keep enclave ... --local`, the insecure mock enclave |
 | `KEEP_LOG_JSON` | Any value switches logs to JSON. Logs always go to stderr |

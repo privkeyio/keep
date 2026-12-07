@@ -146,7 +146,7 @@ pub fn cmd_bitcoin_sign(
             "no input in this PSBT spends one of this key's addresses".into(),
         ));
     }
-    confirm_sign(yes)?;
+    confirm_sign(yes, "Sign this PSBT?")?;
 
     let spinner = out.spinner("Signing PSBT...");
     let signed_count = signer
@@ -171,9 +171,9 @@ pub(crate) fn read_psbt_file(path: &str) -> Result<keep_bitcoin::bitcoin::Psbt> 
 /// Asks before signing; only an explicit `--yes` skips it, since it is the one
 /// check a signing command has. KEEP_YES does not, and without a terminal it
 /// refuses.
-pub(crate) fn confirm_sign(yes: bool) -> Result<()> {
+pub(crate) fn confirm_sign(yes: bool, prompt: &str) -> Result<()> {
     if !yes
-        && !confirm_prompt("Sign this PSBT?")
+        && !confirm_prompt(prompt)
             .map_err(|e| KeepError::Runtime(format!("{e}; pass --yes to sign without a prompt")))?
     {
         return Err(KeepError::Runtime("signing declined".into()));
