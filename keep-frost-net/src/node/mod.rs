@@ -174,7 +174,34 @@ pub trait PersistedDescriptorLookup: Send + Sync {
         let _ = (group, hash);
         SuccessorLookup::Unavailable
     }
+
+    /// Every stored descriptor version of `group`, which the node resolves the
+    /// wallet chains a sign request may name from. Fails closed with
+    /// `Err(DescriptorLookupUnavailable)` when the store cannot be read. The
+    /// default reports none stored, so only the legacy chain and the share's
+    /// own chaincode are known.
+    fn wallet_descriptors_for(
+        &self,
+        group: &[u8; 32],
+    ) -> std::result::Result<Vec<keep_core::wallet::WalletDescriptor>, DescriptorLookupUnavailable>
+    {
+        let _ = group;
+        Ok(Vec::new())
+    }
 }
+
+/// Where a node reads `group`'s stored wallet descriptor versions from, to
+/// resolve the wallet chains a sign request may name. Fails closed with
+/// `Err(DescriptorLookupUnavailable)` when the store cannot be read.
+pub type WalletDescriptorSource = Arc<
+    dyn Fn(
+            &[u8; 32],
+        ) -> std::result::Result<
+            Vec<keep_core::wallet::WalletDescriptor>,
+            DescriptorLookupUnavailable,
+        > + Send
+        + Sync,
+>;
 
 /// Shared `PersistedDescriptorLookup` adapter over a `Keep` accessor closure.
 ///
@@ -314,6 +341,24 @@ where
             }
         }
     }
+
+    fn wallet_descriptors_for(
+        &self,
+        group: &[u8; 32],
+    ) -> std::result::Result<Vec<keep_core::wallet::WalletDescriptor>, DescriptorLookupUnavailable>
+    {
+        let Some(descriptors) = (self.fetch)() else {
+            tracing::warn!(
+                group = %hex::encode(group),
+                "KeepDescriptorLookup could not read persisted descriptors for wallet_descriptors_for (vault locked or unavailable); failing closed",
+            );
+            return Err(DescriptorLookupUnavailable);
+        };
+        Ok(descriptors
+            .into_iter()
+            .filter(|d| &d.group_pubkey == group)
+            .collect())
+    }
 }
 
 /// Send/receive policy for a peer, keyed by its share index so it keeps
@@ -374,6 +419,10 @@ pub struct SessionInfo {
     /// under the output key, so it moves the group's funds. Co-signing one also
     /// needs [`SigningHooks::approve_key_path_spend`].
     pub taproot_tweak: Option<TaprootTweakPayload>,
+    /// The [`crate::wallet_chain_id`] of the chaincode this node resolved
+    /// `derivation_path` under, so a hook can tell one chain's `/0/3` from
+    /// another's. `None` when the request has no path.
+    pub wallet_chain: Option<[u8; 32]>,
 }
 
 impl From<&NetworkSession> for SessionInfo {
@@ -395,6 +444,7 @@ impl From<&NetworkSession> for SessionInfo {
             structured_payload: None,
             derivation_path: session.derivation_path().to_vec(),
             taproot_tweak: session.taproot_tweak(),
+            wallet_chain: session.wallet_chaincode().map(crate::wallet_chain_id),
         }
     }
 }
@@ -1390,6 +1440,13 @@ pub struct KfpNode {
     pub(crate) psbt_proposers: RwLock<HashSet<u16>>,
     pub(crate) local_recovery_xpubs: RwLock<Vec<AnnouncedXpub>>,
     pub(crate) descriptor_lookup: Option<Arc<dyn PersistedDescriptorLookup>>,
+    /// Where the group's stored wallet versions are read from to resolve a
+    /// sign request's wallet chain. `None` knows no stored version.
+    pub(crate) wallet_descriptor_source: Option<WalletDescriptorSource>,
+    /// The chaincodes of the stored versions at the last successful read, used
+    /// when a later read fails (a locked vault), so a node that once knew a
+    /// chain keeps signing on it.
+    pub(crate) known_wallet_chains: RwLock<Option<zeroize::Zeroizing<Vec<[u8; 32]>>>>,
     pub(crate) recovery_signer_registry:
         Option<Arc<dyn crate::recovery_signers::RecoverySignerRegistry>>,
 }
@@ -1686,6 +1743,8 @@ impl KfpNode {
             psbt_proposers: RwLock::new(HashSet::new()),
             local_recovery_xpubs: RwLock::new(Vec::new()),
             descriptor_lookup: None,
+            wallet_descriptor_source: None,
+            known_wallet_chains: RwLock::new(None),
             recovery_signer_registry: None,
         })
     }
@@ -1711,8 +1770,26 @@ impl KfpNode {
         )
     }
 
+    /// Attach the persisted descriptor store. Unless a source was attached
+    /// with [`Self::with_wallet_descriptor_source`], its
+    /// [`PersistedDescriptorLookup::wallet_descriptors_for`] is also where the
+    /// wallet chains a sign request may name are resolved from.
     pub fn with_descriptor_lookup(mut self, lookup: Arc<dyn PersistedDescriptorLookup>) -> Self {
+        if self.wallet_descriptor_source.is_none() {
+            let source = Arc::clone(&lookup);
+            self.wallet_descriptor_source =
+                Some(Arc::new(move |group| source.wallet_descriptors_for(group)));
+        }
         self.descriptor_lookup = Some(lookup);
+        self
+    }
+
+    /// Resolve the wallet chains a sign request may name from `source`, for a
+    /// node that has a descriptor store but no [`PersistedDescriptorLookup`].
+    /// It is read on each request that derives a path, and the last chains a
+    /// read returned stand in when a read fails.
+    pub fn with_wallet_descriptor_source(mut self, source: WalletDescriptorSource) -> Self {
+        self.wallet_descriptor_source = Some(source);
         self
     }
 
@@ -4538,6 +4615,7 @@ mod tests {
             structured_payload: None,
             derivation_path: Vec::new(),
             taproot_tweak: None,
+            wallet_chain: None,
         }
     }
 
@@ -4554,6 +4632,7 @@ mod tests {
             structured_payload: structured,
             derivation_path: Vec::new(),
             taproot_tweak: None,
+            wallet_chain: None,
         }
     }
 
