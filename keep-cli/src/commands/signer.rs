@@ -20,7 +20,7 @@ use crate::cli::{SignerArgs, SignerCommands};
 use crate::output::Output;
 
 use super::get_password;
-use super::wallet::{open_unlocked, parse_group_id, sign_group_psbt};
+use super::wallet::{open_unlocked, parse_group_id, sign_group_psbt, Review};
 
 const MAX_SIGNTX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PASSWORD_FILE_BYTES: u64 = 4096;
@@ -67,8 +67,10 @@ pub fn cmd_signer(out: &Output, path: &Path, args: &SignerArgs, relay: &str) -> 
                 args.share,
                 relay,
                 args.timeout,
-                args.any_network,
-                true,
+                Review::Spend {
+                    any_network: args.any_network,
+                    yes: true,
+                },
             )?;
             json!({ "psbt": keep_bitcoin::psbt::serialize_psbt_base64(&psbt) })
         }

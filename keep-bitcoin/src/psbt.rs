@@ -350,6 +350,11 @@ impl PsbtSigner {
     }
 
     pub fn sign(&self, psbt: &mut Psbt) -> Result<usize> {
+        if crate::bip322::is_message_proof(&psbt.unsigned_tx) {
+            return Err(BitcoinError::PolicyDenied(
+                crate::bip322::MESSAGE_PROOF_REFUSAL.into(),
+            ));
+        }
         self.check_wallet_origins(psbt)?;
         let prevouts: Vec<TxOut> = psbt
             .inputs
@@ -660,6 +665,20 @@ mod tests {
         );
         let parsed = parse_psbt_base64(&b64).expect("must roundtrip through base64");
         assert_eq!(parsed.unsigned_tx, psbt.unsigned_tx);
+    }
+
+    #[test]
+    fn a_bip322_message_proof_of_our_own_address_is_not_signed() {
+        let mut secret = [1u8; 32];
+        let signer = PsbtSigner::new(&mut secret, Network::Bitcoin).unwrap();
+        let mut psbt =
+            crate::bip322::to_sign(&own_address(&signer).script_pubkey(), b"pay to lno1x").unwrap();
+        assert!(signer.should_sign_input(&psbt, 0).unwrap());
+        assert!(matches!(
+            signer.sign(&mut psbt),
+            Err(BitcoinError::PolicyDenied(_))
+        ));
+        assert!(psbt.inputs[0].tap_key_sig.is_none());
     }
 
     /// `should_sign_input` returns false for an input whose witness_utxo
