@@ -6,6 +6,7 @@ use std::time::Duration;
 use nostr_sdk::prelude::*;
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
+use zeroize::Zeroizing;
 
 use crate::audit::SigningOperation;
 use crate::error::{FrostNetError, Result};
@@ -59,6 +60,25 @@ const APPROVAL_SESSION_MARGIN: Duration = Duration::from_secs(5);
 /// Human denials remembered at once, oldest dropped first beyond this.
 const MAX_DENIED_APPROVALS: usize = 1024;
 
+/// What a co-signer tells a requester whose wallet chain it cannot resolve.
+/// Which chains it knows, and why this one is not among them, stays in its log.
+pub(crate) const WALLET_CHAIN_UNAVAILABLE: &str = "wallet chain not available on this co-signer";
+
+/// The capability a co-signer must announce to be asked to sign a request
+/// with `tweak` naming `wallet_chain`. Every node announcing
+/// [`crate::CAPABILITY_WALLET_CHAIN`] also announces
+/// [`crate::CAPABILITY_TAPROOT_TWEAK`], so it covers both.
+fn required_capability(
+    tweak: Option<&crate::TaprootTweakPayload>,
+    wallet_chain: Option<&[u8; 32]>,
+) -> Option<&'static str> {
+    match (tweak, wallet_chain) {
+        (_, Some(_)) => Some(crate::CAPABILITY_WALLET_CHAIN),
+        (Some(_), None) => Some(crate::CAPABILITY_TAPROOT_TWEAK),
+        (None, None) => None,
+    }
+}
+
 /// A sign request held while its approval waits on a human. `generation`
 /// tells this entry's outcome apart from that of an earlier entry for the same
 /// session id.
@@ -99,6 +119,8 @@ pub(crate) struct ApprovalOutcome {
     from: PublicKey,
     request: SignRequestPayload,
     requester: u16,
+    /// The chaincode the request's path was resolved to before the prompt.
+    chaincode: Zeroizing<[u8; 32]>,
     generation: u64,
     verdict: Verdict,
 }
@@ -149,23 +171,55 @@ pub const MAX_FAILOVER_ATTEMPTS: usize = 3;
 /// pongs, so the all-online path is bounded by one round-trip, not this value.
 const LIVENESS_PING_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The total time a request waits on the network, after this node's own
+/// `pre_sign`, in rounds a co-signer refused because it does not know the
+/// wallet chain, while those rounds use up no failover attempt. A human
+/// approving `pre_sign` is not charged here. An honest refusal answers the
+/// request at once, as a pong answers a ping, so it gets the liveness ping's
+/// bound. A refusal that arrives after
+/// this is spent counts as a failover attempt.
+const CHAIN_DISCOVERY_BUDGET: Duration = LIVENESS_PING_TIMEOUT;
+
+/// Whether a wallet-chain refusal that took `this_round` to arrive uses up no
+/// failover attempt, with `refusals_left` such rounds left in the count budget
+/// and `spent` already taken by earlier ones.
+fn chain_refusal_is_free(refusals_left: usize, spent: Duration, this_round: Duration) -> bool {
+    refusals_left > 0 && spent.saturating_add(this_round) <= CHAIN_DISCOVERY_BUDGET
+}
+
 /// The longest [`KfpNode::request_signature`] can take outside this node's
-/// own `pre_sign`, which runs once per failover attempt and is not bounded
-/// here: the one liveness ping before the first attempt, every attempt held
-/// open for a co-signer's approval, and a margin. A caller's timeout shorter
-/// than this can abandon a round a co-signer is still approving.
+/// own `pre_sign`, which runs once per round and is not bounded here: the one
+/// liveness ping before the first attempt, the rounds refused for an unknown
+/// wallet chain that use up no attempt ([`CHAIN_DISCOVERY_BUDGET`]), every
+/// attempt held open for a co-signer's approval, and a margin. A caller's
+/// timeout shorter than this can abandon a round a co-signer is still
+/// approving.
 pub const MAX_SIGNING_REQUEST_DURATION: Duration = Duration::from_secs(
     LIVENESS_PING_TIMEOUT.as_secs()
+        + CHAIN_DISCOVERY_BUDGET.as_secs()
         + MAX_FAILOVER_ATTEMPTS as u64 * APPROVAL_ROUND_HARD_CAP.as_secs()
         + 5,
 );
 
+/// The wallet chains a read of the group's stored versions gave.
+#[derive(Clone)]
+pub(crate) enum StoredWalletChains {
+    Known(Zeroizing<Vec<[u8; 32]>>),
+    /// The versions were read but leave the chains unknown: one names a
+    /// network that does not parse and none of the rest is a BIP-86 wallet.
+    Unavailable,
+}
+
 /// Error from a single signing round. `attempted` lists the non-self peers that
 /// failed to respond in this round, so a timed-out round can exclude them and
-/// fail over to other live co-signers.
+/// fail over to other live co-signers. `chain_unavailable` is set when the one
+/// peer excluded refused only because it does not know the wallet chain, to how
+/// long the round waited on the network for that refusal, from after this
+/// node's own `pre_sign`.
 struct SigningRoundError {
     error: FrostNetError,
     attempted: Vec<u16>,
+    chain_unavailable: Option<Duration>,
 }
 
 impl SigningRoundError {
@@ -173,6 +227,7 @@ impl SigningRoundError {
         Self {
             error,
             attempted: Vec::new(),
+            chain_unavailable: None,
         }
     }
 }
@@ -200,6 +255,17 @@ struct PeerRoundFailure {
 /// co-signer cannot reliably block signing.
 fn is_recoverable_peer_error(code: &str) -> bool {
     code == "stale_nonce" || code == "incomplete_pre_exchange"
+}
+
+/// Whether a peer refused the round only because it does not know the
+/// request's wallet chain, as [`WALLET_CHAIN_UNAVAILABLE`] reports it.
+fn refused_for_wallet_chain(failure: &PeerRoundFailure) -> bool {
+    failure.code == "policy_violation"
+        && failure.offending_index.is_some_and(|idx| {
+            failure
+                .error
+                .ends_with(&format!(": {WALLET_CHAIN_UNAVAILABLE} (peer {idx})"))
+        })
 }
 
 /// Extract the offending peer's share index from a peer-reported session error,
@@ -554,36 +620,172 @@ impl KfpNode {
         );
     }
 
-    /// The chaincode of the group xpub this node's wallet paths derive under.
-    fn wallet_chaincode(&self) -> [u8; 32] {
-        legacy_chaincode(&self.group_pubkey)
+    /// The wallet chains of the group's stored wallet versions
+    /// ([`keep_bitcoin::frost_psbt::group_wallet_chaincodes`]), read from the
+    /// node's descriptor source on each call and remembered. A failed read
+    /// falls back to what the last read gave; `None` when no read ever
+    /// succeeded. Versions that were read but leave the chains unknown are
+    /// remembered as [`StoredWalletChains::Unavailable`], so a later failed
+    /// read does not bring back an earlier chain. A node without a source
+    /// knows no stored version.
+    fn stored_wallet_chaincodes(&self) -> Option<StoredWalletChains> {
+        let Some(source) = &self.wallet_descriptor_source else {
+            return keep_bitcoin::frost_psbt::group_wallet_chaincodes(&self.group_pubkey, &[])
+                .ok()
+                .map(StoredWalletChains::Known);
+        };
+        let mut versions = match source(&self.group_pubkey) {
+            Ok(versions) => versions,
+            Err(e) => {
+                let cached = self.known_wallet_chains.read().clone();
+                warn!(
+                    error = %e,
+                    cached = cached.is_some(),
+                    "Cannot read the stored wallet versions; resolving from the last read"
+                );
+                return cached;
+            }
+        };
+        let chains =
+            keep_bitcoin::frost_psbt::group_wallet_chaincodes(&self.group_pubkey, &versions);
+        for d in &mut versions {
+            zeroize::Zeroize::zeroize(&mut d.external_descriptor);
+            zeroize::Zeroize::zeroize(&mut d.internal_descriptor);
+        }
+        let chains = match chains {
+            Ok(chains) => StoredWalletChains::Known(chains),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "The stored wallet versions leave the wallet chains unknown; refusing them"
+                );
+                StoredWalletChains::Unavailable
+            }
+        };
+        *self.known_wallet_chains.write() = Some(chains.clone());
+        Some(chains)
     }
 
-    /// The public key package a session at `path` with `tweak` aggregates
-    /// under: its verifying key is the key the signature verifies with.
+    /// The chaincodes of the group's wallet chains this node knows from its own
+    /// state: each stored BIP-86 version's, the legacy one while no stored
+    /// version is on another, and the one stored with the share. Refused only
+    /// when the stored versions were never read and the share carries none.
+    fn known_wallet_chaincodes(&self) -> Result<Zeroizing<Vec<[u8; 32]>>> {
+        let mut chaincodes = match (
+            self.stored_wallet_chaincodes(),
+            self.share.metadata.wallet_chaincode,
+        ) {
+            (Some(StoredWalletChains::Known(stored)), _) => stored,
+            // The store names a chain this node cannot read, so the share's
+            // own chaincode is no safer a guess than the legacy one.
+            (Some(StoredWalletChains::Unavailable), _) => {
+                return Err(FrostNetError::PolicyViolation(
+                    "the stored wallet versions leave the wallet chains unknown".into(),
+                ))
+            }
+            (None, Some(_)) => Zeroizing::new(Vec::new()),
+            (None, None) => {
+                return Err(FrostNetError::PolicyViolation(
+                    "the stored wallet versions have never been readable".into(),
+                ))
+            }
+        };
+        if let Some(chaincode) = self.share.metadata.wallet_chaincode {
+            if !chaincodes.contains(&chaincode) {
+                chaincodes.push(chaincode);
+            }
+        }
+        Ok(chaincodes)
+    }
+
+    /// The chaincode a request at `path` naming `wallet_chain` derives under,
+    /// from this node's own state: the known chaincode whose
+    /// [`crate::wallet_chain_id`] it is, or the legacy one when it names none.
+    /// Under an empty path no chaincode is used, so none may be named.
+    pub(crate) fn resolve_wallet_chain(
+        &self,
+        path: &[u32],
+        wallet_chain: Option<&[u8; 32]>,
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        let legacy = legacy_chaincode(&self.group_pubkey);
+        if path.is_empty() {
+            return match wallet_chain {
+                None => Ok(Zeroizing::new(legacy)),
+                Some(_) => Err(FrostNetError::PolicyViolation(
+                    "a wallet chain was named for a request without a derivation path".into(),
+                )),
+            };
+        }
+        let known = self.known_wallet_chaincodes()?;
+        let found = match wallet_chain {
+            None => known.iter().find(|c| **c == legacy),
+            Some(id) => known.iter().find(|c| crate::wallet_chain_id(c) == *id),
+        };
+        match (found, wallet_chain) {
+            (Some(chaincode), _) => Ok(Zeroizing::new(*chaincode)),
+            (None, None) => Err(FrostNetError::PolicyViolation(
+                "this share's wallet is not on the legacy chain the request derives under".into(),
+            )),
+            (None, Some(_)) => Err(FrostNetError::PolicyViolation(
+                "this share does not know that wallet chain; it may be restored from an older \
+                 backup"
+                    .into(),
+            )),
+        }
+    }
+
+    /// The chaincode a session's path derives under, resolved when the session
+    /// was created. Under an empty path none is used.
+    fn session_chaincode(
+        &self,
+        session: &crate::session::NetworkSession,
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        if session.derivation_path().is_empty() {
+            return Ok(Zeroizing::new(legacy_chaincode(&self.group_pubkey)));
+        }
+        session
+            .wallet_chaincode()
+            .map(|c| Zeroizing::new(*c))
+            .ok_or_else(|| {
+                FrostNetError::Session("the session's wallet chain was never resolved".into())
+            })
+    }
+
+    /// The [`crate::wallet_chain_id`] a resolved session reports to hooks:
+    /// that of `chaincode` for a request with a path, none without.
+    fn resolved_wallet_chain(path: &[u32], chaincode: &[u8; 32]) -> Option<[u8; 32]> {
+        (!path.is_empty()).then(|| crate::wallet_chain_id(chaincode))
+    }
+
+    /// The public key package a session at `path` on `chaincode` with `tweak`
+    /// aggregates under: its verifying key is the key the signature verifies
+    /// with.
     fn spend_public_key_package(
         &self,
+        chaincode: &[u8; 32],
         path: &[u32],
         tweak: Option<TaprootTweakPayload>,
     ) -> Result<frost_secp256k1_tr::keys::PublicKeyPackage> {
         Ok(taproot::spend_public_key_package(
             &self.share.pubkey_package()?,
             &self.group_pubkey,
-            &self.wallet_chaincode(),
+            chaincode,
             path,
             tweak.map(TaprootTweak::from),
         )?)
     }
 
-    /// The scriptPubKey a key-path spend at `path` with `tweak` signs for: the
-    /// output key the session aggregates under, from the same tweaks applied to
-    /// the same group key as signing and aggregation, without the signing share.
+    /// The scriptPubKey a key-path spend at `path` on `chaincode` with `tweak`
+    /// signs for: the output key the session aggregates under, from the same
+    /// tweaks applied to the same group key as signing and aggregation, without
+    /// the signing share.
     fn taproot_script_pubkey(
         &self,
+        chaincode: &[u8; 32],
         path: &[u32],
         tweak: TaprootTweakPayload,
     ) -> Result<bitcoin::ScriptBuf> {
-        let pkp = self.spend_public_key_package(path, Some(tweak))?;
+        let pkp = self.spend_public_key_package(chaincode, path, Some(tweak))?;
         Ok(taproot::output_script_pubkey(&taproot::x_only(
             pkp.verifying_key(),
         )?)?)
@@ -591,13 +793,14 @@ impl KfpNode {
 
     /// The checks every party runs on a key-path spend before committing: a
     /// bitcoin-sighash request with its PSBT payload, whose signed input spends
-    /// this group's output for `path` and `tweak` under SIGHASH_DEFAULT or ALL.
-    /// The payload must already be proven to hash to the message. Returns the
-    /// spent scriptPubKey.
+    /// this group's output for `path` on `chaincode` and `tweak` under
+    /// SIGHASH_DEFAULT or ALL. The payload must already be proven to hash to
+    /// the message. Returns the spent scriptPubKey.
     fn check_key_path_spend(
         &self,
         message_type: &str,
         structured_payload: Option<&[u8]>,
+        chaincode: &[u8; 32],
         path: &[u32],
         tweak: TaprootTweakPayload,
     ) -> Result<bitcoin::ScriptBuf> {
@@ -608,7 +811,7 @@ impl KfpNode {
                     "a taproot tweak needs a bitcoin-sighash request with its PSBT payload".into(),
                 )
             })?;
-        let spk = self.taproot_script_pubkey(path, tweak)?;
+        let spk = self.taproot_script_pubkey(chaincode, path, tweak)?;
         crate::verify_taproot_key_spend(payload, &spk)?;
         Ok(spk)
     }
@@ -670,18 +873,21 @@ impl KfpNode {
 
         // The session id is validated against the transmitted salt, so the salt
         // must encode the key this request signs with: otherwise one session id
-        // could be reused for a different path or taproot tweak.
+        // could be reused for a different path, taproot tweak or wallet chain.
         if !crate::session::salt_binds(
             &request.session_salt,
             &request.derivation_path,
             request.taproot_tweak.as_ref(),
+            request.wallet_chain.as_ref(),
         ) {
             warn!(
                 session_id = %hex::encode(request.session_id),
-                "Rejecting sign request: session salt does not bind its path and taproot tweak"
+                "Rejecting sign request: session salt does not bind its path, taproot tweak and wallet chain"
             );
             return Err(FrostNetError::PolicyViolation(
-                "Session salt does not bind the request's derivation path and taproot tweak".into(),
+                "Session salt does not bind the request's derivation path, taproot tweak and \
+                 wallet chain"
+                    .into(),
             ));
         }
 
@@ -753,8 +959,6 @@ impl KfpNode {
             return Ok(());
         }
 
-        let session_info = self.sign_request_info(&request, requester);
-
         // Recompute the digest from the structured payload BEFORE the pre-sign
         // hook fires (#529). This closes the cross-domain label spoof where a
         // requester relabels a Bitcoin sighash as `"nostr-event"` (or the
@@ -800,12 +1004,41 @@ impl KfpNode {
             return self.signal_stale_nonce(&from, &request, missing).await;
         }
 
-        // A key-path spend: the input must spend this group's output for the
-        // path and tweak, under SIGHASH_DEFAULT or ALL, before anything is
-        // committed. The structured payload is present (protocol validation)
-        // and already proven to hash to `message` above.
+        // The path's wallet chain must be one this node knows. It is resolved
+        // once here and carried through the approval to the session. The
+        // requester is told only that the chain is not available: which
+        // chains this node knows, and why, stays in the local log.
+        let chaincode = match self
+            .resolve_wallet_chain(&request.derivation_path, request.wallet_chain.as_ref())
+        {
+            Ok(chaincode) => chaincode,
+            Err(e) => {
+                warn!(
+                    session_id = %hex::encode(request.session_id),
+                    error = %e,
+                    "Sign request refused: wallet chain not resolved"
+                );
+                self.record_refusal(&request, Some(requester));
+                self.send_session_error(
+                    &from,
+                    "policy_violation",
+                    WALLET_CHAIN_UNAVAILABLE,
+                    request.session_id,
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let session_info = self.sign_request_info(&request, requester, &chaincode);
+
+        // A key-path spend's input must spend this group's output for the
+        // chain, path and tweak, under SIGHASH_DEFAULT or ALL, before anything
+        // is committed. The structured payload is present (protocol
+        // validation) and already proven to hash to `message` above.
         let hooks = self.hooks.read().clone();
-        if let Err(e) = self.check_key_path_request(hooks.as_ref(), &request, &session_info) {
+        if let Err(e) =
+            self.check_key_path_request(hooks.as_ref(), &request, &session_info, &chaincode)
+        {
             warn!(
                 session_id = %hex::encode(request.session_id),
                 error = %e,
@@ -831,7 +1064,10 @@ impl KfpNode {
             return self.refuse_by_policy(&from, &request, requester, &e).await;
         }
         match hooks.begin_approval(&session_info, admission.deadline.into_std()) {
-            Approval::Decided(Ok(())) => self.continue_sign_request(from, request, requester).await,
+            Approval::Decided(Ok(())) => {
+                self.continue_approved(from, request, requester, chaincode)
+                    .await
+            }
             Approval::Decided(Err(e)) => {
                 self.refuse_by_policy(&from, &request, requester, &e).await
             }
@@ -859,19 +1095,28 @@ impl KfpNode {
                     .await
             }
             Approval::Pending(approval) => {
-                self.hold_for_approval(from, request, requester, admission.deadline, approval)
-                    .await
+                self.hold_for_approval(
+                    from,
+                    request,
+                    requester,
+                    chaincode,
+                    admission.deadline,
+                    approval,
+                )
+                .await
             }
         }
     }
 
-    /// The key-path spend checks for a request carrying a taproot tweak, the
-    /// hook's approval included. A request without one passes.
+    /// The key-path spend checks on the resolved `chaincode` for a request
+    /// carrying a taproot tweak, the hook's approval included. A request
+    /// without one passes.
     fn check_key_path_request(
         &self,
         hooks: &dyn SigningHooks,
         request: &SignRequestPayload,
         session_info: &SessionInfo,
+        chaincode: &[u8; 32],
     ) -> Result<()> {
         let Some(tweak) = request.taproot_tweak else {
             return Ok(());
@@ -879,6 +1124,7 @@ impl KfpNode {
         self.check_key_path_spend(
             &request.message_type,
             request.structured_payload.as_deref(),
+            chaincode,
             &request.derivation_path,
             tweak,
         )?;
@@ -936,7 +1182,12 @@ impl KfpNode {
         .await
     }
 
-    fn sign_request_info(&self, request: &SignRequestPayload, requester: u16) -> SessionInfo {
+    fn sign_request_info(
+        &self,
+        request: &SignRequestPayload,
+        requester: u16,
+        chaincode: &[u8; 32],
+    ) -> SessionInfo {
         SessionInfo {
             session_id: request.session_id,
             message: request.message.clone(),
@@ -947,6 +1198,7 @@ impl KfpNode {
             structured_payload: request.structured_payload.clone(),
             derivation_path: request.derivation_path.clone(),
             taproot_tweak: request.taproot_tweak,
+            wallet_chain: Self::resolved_wallet_chain(&request.derivation_path, chaincode),
         }
     }
 
@@ -1123,6 +1375,7 @@ impl KfpNode {
         from: PublicKey,
         request: SignRequestPayload,
         requester: u16,
+        chaincode: Zeroizing<[u8; 32]>,
         deadline: tokio::time::Instant,
         approval: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>,
     ) -> Result<()> {
@@ -1145,6 +1398,7 @@ impl KfpNode {
                     from,
                     request,
                     requester,
+                    chaincode,
                     generation,
                     verdict,
                 });
@@ -1192,6 +1446,7 @@ impl KfpNode {
             from,
             request,
             requester,
+            chaincode,
             generation,
             verdict,
         } = outcome;
@@ -1212,7 +1467,9 @@ impl KfpNode {
             return Ok(());
         };
         let verdict = match verdict {
-            Verdict::Approved => self.recheck_approval(&from, &request, requester, &pending),
+            Verdict::Approved => {
+                self.recheck_approval(&from, &request, requester, &chaincode, &pending)
+            }
             Verdict::Denied(e) => {
                 self.remember_denial(request.session_id);
                 Err(e)
@@ -1222,9 +1479,43 @@ impl KfpNode {
             )),
         };
         match verdict {
-            Ok(()) => self.continue_sign_request(from, request, requester).await,
+            Ok(()) => {
+                self.continue_approved(from, request, requester, chaincode)
+                    .await
+            }
             Err(e) => self.refuse_by_policy(&from, &request, requester, &e).await,
         }
+    }
+
+    /// [`Self::continue_sign_request`] for an approved request. The requester
+    /// is waiting on it, so a failure is reported to it rather than only
+    /// logged, whether the approval was immediate or held.
+    async fn continue_approved(
+        &self,
+        from: PublicKey,
+        request: SignRequestPayload,
+        requester: u16,
+        chaincode: Zeroizing<[u8; 32]>,
+    ) -> Result<()> {
+        let session_id = request.session_id;
+        if let Err(e) = self
+            .continue_sign_request(from, request, requester, chaincode)
+            .await
+        {
+            warn!(
+                session_id = %hex::encode(session_id),
+                error = %e,
+                "Co-signing an approved sign request failed"
+            );
+            self.send_session_error(
+                &from,
+                "signing_failed",
+                "co-signing failed after approval",
+                session_id,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     fn recheck_approval(
@@ -1232,6 +1523,7 @@ impl KfpNode {
         from: &PublicKey,
         request: &SignRequestPayload,
         requester: u16,
+        chaincode: &[u8; 32],
         pending: &PendingApproval,
     ) -> Result<()> {
         // First, so an approval that landed late runs no hook.
@@ -1261,8 +1553,8 @@ impl KfpNode {
             )));
         }
         let hooks = self.hooks.read().clone();
-        let session_info = self.sign_request_info(request, requester);
-        self.check_key_path_request(hooks.as_ref(), request, &session_info)?;
+        let session_info = self.sign_request_info(request, requester, chaincode);
+        self.check_key_path_request(hooks.as_ref(), request, &session_info, chaincode)?;
         hooks.pre_sign(&session_info)
     }
 
@@ -1287,6 +1579,7 @@ impl KfpNode {
         from: PublicKey,
         request: SignRequestPayload,
         requester: u16,
+        chaincode: Zeroizing<[u8; 32]>,
     ) -> Result<()> {
         // Pre-exchange applies only when we still hold the referenced single-use
         // secret nonce; check availability without consuming so the nonce_refs
@@ -1381,11 +1674,12 @@ impl KfpNode {
         // for the aggregate signature to verify, so we persist the path on the
         // session at the same time as the commitment below. Computed here, after
         // the resend early-return, so a duplicate request that just re-echoes our
-        // cached commitment never recomputes the derivation.
+        // cached commitment never recomputes the derivation. The chaincode was
+        // resolved from this node's own state, never taken from the request.
         let key_package = keep_core::frost::bip32_signing::tweak_key_package_at_path(
             &self.share.key_package()?,
             &self.group_pubkey,
-            &self.wallet_chaincode(),
+            &chaincode,
             &request.derivation_path,
         )
         .map_err(|e| {
@@ -1423,6 +1717,9 @@ impl KfpNode {
             session.set_message_type(request.message_type.clone());
             session.set_derivation_path(request.derivation_path.clone());
             session.set_taproot_tweak(request.taproot_tweak);
+            if !request.derivation_path.is_empty() {
+                session.set_wallet_chaincode(*chaincode);
+            }
             if let Some(lifetime) = round_lifetime {
                 session.extend_timeout(lifetime);
             }
@@ -1729,7 +2026,7 @@ impl KfpNode {
             let pubkey_pkg = taproot::spend_public_key_package(
                 &base_pubkey_pkg,
                 &self.group_pubkey,
-                &self.wallet_chaincode(),
+                &*self.session_chaincode(session)?,
                 session.derivation_path(),
                 session.taproot_tweak().map(TaprootTweak::from),
             )
@@ -1788,7 +2085,7 @@ impl KfpNode {
             return Ok(());
         }
 
-        let (signing_package, nonces, derivation_path, taproot_tweak) = {
+        let (signing_package, nonces, derivation_path, taproot_tweak, chaincode) = {
             let mut sessions = self.sessions.write();
             let session = match sessions.get_session_mut(session_id) {
                 Some(s) => s,
@@ -1796,6 +2093,7 @@ impl KfpNode {
             };
 
             let signing_package = session.get_signing_package()?;
+            let chaincode = self.session_chaincode(session)?;
             // Single-use nonces: if they are already gone, another invocation for
             // this session has produced and sent our share (e.g. a peer's
             // commitment arriving after the pre-exchanged set already drove us
@@ -1809,7 +2107,13 @@ impl KfpNode {
 
             let derivation_path = session.derivation_path().to_vec();
             let taproot_tweak = session.taproot_tweak();
-            (signing_package, nonces, derivation_path, taproot_tweak)
+            (
+                signing_package,
+                nonces,
+                derivation_path,
+                taproot_tweak,
+                chaincode,
+            )
         };
 
         // #487 PR3: sign under the composite-tweaked key package when the
@@ -1818,7 +2122,7 @@ impl KfpNode {
         let key_package = taproot::spend_key_package(
             &self.share.key_package()?,
             &self.group_pubkey,
-            &self.wallet_chaincode(),
+            &chaincode,
             &derivation_path,
             taproot_tweak.map(TaprootTweak::from),
         )
@@ -1978,10 +2282,13 @@ impl KfpNode {
             sessions
                 .get_session(&payload.session_id)
                 .is_some_and(|session| {
-                    let key = self.spend_public_key_package(
-                        session.derivation_path(),
-                        session.taproot_tweak(),
-                    );
+                    let key = self.session_chaincode(session).and_then(|chaincode| {
+                        self.spend_public_key_package(
+                            &chaincode,
+                            session.derivation_path(),
+                            session.taproot_tweak(),
+                        )
+                    });
                     let signature = frost_secp256k1_tr::Signature::deserialize(&payload.signature);
                     matches!((key, signature), (Ok(pkp), Ok(sig))
                     if pkp.verifying_key().verify(session.message(), &sig).is_ok())
@@ -2192,7 +2499,8 @@ impl KfpNode {
     /// [`Self::request_signature_structured`] and signs under the group
     /// pubkey; non-empty paths are the entry point for HD spending
     /// (`/0/*` receive, `/1/*` change) once #487 PR 4 wires the descriptor.
-    /// Hardened indexes are refused at protocol validation.
+    /// Hardened indexes are refused at protocol validation. The path derives
+    /// under the legacy chaincode.
     pub async fn request_signature_at_path(
         &self,
         message: Vec<u8>,
@@ -2200,12 +2508,15 @@ impl KfpNode {
         structured_payload: Option<Vec<u8>>,
         derivation_path: Vec<u32>,
     ) -> Result<[u8; 64]> {
+        let chaincode = self.resolve_wallet_chain(&derivation_path, None)?;
         self.request_signature_inner(
             message,
             message_type,
             structured_payload,
             derivation_path,
             None,
+            None,
+            &chaincode,
         )
         .await
     }
@@ -2218,17 +2529,28 @@ impl KfpNode {
     /// scriptPubKey is checked against the group's output here and by every
     /// co-signer, and only co-signers announcing
     /// [`crate::CAPABILITY_TAPROOT_TWEAK`] are asked.
+    ///
+    /// `derivation_path` derives under `chaincode`, which must be one of the
+    /// group's wallet chains this node knows. Co-signers are sent only its
+    /// [`crate::wallet_chain_id`] (none for the legacy chain, which peers that
+    /// predate chains derive under) and resolve it from their own state.
     pub async fn request_key_path_spend(
         &self,
         sighash: Vec<u8>,
         psbt_payload: Vec<u8>,
+        chaincode: &[u8; 32],
         derivation_path: Vec<u32>,
         tweak: crate::TaprootTweakPayload,
     ) -> Result<[u8; 64]> {
         crate::verify_structured_payload(crate::MSG_TYPE_BITCOIN_SIGHASH, &sighash, &psbt_payload)?;
+        let wallet_chain = (!derivation_path.is_empty()
+            && *chaincode != legacy_chaincode(&self.group_pubkey))
+        .then(|| crate::wallet_chain_id(chaincode));
+        let resolved = self.resolve_wallet_chain(&derivation_path, wallet_chain.as_ref())?;
         let spk = self.check_key_path_spend(
             crate::MSG_TYPE_BITCOIN_SIGHASH,
             Some(&psbt_payload),
+            &resolved,
             &derivation_path,
             tweak,
         )?;
@@ -2243,6 +2565,8 @@ impl KfpNode {
                 Some(psbt_payload),
                 derivation_path,
                 Some(tweak),
+                wallet_chain,
+                &resolved,
             )
             .await?;
         // A co-signer may report the signature instead of this node aggregating
@@ -2251,13 +2575,16 @@ impl KfpNode {
         Ok(signature)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn request_signature_inner(
         &self,
-        mut message: Vec<u8>,
+        message: Vec<u8>,
         message_type: &str,
         structured_payload: Option<Vec<u8>>,
         derivation_path: Vec<u32>,
         taproot_tweak: Option<crate::TaprootTweakPayload>,
+        wallet_chain: Option<[u8; 32]>,
+        chaincode: &[u8; 32],
     ) -> Result<[u8; 64]> {
         // Reject an oversized or hardened path locally, mirroring the wire-side
         // check in `KfpMessage::validate`, so a bad path fails fast with a clear
@@ -2308,34 +2635,62 @@ impl KfpNode {
         // first round goes straight to live peers instead of timing out on a
         // dead one. Peers that drop mid-round are still caught by the failover
         // exclusion below.
-        let capability = taproot_tweak.map(|_| crate::CAPABILITY_TAPROOT_TWEAK);
+        let capability = required_capability(taproot_tweak.as_ref(), wallet_chain.as_ref());
         let mut excluded: Vec<u16> = self.prune_unresponsive_cosigners(capability).await;
         let mut last_error: Option<String> = None;
-        for attempt in 0..MAX_FAILOVER_ATTEMPTS {
+        // A co-signer that announces wallet chains but does not know this one
+        // refuses at once. Such a refusal excludes it without using up a
+        // failover attempt, so the request can reach the co-signers that do,
+        // up to one refusal per other member of the group and
+        // CHAIN_DISCOVERY_BUDGET of such rounds in all. Legacy requests carry
+        // no chain and fail over as before.
+        let mut chain_refusals_left = if wallet_chain.is_some() {
+            usize::from(self.share.metadata.total_shares.saturating_sub(1))
+        } else {
+            0
+        };
+        let mut chain_discovery_spent = Duration::ZERO;
+        let mut attempt = 0;
+        let mut round = 0;
+        while attempt < MAX_FAILOVER_ATTEMPTS {
             let last = attempt + 1 == MAX_FAILOVER_ATTEMPTS;
-            let round_message = if last {
-                std::mem::take(&mut message)
-            } else {
-                message.clone()
-            };
             let result = self
                 .signing_round(
-                    round_message,
+                    message.clone(),
                     message_type,
                     structured_payload.clone(),
                     derivation_path.clone(),
                     taproot_tweak,
+                    wallet_chain,
+                    chaincode,
                     &excluded,
                     logical_id,
-                    attempt,
+                    round,
                 )
                 .await;
+            round += 1;
 
             match result {
                 Ok(sig) => return Ok(sig),
                 Err(SigningRoundError {
                     error: FrostNetError::Timeout(reason),
                     attempted,
+                    chain_unavailable: Some(waited),
+                }) if chain_refusal_is_free(chain_refusals_left, chain_discovery_spent, waited) => {
+                    chain_refusals_left -= 1;
+                    chain_discovery_spent += waited;
+                    warn!(
+                        excluded = ?attempted,
+                        "co-signer does not know the wallet chain; excluding it and selecting another"
+                    );
+                    last_error = Some(reason);
+                    excluded.extend(attempted);
+                    continue;
+                }
+                Err(SigningRoundError {
+                    error: FrostNetError::Timeout(reason),
+                    attempted,
+                    ..
                 }) if !last => {
                     last_error = Some(reason);
                     // Fail over on ANY round timeout while retries remain. The
@@ -2357,6 +2712,7 @@ impl KfpNode {
                         );
                         excluded.extend(attempted);
                     }
+                    attempt += 1;
                 }
                 Err(SigningRoundError {
                     error: FrostNetError::InsufficientPeers { .. },
@@ -2430,6 +2786,8 @@ impl KfpNode {
         structured_payload: Option<Vec<u8>>,
         derivation_path: Vec<u32>,
         taproot_tweak: Option<crate::TaprootTweakPayload>,
+        wallet_chain: Option<[u8; 32]>,
+        chaincode: &[u8; 32],
         exclude: &[u16],
         logical_id: [u8; 32],
         attempt: usize,
@@ -2445,8 +2803,9 @@ impl KfpNode {
         let threshold = self.share.metadata.threshold;
 
         // A peer that predates the taproot tweak drops it and signs untweaked,
-        // so a key-path spend only goes to peers that announced support.
-        let capability = taproot_tweak.map(|_| crate::CAPABILITY_TAPROOT_TWEAK);
+        // and one that predates the wallet chain fails the salt check, so such
+        // a request only goes to peers that announced support.
+        let capability = required_capability(taproot_tweak.as_ref(), wallet_chain.as_ref());
         let (participants, participant_peers) = self
             .select_eligible_peers_with(threshold as usize, exclude, capability)
             .map_err(SigningRoundError::fatal)?;
@@ -2464,9 +2823,15 @@ impl KfpNode {
         // distinct session ids: otherwise they collide at attempt 0 and a
         // responder resends its cached commitment for the first path, never
         // adopting the second. The responder recomputes and validates the id
-        // from the transmitted salt, so this binds the path on both sides.
-        let session_salt =
-            crate::session::session_salt(attempt as u64, &derivation_path, taproot_tweak.as_ref());
+        // from the transmitted salt, so this binds the path on both sides. The
+        // wallet chain is folded in the same way, so one session id is never
+        // valid for two chains.
+        let session_salt = crate::session::session_salt(
+            attempt as u64,
+            &derivation_path,
+            taproot_tweak.as_ref(),
+            wallet_chain.as_ref(),
+        );
         let session_id =
             derive_session_id_salted(&message, &participants, threshold, &session_salt);
 
@@ -2491,14 +2856,16 @@ impl KfpNode {
         // #487 PR3: apply the composite BIP-32 tweak to our own key package
         // for the requested path before generating round1 nonces, so the
         // commitment we announce matches what co-signers will validate
-        // against their own tweaked packages.
+        // against their own tweaked packages. The chaincode was resolved once
+        // for the request, the way every co-signer resolves the chain id it
+        // carries.
         let key_package = taproot::spend_key_package(
             &self
                 .share
                 .key_package()
                 .map_err(|e| SigningRoundError::fatal(e.into()))?,
             &self.group_pubkey,
-            &self.wallet_chaincode(),
+            chaincode,
             &derivation_path,
             taproot_tweak.map(TaprootTweak::from),
         )
@@ -2564,6 +2931,7 @@ impl KfpNode {
         if let Some(tweak) = taproot_tweak {
             request = request.with_taproot_tweak(tweak);
         }
+        request = request.with_wallet_chain(wallet_chain);
 
         let session_info = SessionInfo {
             session_id,
@@ -2575,6 +2943,7 @@ impl KfpNode {
             structured_payload: structured_payload.clone(),
             derivation_path: derivation_path.clone(),
             taproot_tweak,
+            wallet_chain: Self::resolved_wallet_chain(&derivation_path, chaincode),
         };
         let hooks = self.hooks.read().clone();
         hooks.pre_sign(&session_info)?;
@@ -2607,6 +2976,9 @@ impl KfpNode {
             session.set_message_type(message_type.to_string());
             session.set_derivation_path(derivation_path.clone());
             session.set_taproot_tweak(taproot_tweak);
+            if !derivation_path.is_empty() {
+                session.set_wallet_chaincode(*chaincode);
+            }
 
             session.set_our_nonces(nonces);
             session.set_our_commitment(our_commitment);
@@ -2804,9 +3176,12 @@ impl KfpNode {
                         offending = ?failure.offending_index,
                         "peer reported non-recoverable signing error; excluding and failing over"
                     );
+                    let chain_unavailable =
+                        refused_for_wallet_chain(&failure).then(|| round_start.elapsed());
                     Err(SigningRoundError {
                         error: FrostNetError::Timeout(failure.error),
                         attempted,
+                        chain_unavailable,
                     })
                 }
             }
@@ -2839,6 +3214,7 @@ impl KfpNode {
                 Err(SigningRoundError {
                     error: FrostNetError::Timeout("Signing request timed out".into()),
                     attempted: unresponsive,
+                    chain_unavailable: None,
                 })
             }
         }
@@ -2886,6 +3262,31 @@ mod tests {
     /// A regression returning `None` for every input would force a full
     /// pool wipe every time; a regression returning a wrong index would
     /// scope cleanup at the wrong peer.
+    /// A wallet-chain refusal uses up no failover attempt only while both the
+    /// count and the time budget hold, this round's time included, so a peer
+    /// that delays its refusal is charged an attempt.
+    #[test]
+    fn a_slow_chain_refusal_is_charged_as_an_attempt() {
+        let ms = Duration::from_millis;
+        assert!(chain_refusal_is_free(3, Duration::ZERO, ms(5)));
+        assert!(chain_refusal_is_free(1, ms(2_000), ms(1_000)));
+        assert!(!chain_refusal_is_free(0, Duration::ZERO, ms(5)));
+        assert!(!chain_refusal_is_free(
+            3,
+            Duration::ZERO,
+            CHAIN_DISCOVERY_BUDGET + ms(1)
+        ));
+        assert!(!chain_refusal_is_free(3, ms(2_500), ms(501)));
+        assert!(!chain_refusal_is_free(3, Duration::MAX, Duration::ZERO));
+        assert_eq!(
+            MAX_SIGNING_REQUEST_DURATION,
+            LIVENESS_PING_TIMEOUT
+                + CHAIN_DISCOVERY_BUDGET
+                + APPROVAL_ROUND_HARD_CAP * MAX_FAILOVER_ATTEMPTS as u32
+                + Duration::from_secs(5)
+        );
+    }
+
     #[test]
     fn parse_offending_peer_extracts_index_from_trailing_annotation() {
         assert_eq!(parse_offending_peer("error (peer 3)"), Some(3));
@@ -3054,6 +3455,7 @@ mod gate_tests {
     use crate::node::PeerPolicy;
     use crate::test_relay::start_mock_relay;
     use keep_core::frost::{ThresholdConfig, TrustedDealer};
+    use keep_core::wallet::WalletDescriptor;
     use nostr_relay_builder::MockRelay;
 
     async fn test_node() -> (KfpNode, MockRelay) {
@@ -3386,8 +3788,20 @@ mod gate_tests {
         path: &[u32],
         tweak: TaprootTweakPayload,
     ) -> SignRequestPayload {
+        key_spend_request_on(node, spent, sighash_type, path, tweak, None)
+    }
+
+    /// As [`key_spend_request`], naming `wallet_chain`.
+    fn key_spend_request_on(
+        node: &KfpNode,
+        spent: &bitcoin::ScriptBuf,
+        sighash_type: u8,
+        path: &[u32],
+        tweak: TaprootTweakPayload,
+        wallet_chain: Option<[u8; 32]>,
+    ) -> SignRequestPayload {
         let (sighash, payload) = crate::test_support::key_spend_payload(spent, sighash_type);
-        let salt = crate::session::session_salt(0, path, Some(&tweak));
+        let salt = crate::session::session_salt(0, path, Some(&tweak), wallet_chain.as_ref());
         let session_id = derive_session_id_salted(&sighash, &[1, 2], 2, &salt);
         SignRequestPayload::new(
             session_id,
@@ -3399,6 +3813,7 @@ mod gate_tests {
         .with_structured_payload(payload)
         .with_derivation_path(path.to_vec())
         .with_taproot_tweak(tweak)
+        .with_wallet_chain(wallet_chain)
         .with_session_salt(salt)
     }
 
@@ -3417,7 +3832,16 @@ mod gate_tests {
     }
 
     fn own_output(node: &KfpNode, path: &[u32], tweak: TaprootTweakPayload) -> bitcoin::ScriptBuf {
-        node.taproot_script_pubkey(path, tweak).unwrap()
+        own_output_on(node, &legacy_chaincode(node.group_pubkey()), path, tweak)
+    }
+
+    fn own_output_on(
+        node: &KfpNode,
+        chaincode: &[u8; 32],
+        path: &[u32],
+        tweak: TaprootTweakPayload,
+    ) -> bitcoin::ScriptBuf {
+        node.taproot_script_pubkey(chaincode, path, tweak).unwrap()
     }
 
     /// A co-signer checks the output itself rather than trusting the requester:
@@ -3498,7 +3922,13 @@ mod gate_tests {
         let (sighash, payload) = crate::test_support::key_spend_payload(&spent, 0x00);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            node.request_key_path_spend(sighash.to_vec(), payload, path.to_vec(), tweak),
+            node.request_key_path_spend(
+                sighash.to_vec(),
+                payload,
+                &legacy_chaincode(node.group_pubkey()),
+                path.to_vec(),
+                tweak,
+            ),
         )
         .await
         .expect("refused at selection, before any round could time out");
@@ -3512,6 +3942,7 @@ mod gate_tests {
     struct RecordingHooks {
         approve: bool,
         approvals: parking_lot::Mutex<Vec<Option<TaprootTweakPayload>>>,
+        chains: parking_lot::Mutex<Vec<Option<[u8; 32]>>>,
         pre_signs: std::sync::atomic::AtomicUsize,
     }
 
@@ -3520,6 +3951,7 @@ mod gate_tests {
             Self {
                 approve,
                 approvals: Default::default(),
+                chains: Default::default(),
                 pre_signs: Default::default(),
             }
         }
@@ -3534,6 +3966,7 @@ mod gate_tests {
         fn post_sign(&self, _session: &SessionInfo, _signature: &[u8; 64]) {}
         fn approve_key_path_spend(&self, session: &SessionInfo) -> bool {
             self.approvals.lock().push(session.taproot_tweak);
+            self.chains.lock().push(session.wallet_chain);
             self.approve
         }
     }
@@ -3781,13 +4214,14 @@ mod gate_tests {
         let tweak = TaprootTweakPayload::default();
         let spent = own_output(&node, &path, tweak);
         let (sighash, payload) = crate::test_support::key_spend_payload(&spent, 0x00);
-        let salt = crate::session::session_salt(0, &path, Some(&tweak));
+        let salt = crate::session::session_salt(0, &path, Some(&tweak), None);
         let session_id = derive_session_id_salted(&sighash, &[1, 2], 2, &salt);
+        let legacy = legacy_chaincode(node.group_pubkey());
 
         let requester = std::sync::Arc::clone(&node);
         let mut request = tokio::spawn(async move {
             requester
-                .request_key_path_spend(sighash.to_vec(), payload, path.to_vec(), tweak)
+                .request_key_path_spend(sighash.to_vec(), payload, &legacy, path.to_vec(), tweak)
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -3819,7 +4253,7 @@ mod gate_tests {
         let valid = keep_core::frost::taproot::sign_key_path_spend_with_local_shares(
             &shares,
             &sighash,
-            &node.wallet_chaincode(),
+            &legacy,
             &path,
             tweak.into(),
             &spent,
@@ -3868,15 +4302,17 @@ mod gate_tests {
         let spent = own_output(&node, &path, tweak);
         let honest = key_spend_request(&node, &spent, 0x00, &path, tweak);
         for salt in [
-            crate::session::session_salt(0, &path, None),
+            crate::session::session_salt(0, &path, None, None),
             crate::session::session_salt(
                 1,
                 &path,
                 Some(&TaprootTweakPayload {
                     merkle_root: Some([1; 32]),
                 }),
+                None,
             ),
-            crate::session::session_salt(0, &[0, 3], Some(&tweak)),
+            crate::session::session_salt(0, &[0, 3], Some(&tweak), None),
+            crate::session::session_salt(0, &path, Some(&tweak), Some(&[7; 32])),
             Vec::new(),
         ] {
             let session_id = derive_session_id_salted(&honest.message, &[1, 2], 2, &salt);
@@ -3888,6 +4324,331 @@ mod gate_tests {
                 .expect_err("an unbound salt must be refused");
             assert!(e.to_string().contains("does not bind"), "{e}");
             assert!(node.sessions.read().get_session(&session_id).is_none());
+        }
+    }
+
+    const OTHER_CHAIN: [u8; 32] = [7u8; 32];
+
+    /// A node whose stored wallet versions are on the chaincodes `chains`
+    /// returns for its legacy chaincode, in order, with a requester as peer 2.
+    async fn node_on_chains(
+        chains: impl FnOnce([u8; 32]) -> Vec<[u8; 32]>,
+    ) -> (KfpNode, MockRelay, PublicKey) {
+        let (node, relay, peer) = node_with_requester().await;
+        let group = *node.group_pubkey();
+        let versions: Vec<WalletDescriptor> = chains(legacy_chaincode(&group))
+            .iter()
+            .zip(1..)
+            .map(|(chaincode, version)| {
+                crate::test_support::bip86_wallet_version(&group, chaincode, version)
+            })
+            .collect();
+        let node = node.with_descriptor_lookup(std::sync::Arc::new(
+            crate::KeepDescriptorLookup::new(move || Some(versions.clone())),
+        ));
+        node.set_hooks(std::sync::Arc::new(RecordingHooks::approving(true)));
+        (node, relay, peer)
+    }
+
+    /// A co-signer resolves the chain id a request names from its own stored
+    /// wallet versions and checks the spent output on that chain: a request
+    /// naming one chain over another chain's output is refused, as is a chain
+    /// it does not know, and an accepted session keeps the resolved chaincode
+    /// for round 2.
+    #[tokio::test]
+    async fn a_co_signer_resolves_the_wallet_chain_from_its_own_state() {
+        let path = [0u32, 4];
+        let tweak = TaprootTweakPayload::default();
+        let other_id = crate::wallet_chain_id(&OTHER_CHAIN);
+        let unknown_id = crate::wallet_chain_id(&[9u8; 32]);
+        let (node, _relay, peer) = node_on_chains(|legacy| vec![legacy, OTHER_CHAIN]).await;
+        let hooks = std::sync::Arc::new(RecordingHooks::approving(true));
+        node.set_hooks(hooks.clone());
+        let legacy = legacy_chaincode(node.group_pubkey());
+        let on_legacy = own_output_on(&node, &legacy, &path, tweak);
+        let on_other = own_output_on(&node, &OTHER_CHAIN, &path, tweak);
+        let cases = [
+            (&on_legacy, None, Some(legacy)),
+            (&on_other, Some(other_id), Some(OTHER_CHAIN)),
+            (&on_other, None, None),
+            (&on_legacy, Some(other_id), None),
+            (&on_other, Some(unknown_id), None),
+            (
+                &on_legacy,
+                Some(crate::wallet_chain_id(&legacy)),
+                Some(legacy),
+            ),
+        ];
+        for (i, (spent, chain, resolved)) in cases.into_iter().enumerate() {
+            let req = key_spend_request_on(&node, spent, 0x00, &path, tweak, chain);
+            let session_id = req.session_id;
+            node.handle_sign_request(peer, req).await.unwrap();
+            assert_eq!(refused(&node, &session_id), resolved.is_none(), "case {i}");
+            let session_chaincode = node
+                .sessions
+                .read()
+                .get_session(&session_id)
+                .and_then(|s| s.wallet_chaincode().copied());
+            assert_eq!(session_chaincode, resolved, "case {i}");
+        }
+        // Hooks are shown the chain each approved request resolved to, by id.
+        assert_eq!(
+            *hooks.chains.lock(),
+            vec![
+                Some(crate::wallet_chain_id(&legacy)),
+                Some(other_id),
+                Some(crate::wallet_chain_id(&legacy)),
+            ]
+        );
+        let e = node
+            .resolve_wallet_chain(&path, Some(&unknown_id))
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("does not know that wallet chain"),
+            "{e}"
+        );
+    }
+
+    /// The legacy chain is known without a stored version on it only while no
+    /// stored version is on another chain, and the share's own chaincode is
+    /// known with or without a stored version. A chain is never named without a
+    /// path, since none is derived under.
+    #[tokio::test]
+    async fn the_known_chains_follow_the_stored_versions_and_the_share() {
+        let path = [0u32, 1];
+        let other_id = crate::wallet_chain_id(&OTHER_CHAIN);
+        let (node, _relay, _peer) = node_on_chains(|_| Vec::new()).await;
+        let legacy = legacy_chaincode(node.group_pubkey());
+        assert_eq!(*node.resolve_wallet_chain(&path, None).unwrap(), legacy);
+        assert!(node.resolve_wallet_chain(&path, Some(&other_id)).is_err());
+        assert!(node.resolve_wallet_chain(&[], Some(&other_id)).is_err());
+        assert_eq!(*node.resolve_wallet_chain(&[], None).unwrap(), legacy);
+
+        let (node, _relay, _peer) = node_on_chains(|_| vec![OTHER_CHAIN]).await;
+        assert!(node.resolve_wallet_chain(&path, None).is_err());
+        assert_eq!(
+            *node.resolve_wallet_chain(&path, Some(&other_id)).unwrap(),
+            OTHER_CHAIN
+        );
+
+        let (mut node, _relay, _peer) = node_on_chains(|_| Vec::new()).await;
+        node.share.metadata.wallet_chaincode = Some(OTHER_CHAIN);
+        assert_eq!(
+            *node.resolve_wallet_chain(&path, Some(&other_id)).unwrap(),
+            OTHER_CHAIN
+        );
+        assert_eq!(
+            *node.resolve_wallet_chain(&path, None).unwrap(),
+            legacy_chaincode(node.group_pubkey())
+        );
+    }
+
+    /// A store that cannot be read (a locked vault) resolves from the chains
+    /// the last successful read returned. Before any read succeeded only the
+    /// share's own chaincode is known, and with none a path request is refused
+    /// rather than falling back to the legacy chain.
+    #[tokio::test]
+    async fn a_locked_store_resolves_from_the_last_read() {
+        let path = [0u32, 1];
+        let other_id = crate::wallet_chain_id(&OTHER_CHAIN);
+        let locked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (node, _relay, _peer) = node_with_requester().await;
+        let group = *node.group_pubkey();
+        let versions = vec![crate::test_support::bip86_wallet_version(
+            &group,
+            &OTHER_CHAIN,
+            1,
+        )];
+        let is_locked = std::sync::Arc::clone(&locked);
+        let node = node.with_descriptor_lookup(std::sync::Arc::new(
+            crate::KeepDescriptorLookup::new(move || {
+                (!is_locked.load(std::sync::atomic::Ordering::SeqCst)).then(|| versions.clone())
+            }),
+        ));
+
+        locked.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(node.resolve_wallet_chain(&path, None).is_err());
+        assert!(node.resolve_wallet_chain(&path, Some(&other_id)).is_err());
+        assert!(node.resolve_wallet_chain(&[], None).is_ok());
+
+        locked.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            *node.resolve_wallet_chain(&path, Some(&other_id)).unwrap(),
+            OTHER_CHAIN
+        );
+        locked.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            *node.resolve_wallet_chain(&path, Some(&other_id)).unwrap(),
+            OTHER_CHAIN
+        );
+        assert!(node.resolve_wallet_chain(&path, None).is_err());
+
+        let (mut node, _relay, _peer) = node_with_requester().await;
+        node.share.metadata.wallet_chaincode = Some(OTHER_CHAIN);
+        let node = node.with_descriptor_lookup(std::sync::Arc::new(
+            crate::KeepDescriptorLookup::new(|| None),
+        ));
+        assert_eq!(
+            *node.resolve_wallet_chain(&path, Some(&other_id)).unwrap(),
+            OTHER_CHAIN
+        );
+        assert!(node.resolve_wallet_chain(&path, None).is_err());
+    }
+
+    /// Stored versions that leave the chains unknown (a version on a network
+    /// that does not parse and no BIP-86 one besides) refuse every path
+    /// request, replacing the chains an earlier read gave, and the share's own
+    /// chaincode is not used in their place. A later failed read keeps
+    /// refusing, and a read that gives chains again restores them.
+    #[tokio::test]
+    async fn stored_versions_that_leave_the_chains_unknown_refuse_path_requests() {
+        let path = [0u32, 1];
+        let other_id = crate::wallet_chain_id(&OTHER_CHAIN);
+        let (mut node, _relay, _peer) = node_with_requester().await;
+        node.share.metadata.wallet_chaincode = Some(OTHER_CHAIN);
+        let group = *node.group_pubkey();
+        let legacy = legacy_chaincode(&group);
+        let good = vec![crate::test_support::bip86_wallet_version(
+            &group, &legacy, 1,
+        )];
+        let mut unknown = crate::test_support::bip86_wallet_version(&group, &OTHER_CHAIN, 2);
+        unknown.network = "nowhere".into();
+        let stored = std::sync::Arc::new(parking_lot::Mutex::new(Some(good.clone())));
+        let reads = std::sync::Arc::clone(&stored);
+        let node = node.with_descriptor_lookup(std::sync::Arc::new(
+            crate::KeepDescriptorLookup::new(move || reads.lock().clone()),
+        ));
+
+        assert_eq!(*node.resolve_wallet_chain(&path, None).unwrap(), legacy);
+        *stored.lock() = Some(vec![good[0].clone(), unknown.clone()]);
+        assert_eq!(*node.resolve_wallet_chain(&path, None).unwrap(), legacy);
+
+        *stored.lock() = Some(vec![unknown]);
+        for (stage, store) in [("unknown", false), ("then locked", true)] {
+            if store {
+                *stored.lock() = None;
+            }
+            let e = node.resolve_wallet_chain(&path, None).unwrap_err();
+            assert!(e.to_string().contains("chains unknown"), "{stage}: {e}");
+            assert!(
+                node.resolve_wallet_chain(&path, Some(&other_id)).is_err(),
+                "{stage}"
+            );
+        }
+        assert!(node.resolve_wallet_chain(&[], None).is_ok());
+
+        *stored.lock() = Some(good);
+        assert_eq!(*node.resolve_wallet_chain(&path, None).unwrap(), legacy);
+        assert_eq!(
+            *node.resolve_wallet_chain(&path, Some(&other_id)).unwrap(),
+            OTHER_CHAIN
+        );
+    }
+
+    /// A request naming a wallet chain goes only to peers announcing they
+    /// resolve one: a peer that predates the field would fail the salt check
+    /// and only log it, leaving the requester to wait out the round.
+    #[tokio::test]
+    async fn a_wallet_chain_request_only_selects_peers_announcing_it() {
+        let tweak = TaprootTweakPayload::default();
+        let chain = [1u8; 32];
+        assert_eq!(required_capability(None, None), None);
+        assert_eq!(
+            required_capability(Some(&tweak), None),
+            Some(crate::CAPABILITY_TAPROOT_TWEAK)
+        );
+        assert_eq!(
+            required_capability(Some(&tweak), Some(&chain)),
+            Some(crate::CAPABILITY_WALLET_CHAIN)
+        );
+
+        let (node, _relay, _peer) = node_on_chains(|legacy| vec![legacy, OTHER_CHAIN]).await;
+        node.peers.write().add_peer(
+            crate::peer::Peer::new(Keys::generate().public_key(), 3)
+                .with_capabilities(vec!["sign".into(), crate::CAPABILITY_TAPROOT_TWEAK.into()]),
+        );
+        let path = [0u32, 1];
+        let spent = own_output_on(&node, &OTHER_CHAIN, &path, tweak);
+        let (sighash, payload) = crate::test_support::key_spend_payload(&spent, 0x00);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            node.request_key_path_spend(
+                sighash.to_vec(),
+                payload,
+                &OTHER_CHAIN,
+                path.to_vec(),
+                tweak,
+            ),
+        )
+        .await
+        .expect("refused at selection, before any round could time out");
+        assert!(
+            matches!(result, Err(FrostNetError::InsufficientPeers { .. })),
+            "{result:?}"
+        );
+        assert!(node
+            .select_eligible_peers_with(2, &[], Some(crate::CAPABILITY_TAPROOT_TWEAK))
+            .is_ok());
+
+        node.peers.write().add_peer(
+            crate::peer::Peer::new(Keys::generate().public_key(), 2).with_capabilities(vec![
+                "sign".into(),
+                crate::CAPABILITY_TAPROOT_TWEAK.into(),
+                crate::CAPABILITY_WALLET_CHAIN.into(),
+            ]),
+        );
+        for _ in 0..16 {
+            let (participants, _) = node
+                .select_eligible_peers_with(2, &[], Some(crate::CAPABILITY_WALLET_CHAIN))
+                .unwrap();
+            assert_eq!(participants, vec![1, 2]);
+        }
+    }
+
+    /// A session without a path derives under no chain, so `post_sign` sees no
+    /// wallet chain for it, as `pre_sign` and the approval do.
+    #[tokio::test]
+    async fn a_pathless_session_reports_no_wallet_chain() {
+        let tweak = TaprootTweakPayload::default();
+        let (node, _relay, peer) = node_on_chains(|_| vec![OTHER_CHAIN]).await;
+        let hooks = std::sync::Arc::new(RecordingHooks::approving(true));
+        node.set_hooks(hooks.clone());
+        let legacy = legacy_chaincode(node.group_pubkey());
+        let spent = own_output_on(&node, &legacy, &[], tweak);
+        let req = key_spend_request_on(&node, &spent, 0x00, &[], tweak, None);
+        let session_id = req.session_id;
+        node.handle_sign_request(peer, req).await.unwrap();
+        assert!(!refused(&node, &session_id));
+        assert_eq!(*hooks.chains.lock(), vec![None]);
+        let sessions = node.sessions.read();
+        let session = sessions.get_session(&session_id).unwrap();
+        assert!(session.wallet_chaincode().is_none());
+        assert_eq!(SessionInfo::from(session).wallet_chain, None);
+    }
+
+    /// A session id salted for one chain is refused for another, or for none,
+    /// so a request cannot carry one chain's session over to a different chain.
+    #[tokio::test]
+    async fn a_salt_for_one_chain_is_refused_for_another() {
+        let (node, _relay, peer) = node_on_chains(|legacy| vec![legacy, OTHER_CHAIN]).await;
+        let legacy = legacy_chaincode(node.group_pubkey());
+        let path = [0u32, 2];
+        let tweak = TaprootTweakPayload::default();
+        let other_id = crate::wallet_chain_id(&OTHER_CHAIN);
+        let on_other = own_output_on(&node, &OTHER_CHAIN, &path, tweak);
+        let honest = key_spend_request_on(&node, &on_other, 0x00, &path, tweak, Some(other_id));
+        for chain in [None, Some(crate::wallet_chain_id(&legacy))] {
+            let req = honest.clone().with_wallet_chain(chain);
+            let e = node
+                .handle_sign_request(peer, req)
+                .await
+                .expect_err("a salt for another chain must be refused");
+            assert!(e.to_string().contains("does not bind"), "{e}");
+            assert!(node
+                .sessions
+                .read()
+                .get_session(&honest.session_id)
+                .is_none());
         }
     }
 
@@ -3960,7 +4721,18 @@ mod gate_tests {
         node.mark_entropy_degraded();
 
         let err = node
-            .signing_round(vec![0u8; 32], "test", None, vec![], None, &[], [0u8; 32], 0)
+            .signing_round(
+                vec![0u8; 32],
+                "test",
+                None,
+                vec![],
+                None,
+                None,
+                &[0u8; 32],
+                &[],
+                [0u8; 32],
+                0,
+            )
             .await
             .expect_err("a degraded node must not start a round");
         // A PolicyViolation, specifically. The retry loop above only fails over
@@ -4621,6 +5393,44 @@ mod approval_tests {
         );
     }
 
+    /// An approval decided at once is followed by a continuation that fails,
+    /// here on a full session table, and the requester is told rather than
+    /// left to wait out its round.
+    #[tokio::test]
+    async fn an_immediate_approval_that_cannot_continue_is_reported() {
+        let node = recording_node();
+        let (keys, peer) = approval_peer(true);
+        let from = peer.pubkey;
+        node.peers.write().add_peer(peer);
+        {
+            let mut sessions = node.sessions.write();
+            let mut full = false;
+            for i in 0..=u16::MAX {
+                let mut message = [0xEEu8; 32];
+                message[..2].copy_from_slice(&i.to_be_bytes());
+                let id = derive_session_id_salted(&message, &[1, 2], 2, &[]);
+                if let Err(e) =
+                    sessions.get_or_create_session_salted(id, message.to_vec(), 2, vec![1, 2], &[])
+                {
+                    assert!(e.to_string().contains("Too many active sessions"), "{e}");
+                    full = true;
+                    break;
+                }
+            }
+            assert!(full);
+        }
+
+        let request = request_for(&node, [0xA1; 32], 0);
+        let session_id = request.session_id;
+        node.handle_sign_request(from, request).await.unwrap();
+
+        assert!(node.sessions.read().get_session(&session_id).is_none());
+        assert_eq!(
+            codes(&errors_sent_to(&node, &keys).await, &session_id),
+            vec!["signing_failed".to_string()]
+        );
+    }
+
     /// Denies as soon as the prompt is polled.
     #[derive(Default)]
     struct DenyingHooks {
@@ -4900,6 +5710,7 @@ mod approval_tests {
             from,
             request,
             requester: 2,
+            chaincode: Zeroizing::new([0; 32]),
             generation: 1,
             verdict: Verdict::Approved,
         })
@@ -4944,6 +5755,7 @@ mod approval_tests {
                 from,
                 request: request.clone(),
                 requester: 2,
+                chaincode: Zeroizing::new([0; 32]),
                 generation,
                 verdict,
             })

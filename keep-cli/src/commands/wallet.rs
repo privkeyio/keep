@@ -229,9 +229,6 @@ pub(crate) fn sign_group_psbt(
             "no input in this PSBT spends one of this group's addresses".into(),
         ));
     }
-    if !local {
-        check_network_chaincodes(&group_pubkey, &spends)?;
-    }
     match review {
         Review::Spend { yes, .. } => {
             if network != keep_bitcoin::Network::Bitcoin {
@@ -307,6 +304,7 @@ pub(crate) fn sign_group_psbt(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let versions = keep.list_wallet_descriptor_versions(&group_pubkey)?;
         // The share lives in the node for the round; the vault is locked first
         // so its master key is not held through the network wait.
         keep.lock();
@@ -317,6 +315,7 @@ pub(crate) fn sign_group_psbt(
             out,
             path,
             share,
+            versions,
             relay,
             Duration::from_secs(timeout_secs),
             network_spends,
@@ -348,63 +347,59 @@ fn stored_group_wallet(
     Ok((wallet, network))
 }
 
-/// The group's wallet over its stored versions on `latest`'s network. Each
-/// BIP-86 version is spent on the chaincode of its own xpub. The legacy chain
-/// is spent without a stored version on it only while no stored version is on
-/// another chaincode, so groups from before per-group chaincodes keep spending
-/// it whatever their latest version is.
+/// The group's wallet over its stored versions on `latest`'s network, spending
+/// the BIP-86 outputs of every chain co-signers resolve
+/// ([`keep_bitcoin::frost_psbt::group_wallet_chaincodes`]): each BIP-86
+/// version's chaincode on any network, and the legacy chain only while no
+/// stored version is BIP-86, so groups from before per-group chaincodes keep
+/// spending it whatever their latest version is.
 fn group_frost_wallet(
     group: [u8; 32],
     latest: &WalletDescriptor,
     versions: &[WalletDescriptor],
     network: keep_bitcoin::Network,
 ) -> Result<keep_bitcoin::frost_psbt::FrostWallet> {
-    use keep_bitcoin::frost_psbt::{bip86_wallet_chaincode, FrostWallet};
+    use keep_bitcoin::frost_psbt::{bip86_wallet_chaincode, group_wallet_chaincodes, FrostWallet};
 
     let version_error = |version: u32, e: keep_bitcoin::BitcoinError| {
         KeepError::Runtime(format!("stored wallet descriptor version {version}: {e}"))
     };
-    let older: Vec<&WalletDescriptor> = versions
-        .iter()
-        .filter(|d| d.network == latest.network && d.version != latest.version)
-        .collect();
-    // The newest stored chaincode: the latest version's when it has one. Any
-    // chain a stored version is on gets added below, so starting from it adds
-    // no chain that is not stored.
-    let chaincode = std::iter::once(latest)
-        .chain(older.iter().rev().copied())
-        .find_map(|d| bip86_wallet_chaincode(&group, &d.external_descriptor, network))
-        .unwrap_or_else(|| keep_core::frost_bip32::legacy_chaincode(&group));
+    let chains = group_wallet_chaincodes(&group, versions)
+        .map_err(|e| KeepError::Runtime(format!("stored wallet descriptors: {e}")))?;
+    // A BIP-86 latest version must be on the wallet's first chain.
+    let chaincode =
+        bip86_wallet_chaincode(&group, &latest.external_descriptor, network).unwrap_or(chains[0]);
     let mut wallet = FrostWallet::new(group, chaincode, &latest.external_descriptor, network)
         .map_err(|e| version_error(latest.version, e))?;
-    for d in older {
+    for d in versions
+        .iter()
+        .filter(|d| d.network == latest.network && d.version != latest.version)
+    {
         wallet
             .add_older(&d.external_descriptor)
             .map_err(|e| version_error(d.version, e))?;
     }
-    Ok(wallet)
-}
-
-/// Co-signers derive every path under the legacy chaincode, so a spend on
-/// another chain is signed locally until the signing request carries it.
-fn check_network_chaincodes(
-    group: &[u8; 32],
-    spends: &[keep_bitcoin::frost_psbt::KeyPathSpend],
-) -> Result<()> {
-    let legacy = keep_core::frost_bip32::legacy_chaincode(group);
-    let other: Vec<String> = spends
-        .iter()
-        .filter(|s| !s.path.is_empty() && s.chaincode != legacy)
-        .map(|s| s.input.to_string())
-        .collect();
-    if other.is_empty() {
-        return Ok(());
+    let chain_error = |e: keep_bitcoin::BitcoinError| {
+        KeepError::Runtime(format!("stored wallet descriptors: {e}"))
+    };
+    for chain in chains.iter() {
+        wallet.add_chain(*chain, network).map_err(chain_error)?;
     }
-    Err(KeepError::InvalidInput(format!(
-        "input(s) {} are on a chaincode co-signers cannot sign for over the network yet; \
-         sign this PSBT with --local",
-        other.join(", ")
-    )))
+    // Each chain a version stored for another network is on keeps that
+    // network's full origins readable. A version whose network does not parse
+    // was skipped above with a warning.
+    for d in versions.iter().filter(|d| d.network != latest.network) {
+        let Ok(version_network) = keep_bitcoin::parse_network(&d.network) else {
+            continue;
+        };
+        if let Some(chain) = bip86_wallet_chaincode(&group, &d.external_descriptor, version_network)
+        {
+            wallet
+                .add_chain(chain, version_network)
+                .map_err(chain_error)?;
+        }
+    }
+    Ok(wallet)
 }
 
 pub fn cmd_wallet_list(out: &Output, path: &Path) -> Result<()> {
@@ -2905,7 +2900,7 @@ mod tests {
     }
 
     mod chains {
-        use super::super::{check_network_chaincodes, group_frost_wallet};
+        use super::super::group_frost_wallet;
         use keep_bitcoin::bitcoin::bip32::{DerivationPath, Fingerprint};
         use keep_bitcoin::bitcoin::hashes::Hash;
         use keep_bitcoin::bitcoin::{
@@ -2951,6 +2946,25 @@ mod tests {
             stored(v, export.descriptor)
         }
 
+        /// A BIP-86 version on `chaincode` stored for signet.
+        fn on_signet(v: u32, chaincode: &[u8; 32]) -> WalletDescriptor {
+            on_network(v, chaincode, Network::Signet, "signet")
+        }
+
+        /// A BIP-86 version on `chaincode` stored for `network`, named `name`.
+        fn on_network(
+            v: u32,
+            chaincode: &[u8; 32],
+            network: Network,
+            name: &str,
+        ) -> WalletDescriptor {
+            let export =
+                DescriptorExport::from_frost_wallet(&group(), chaincode, None, network).unwrap();
+            let mut d = stored(v, export.descriptor);
+            d.network = name.into();
+            d
+        }
+
         fn recovery(v: u32) -> WalletDescriptor {
             stored(
                 v,
@@ -2972,8 +2986,8 @@ mod tests {
         }
 
         /// A PSBT with one input at `/0/3` on each of `chaincodes`, each named
-        /// by a bare origin.
-        fn psbt(chaincodes: &[[u8; 32]]) -> Psbt {
+        /// by the origin path `origin`.
+        fn psbt_named(chaincodes: &[[u8; 32]], origin: &str) -> Psbt {
             let g = group();
             let fp = Fingerprint::from_str(&DescriptorExport::pubkey_fingerprint(&g)).unwrap();
             let tx = Transaction {
@@ -3002,7 +3016,7 @@ mod tests {
                 });
                 input.tap_key_origins.insert(
                     xonly,
-                    (vec![], (fp, DerivationPath::from_str("0/3").unwrap())),
+                    (vec![], (fp, DerivationPath::from_str(origin).unwrap())),
                 );
             }
             psbt
@@ -3011,6 +3025,11 @@ mod tests {
         /// Which of an input on the legacy chain and one on [`OTHER`] the
         /// wallet built from `versions` (the last is the latest) signs.
         fn signable(versions: &[WalletDescriptor]) -> Vec<usize> {
+            signable_named(versions, "0/3")
+        }
+
+        /// [`signable`], each input named by the origin path `origin`.
+        fn signable_named(versions: &[WalletDescriptor], origin: &str) -> Vec<usize> {
             let wallet = group_frost_wallet(
                 group(),
                 versions.last().unwrap(),
@@ -3019,9 +3038,58 @@ mod tests {
             )
             .unwrap();
             let (analysis, _) = wallet
-                .analyze(&psbt(&[legacy_chaincode(&group()), OTHER]))
+                .analyze(&psbt_named(&[legacy_chaincode(&group()), OTHER], origin))
                 .unwrap();
             analysis.signable_inputs
+        }
+
+        /// An input on a chain an older mainnet version is on is signed when
+        /// named by that version's full origin, as by a bare one, while the
+        /// latest version is on a test network. A full mainnet origin does not
+        /// name an output on a chain only a test-network version is on.
+        #[test]
+        fn a_full_origin_from_an_older_network_is_read_for_its_chain() {
+            let legacy = legacy_chaincode(&group());
+            let versions = [
+                on_network(1, &legacy, Network::Bitcoin, "bitcoin"),
+                recovery(2),
+            ];
+            assert_eq!(signable(&versions), vec![0]);
+            assert_eq!(signable_named(&versions, "86'/0'/0'/0/3"), vec![0]);
+            assert_eq!(signable_named(&versions, "86'/1'/0'/0/3"), vec![0]);
+
+            let versions = [
+                on_network(1, &legacy, Network::Bitcoin, "bitcoin"),
+                bip86(2, &OTHER),
+            ];
+            assert_eq!(signable(&versions), vec![0, 1]);
+            assert_eq!(signable_named(&versions, "86'/0'/0'/0/3"), vec![0]);
+
+            assert_eq!(
+                signable_named(&[bip86(1, &legacy), recovery(2)], "86'/0'/0'/0/3"),
+                Vec::<usize>::new()
+            );
+        }
+
+        /// A version whose network does not parse is skipped and the chains of
+        /// the rest stay signable. When it leaves no BIP-86 version, the
+        /// chains are unavailable rather than the legacy one.
+        #[test]
+        fn a_version_on_an_unknown_network_is_skipped() {
+            let legacy = legacy_chaincode(&group());
+            let mut unknown = bip86(1, &OTHER);
+            unknown.network = "nowhere".into();
+            assert_eq!(signable(&[unknown.clone(), bip86(2, &legacy)]), vec![0]);
+            let e = group_frost_wallet(
+                group(),
+                &recovery(2),
+                &[unknown, recovery(2)],
+                Network::Regtest,
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(e.contains("unavailable"), "{e}");
         }
 
         #[test]
@@ -3051,37 +3119,32 @@ mod tests {
             );
         }
 
+        /// Co-signers resolve a request's chain from the chains their stored
+        /// versions give, so the wallet signs on exactly those chains: one it
+        /// signs on that they do not know could not be signed over the network.
         #[test]
-        fn a_spend_off_the_legacy_chain_is_refused_over_the_network() {
-            let versions = [bip86(1, &legacy_chaincode(&group())), bip86(2, &OTHER)];
-            let wallet =
-                group_frost_wallet(group(), &versions[1], &versions, Network::Regtest).unwrap();
+        fn the_wallet_signs_on_the_chains_co_signers_resolve() {
             let legacy = legacy_chaincode(&group());
-            let (_, spends) = wallet.analyze(&psbt(&[legacy, OTHER])).unwrap();
-            let err = check_network_chaincodes(&group(), &spends).unwrap_err();
-            assert!(err.to_string().contains("input(s) 1 "), "{err}");
-            assert!(err.to_string().contains("--local"), "{err}");
-            let (_, spends) = wallet.analyze(&psbt(&[legacy, legacy])).unwrap();
-            check_network_chaincodes(&group(), &spends).unwrap();
-
-            // A recovery tree's key-path spend derives nothing, so it is not refused.
-            let versions = [bip86(1, &OTHER), recovery(2)];
-            let wallet =
-                group_frost_wallet(group(), &versions[1], &versions, Network::Regtest).unwrap();
-            let mut p = psbt(&[]);
-            p.unsigned_tx.input.push(TxIn::default());
-            p.inputs.push(Default::default());
-            p.inputs[0].witness_utxo = Some(TxOut {
-                value: Amount::from_sat(10_000),
-                script_pubkey: keep_bitcoin::descriptor_script_pubkey(
-                    &versions[1].external_descriptor,
-                )
-                .unwrap(),
-            });
-            let (_, spends) = wallet.analyze(&p).unwrap();
-            assert_eq!(spends.len(), 1);
-            assert_eq!(spends[0].chaincode, OTHER);
-            check_network_chaincodes(&group(), &spends).unwrap();
+            for versions in [
+                vec![recovery(1)],
+                vec![bip86(1, &legacy), recovery(2)],
+                vec![bip86(1, &OTHER), recovery(2)],
+                vec![bip86(1, &OTHER)],
+                vec![bip86(1, &legacy), bip86(2, &OTHER)],
+                vec![bip86(1, &OTHER), bip86(2, &legacy), recovery(3)],
+                vec![bip86(1, &legacy), on_signet(2, &OTHER), recovery(3)],
+                vec![on_signet(1, &OTHER), recovery(2)],
+            ] {
+                let resolved =
+                    keep_bitcoin::frost_psbt::group_wallet_chaincodes(&group(), &versions).unwrap();
+                let expected: Vec<usize> = [legacy, OTHER]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| resolved.contains(c))
+                    .map(|(i, _)| i)
+                    .collect();
+                assert_eq!(signable(&versions), expected, "{resolved:?}");
+            }
         }
     }
 }

@@ -562,6 +562,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut node = None;
     let mut active_identifier = None;
+    let live_vault: Arc<std::sync::OnceLock<Arc<Mutex<Keep>>>> = Arc::default();
     let (learned_tx, mut learned_rx) = tokio::sync::mpsc::unbounded_channel();
     let learned_group = resolved_group
         .as_ref()
@@ -605,6 +606,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 pin_store,
                                 key_spend,
                                 key_spend_window,
+                                wallet_descriptors: wallet_descriptor_source(
+                                    keep.list_all_wallet_descriptor_versions().ok(),
+                                    live_vault.clone(),
+                                ),
                             },
                             events.clone(),
                             approvals.clone(),
@@ -680,6 +685,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         BunkerInfo::setup()
     };
     let keep = Arc::new(Mutex::new(keep));
+    let _ = live_vault.set(keep.clone());
     if let Some(group_pubkey) = learned_group {
         let keep = keep.clone();
         tokio::spawn(async move {
@@ -795,6 +801,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// The co-signer's source for `group`'s stored wallet versions. Once `live`
+/// holds the vault it reads the vault, so a version replicated in later is
+/// known. Before that, and whenever the vault is held by another task or
+/// cannot be read, it answers with the versions it last read, starting from
+/// `snapshot`, read before the node started. Only with neither is the store
+/// reported unavailable.
+fn wallet_descriptor_source(
+    snapshot: Option<Vec<keep_core::wallet::WalletDescriptor>>,
+    live: Arc<std::sync::OnceLock<Arc<Mutex<Keep>>>>,
+) -> keep_frost_net::WalletDescriptorSource {
+    let last_read = StdMutex::new(snapshot);
+    Arc::new(move |group: &[u8; 32]| {
+        let read = live.get().and_then(|keep| {
+            keep.try_lock()
+                .ok()?
+                .list_all_wallet_descriptor_versions()
+                .ok()
+        });
+        let mut last_read = last_read.lock().unwrap_or_else(|p| p.into_inner());
+        if read.is_some() {
+            *last_read = read;
+        }
+        last_read
+            .as_ref()
+            .map(|versions| {
+                versions
+                    .iter()
+                    .filter(|d| &d.group_pubkey == group)
+                    .cloned()
+                    .collect()
+            })
+            .ok_or(keep_frost_net::DescriptorLookupUnavailable)
+    })
 }
 
 /// The relays whose pins the admin API may read or change. A single-key
@@ -1373,6 +1414,56 @@ mod tests {
         let mut keep = Keep::create(&dir.join("vault"), "password").unwrap();
         keep.unlock("password").unwrap();
         keep
+    }
+
+    /// The co-signer answers from the startup snapshot until the vault is
+    /// shared, then from the vault itself, so a version stored later is known.
+    /// A vault another task holds answers with the versions last read, the
+    /// snapshot when none was read yet, so a cold node is not refused.
+    #[tokio::test]
+    async fn the_wallet_descriptor_source_follows_the_vault() {
+        let dir = tempdir().unwrap();
+        let keep = unlocked_keep(dir.path());
+        let group = [2u8; 32];
+        let first = keep_frost_net::test_support::bip86_wallet_version(&group, &[7u8; 32], 1);
+        let second = keep_frost_net::test_support::bip86_wallet_version(&group, &[8u8; 32], 2);
+        keep.store_wallet_descriptor(&first).unwrap();
+        let snapshot = keep.list_all_wallet_descriptor_versions().ok();
+        let externals = |v: Vec<keep_core::wallet::WalletDescriptor>| -> Vec<String> {
+            v.into_iter().map(|d| d.external_descriptor).collect()
+        };
+        assert!(wallet_descriptor_source(None, Arc::default())(&group).is_err());
+
+        let live = Arc::default();
+        let source = wallet_descriptor_source(snapshot, Arc::clone(&live));
+        assert_eq!(
+            externals(source(&group).unwrap()),
+            vec![first.external_descriptor.clone()]
+        );
+        assert!(source(&[3u8; 32]).unwrap().is_empty());
+
+        let keep = Arc::new(Mutex::new(keep));
+        live.set(keep.clone()).ok().unwrap();
+        let held = keep.lock().await;
+        assert_eq!(
+            externals(source(&group).unwrap()),
+            vec![first.external_descriptor.clone()],
+            "a cold source answers a held vault from the snapshot"
+        );
+        held.store_wallet_descriptor(&second).unwrap();
+        drop(held);
+        let both = vec![
+            first.external_descriptor.clone(),
+            second.external_descriptor.clone(),
+        ];
+        assert_eq!(externals(source(&group).unwrap()), both);
+        let held = keep.lock().await;
+        assert_eq!(
+            externals(source(&group).unwrap()),
+            both,
+            "a held vault answers with the versions last read"
+        );
+        drop(held);
     }
 
     #[test]

@@ -652,6 +652,11 @@ static GOVERNANCE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const CERT_PINS_STORAGE_KEY: &str = "__keep_cert_pins_v1";
 const DESCRIPTOR_INDEX_KEY: &str = "__keep_descriptor_index_v1";
 const DESCRIPTOR_KEY_PREFIX: &str = "__keep_descriptor_";
+/// Per group, the descriptor versions a later version replaced, so the wallet
+/// chains they are on stay known after the group moves on.
+const DESCRIPTOR_HISTORY_KEY_PREFIX: &str = "__keep_descriptor_history_v1_";
+/// The groups that have a descriptor history record.
+const DESCRIPTOR_HISTORY_INDEX_KEY: &str = "__keep_descriptor_history_index_v1";
 const HEALTH_STATUS_INDEX_KEY: &str = "__keep_health_index_v1";
 const HEALTH_STATUS_KEY_PREFIX: &str = "__keep_health_";
 const RELAY_CONFIG_KEY_PREFIX: &str = "__keep_relay_config_";
@@ -1443,11 +1448,52 @@ fn blocking_relay_config(
     })
 }
 
+/// The node's source for a group's stored wallet versions, read from `storage`
+/// on each request: every version this device stored, the ones a later
+/// version replaced and the latest, so the node knows each of their chains.
+/// A record that cannot be read reports the store as unavailable, which leaves
+/// the node on the chains it last read.
+fn wallet_descriptor_source(
+    storage: Arc<dyn SecureStorage>,
+) -> keep_frost_net::WalletDescriptorSource {
+    Arc::new(move |group: &[u8; 32]| {
+        let versions = persistence::load_descriptor_versions(&storage, &hex::encode(group))
+            .map_err(|e| {
+                tracing::warn!("Cannot read the stored wallet versions: {e}");
+                keep_frost_net::DescriptorLookupUnavailable
+            })?;
+        Ok(versions
+            .into_iter()
+            .map(|d| keep_core::wallet::WalletDescriptor {
+                group_pubkey: *group,
+                external_descriptor: d.external_descriptor,
+                internal_descriptor: d.internal_descriptor,
+                network: d.network,
+                created_at: d.created_at,
+                device_registrations: Vec::new(),
+                policy_hash: [0; 32],
+                version: d.version,
+                previous_descriptor_hash: None,
+                policy: None,
+            })
+            .collect())
+    })
+}
+
+/// Every stored version of each group's descriptor, oldest first within a
+/// group, as a core vault backs up its versions, so a restore here or on a
+/// vault keeps the chains of replaced versions. An app that keeps only the
+/// latest restores them in order and ends on the latest. A group whose
+/// replaced versions cannot be read is backed up with its latest alone and
+/// reported unreadable.
 fn descriptors_for_backup(
     storage: &Arc<dyn SecureStorage>,
     held: Vec<String>,
 ) -> (persistence::DescriptorLoad, bool) {
-    match persistence::load_descriptors(storage) {
+    // The writers' lock, so each group's latest and its replaced versions are
+    // read as one snapshot that no save lands between.
+    let _index_lock = persistence::descriptor_index_lock();
+    let (latest, index_unreadable) = match persistence::load_descriptors(storage) {
         Ok(load) => (load, false),
         Err(e) => {
             tracing::warn!(
@@ -1462,7 +1508,35 @@ fn descriptors_for_backup(
                 true,
             )
         }
+    };
+    let mut load = persistence::DescriptorLoad {
+        loaded: Vec::with_capacity(latest.loaded.len()),
+        unreadable: latest.unreadable,
+    };
+    for d in latest.loaded {
+        match persistence::load_descriptor_versions(storage, &d.group_pubkey) {
+            Ok(mut versions) => {
+                if !versions.iter().any(|v| {
+                    v.version == d.version
+                        && v.external_descriptor == d.external_descriptor
+                        && v.internal_descriptor == d.internal_descriptor
+                }) {
+                    versions.push(d);
+                    versions.sort_by_key(|v| v.version);
+                }
+                load.loaded.extend(versions)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    group = %d.group_pubkey,
+                    "Cannot read the replaced descriptor versions, backing up the latest only: {e}"
+                );
+                load.unreadable.push(d.group_pubkey.clone());
+                load.loaded.push(d);
+            }
+        }
     }
+    (load, index_unreadable)
 }
 
 #[uniffi::export]
@@ -7430,7 +7504,9 @@ impl KeepMobile {
             // Enforce the SPKI pin on the sockets that carry share and signing
             // traffic, not just on the pre-flight probe above.
             let pinning = self.live_pinning()?;
-            let node = KfpNode::new_pinned(share, verified_relays, proxy, pinning).await?;
+            let node = KfpNode::new_pinned(share, verified_relays, proxy, pinning)
+                .await?
+                .with_wallet_descriptor_source(wallet_descriptor_source(self.storage.clone()));
 
             let node = if let Some(path) = self
                 .session_store_path
@@ -9554,6 +9630,375 @@ mod import_teardown_tests {
             )
             .unwrap();
         assert!(mobile.backup_descriptor_gaps().index_unreadable);
+    }
+
+    fn stored_version(group: &[u8; 32], external: String, version: u32) -> WalletDescriptorInfo {
+        WalletDescriptorInfo {
+            group_pubkey: hex::encode(group),
+            external_descriptor: external,
+            internal_descriptor: String::new(),
+            network: "regtest".into(),
+            created_at: 0,
+            device_registrations: vec![],
+            policy_hash_hex: None,
+            version,
+            previous_descriptor_hash_hex: None,
+            policy_json: None,
+        }
+    }
+
+    fn bip86_on(group: &[u8; 32], chaincode: &[u8; 32], version: u32) -> WalletDescriptorInfo {
+        stored_version(
+            group,
+            keep_frost_net::test_support::bip86_wallet_version(group, chaincode, version)
+                .external_descriptor,
+            version,
+        )
+    }
+
+    fn known_chains(storage: &Arc<dyn SecureStorage>, group: &[u8; 32]) -> Vec<[u8; 32]> {
+        let versions = wallet_descriptor_source(Arc::clone(storage))(group).unwrap();
+        keep_bitcoin::frost_psbt::group_wallet_chaincodes(group, &versions)
+            .unwrap()
+            .to_vec()
+    }
+
+    // A co-signer resolves a request's wallet chain from every version this
+    // device stored, so a group that moved from chain A to chain B still signs
+    // on A, here and after a restart, while the latest-version surfaces keep
+    // showing B alone. An unreadable record reports the store unavailable
+    // rather than as no version.
+    #[test]
+    fn the_wallet_descriptor_source_keeps_every_stored_version() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let group = [0x02u8; 32];
+        let (a, b) = ([7u8; 32], [8u8; 32]);
+        {
+            let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+            let source = wallet_descriptor_source(Arc::clone(&mobile.storage));
+            assert!(source(&group).unwrap().is_empty());
+            persistence::persist_descriptor(&storage, &bip86_on(&group, &a, 1)).unwrap();
+            persistence::persist_descriptor(&storage, &bip86_on(&group, &b, 2)).unwrap();
+            assert_eq!(known_chains(&mobile.storage, &group), vec![a, b]);
+        }
+
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        assert_eq!(known_chains(&mobile.storage, &group), vec![a, b]);
+        let listed = mobile.wallet_descriptor_list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].version, 2);
+        assert_eq!(
+            persistence::load_descriptor(&storage, &hex::encode(group))
+                .unwrap()
+                .version,
+            2
+        );
+
+        // A same-version save (a device registration) updates the latest, and
+        // an older version written later joins the history without replacing it.
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &b, 2)).unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &a, 1)).unwrap();
+        let versions = wallet_descriptor_source(Arc::clone(&storage))(&group).unwrap();
+        assert_eq!(
+            versions.iter().map(|v| v.version).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(mobile.wallet_descriptor_list()[0].version, 2);
+        assert!(
+            wallet_descriptor_source(Arc::clone(&storage))(&[0x03u8; 32])
+                .unwrap()
+                .is_empty()
+        );
+
+        storage
+            .store_share_by_key(
+                format!("{DESCRIPTOR_HISTORY_KEY_PREFIX}{}", hex::encode(group)),
+                b"not json".to_vec(),
+                persistence::storage_metadata("descriptor_history"),
+            )
+            .unwrap();
+        assert_eq!(
+            wallet_descriptor_source(Arc::clone(&storage))(&group).unwrap_err(),
+            keep_frost_net::DescriptorLookupUnavailable
+        );
+
+        mobile.wallet_descriptor_delete(hex::encode(group)).unwrap();
+        assert!(wallet_descriptor_source(Arc::clone(&storage))(&group)
+            .unwrap()
+            .is_empty());
+    }
+
+    // A backup carries every stored version of a group's descriptor, the way a
+    // core vault backs up its versions, so a restore keeps the chain of each
+    // with the latest still the latest, whatever order the backup lists them.
+    #[test]
+    fn a_backup_keeps_every_descriptor_version() {
+        let pass = "a-sufficiently-long-passphrase";
+        let group = [0x02u8; 32];
+        let (a, b) = ([7u8; 32], [8u8; 32]);
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &a, 1)).unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &b, 2)).unwrap();
+        assert!(mobile.backup_descriptor_gaps().unreadable_groups.is_empty());
+        let bytes = mobile.create_backup(pass.into()).unwrap();
+
+        let decrypted = decrypt_backup_data(&bytes, pass).unwrap();
+        assert_eq!(
+            decrypted
+                .wallet_descriptors
+                .iter()
+                .map(|d| (d.group_pubkey, d.version))
+                .collect::<Vec<_>>(),
+            vec![(group, 1), (group, 2)]
+        );
+
+        let restored: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let fresh = KeepMobile::new(Arc::clone(&restored)).unwrap();
+        fresh.restore_backup(bytes, pass.into()).unwrap();
+        assert_eq!(known_chains(&restored, &group), vec![a, b]);
+        let listed = fresh.wallet_descriptor_list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].version, 2);
+
+        // A backup that lists the latest first, as a vault may, ends the same.
+        let mut reversed = decrypted.wallet_descriptors.clone();
+        reversed.reverse();
+        let bytes = keep_core::backup::create_backup_from_data(
+            vec![],
+            vec![],
+            reversed,
+            vec![],
+            vec![],
+            keep_core::backup::BackupConfig {
+                kill_switch: false,
+                proxy: None,
+            },
+            vec![],
+            pass,
+        )
+        .unwrap();
+        let restored: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let fresh = KeepMobile::new(Arc::clone(&restored)).unwrap();
+        fresh.restore_backup(bytes, pass.into()).unwrap();
+        assert_eq!(known_chains(&restored, &group), vec![a, b]);
+        assert_eq!(fresh.wallet_descriptor_list()[0].version, 2);
+    }
+
+    // A group whose replaced versions cannot be read is backed up with its
+    // latest alone, and the gap is reported before the backup is offered.
+    #[test]
+    fn a_backup_with_an_unreadable_history_carries_the_latest_and_reports_it() {
+        let pass = "a-sufficiently-long-passphrase";
+        let group = [0x02u8; 32];
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &[7u8; 32], 1)).unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &[8u8; 32], 2)).unwrap();
+        storage
+            .store_share_by_key(
+                format!("{DESCRIPTOR_HISTORY_KEY_PREFIX}{}", hex::encode(group)),
+                b"not json".to_vec(),
+                persistence::storage_metadata("descriptor_history"),
+            )
+            .unwrap();
+        assert_eq!(
+            mobile.backup_descriptor_gaps().unreadable_groups,
+            vec![hex::encode(group)]
+        );
+        let bytes = mobile.create_backup(pass.into()).unwrap();
+        let decrypted = decrypt_backup_data(&bytes, pass).unwrap();
+        assert_eq!(
+            decrypted
+                .wallet_descriptors
+                .iter()
+                .map(|d| (d.group_pubkey, d.version))
+                .collect::<Vec<_>>(),
+            vec![(group, 2)]
+        );
+    }
+
+    /// Runs `during` once, right after the first read of `key`.
+    struct HookedStorage {
+        inner: Arc<MemStorage>,
+        key: String,
+        during: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl SecureStorage for HookedStorage {
+        crate::storage::quarantine_unsupported!();
+        fn store_share(&self, d: Vec<u8>, m: ShareMetadataInfo) -> Result<(), KeepMobileError> {
+            self.inner.store_share(d, m)
+        }
+        fn load_share(&self) -> Result<Vec<u8>, KeepMobileError> {
+            self.inner.load_share()
+        }
+        fn has_share(&self) -> bool {
+            self.inner.has_share()
+        }
+        fn get_share_metadata(&self) -> Option<ShareMetadataInfo> {
+            self.inner.get_share_metadata()
+        }
+        fn delete_share(&self) -> Result<(), KeepMobileError> {
+            self.inner.delete_share()
+        }
+        fn store_share_by_key(
+            &self,
+            k: String,
+            d: Vec<u8>,
+            m: ShareMetadataInfo,
+        ) -> Result<(), KeepMobileError> {
+            self.inner.store_share_by_key(k, d, m)
+        }
+        fn load_share_by_key(&self, k: String) -> Result<Vec<u8>, KeepMobileError> {
+            let hooked = k == self.key;
+            let read = self.inner.load_share_by_key(k);
+            if hooked {
+                if let Some(during) = self.during.lock().unwrap().take() {
+                    during();
+                }
+            }
+            read
+        }
+        fn list_all_shares(&self) -> Vec<ShareMetadataInfo> {
+            self.inner.list_all_shares()
+        }
+        fn read_share_registry(&self) -> crate::storage::ShareRegistryRead {
+            self.inner.read_share_registry()
+        }
+        fn delete_share_by_key(&self, k: String) -> Result<(), KeepMobileError> {
+            self.inner.delete_share_by_key(k)
+        }
+        fn get_active_share_key(&self) -> Option<String> {
+            self.inner.get_active_share_key()
+        }
+        fn read_active_share_key(&self) -> crate::signing_policy::StorageRead {
+            self.inner.read_active_share_key()
+        }
+        fn set_active_share_key(&self, k: Option<String>) -> Result<(), KeepMobileError> {
+            self.inner.set_active_share_key(k)
+        }
+    }
+
+    fn backed_up_versions(storage: &Arc<dyn SecureStorage>) -> Vec<u32> {
+        descriptors_for_backup(storage, Vec::new())
+            .0
+            .loaded
+            .iter()
+            .map(|d| d.version)
+            .collect()
+    }
+
+    // A save that starts while a backup reads a group waits for the backup, so
+    // the backup carries the versions it found and the next one the saved one
+    // too. A latest that moved on between the backup's reads anyway, written
+    // past the lock, still leaves every version it found in the backup.
+    #[test]
+    fn a_save_during_a_backup_neither_splits_nor_drops_its_versions() {
+        let group = [0x02u8; 32];
+        let latest_key = format!("{DESCRIPTOR_KEY_PREFIX}{}", hex::encode(group));
+        let hooked = |during: Box<dyn FnOnce(Arc<MemStorage>) + Send>| {
+            let inner = Arc::new(MemStorage::default());
+            let shared: Arc<dyn SecureStorage> = inner.clone();
+            persistence::persist_descriptor(&shared, &bip86_on(&group, &[7u8; 32], 1)).unwrap();
+            persistence::persist_descriptor(&shared, &bip86_on(&group, &[8u8; 32], 2)).unwrap();
+            let writer = Arc::clone(&inner);
+            let storage: Arc<dyn SecureStorage> = Arc::new(HookedStorage {
+                inner,
+                key: latest_key.clone(),
+                during: StdMutex::new(Some(Box::new(move || during(writer)))),
+            });
+            storage
+        };
+
+        let (saved_tx, saved_rx) = std::sync::mpsc::channel();
+        let storage = hooked(Box::new(move |inner| {
+            let save = std::thread::spawn(move || {
+                let inner: Arc<dyn SecureStorage> = inner;
+                persistence::persist_descriptor(&inner, &bip86_on(&group, &[9u8; 32], 3)).unwrap();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            saved_tx.send(save).unwrap();
+        }));
+        assert_eq!(backed_up_versions(&storage), vec![1, 2]);
+        saved_rx.recv().unwrap().join().unwrap();
+        assert_eq!(backed_up_versions(&storage), vec![1, 2, 3]);
+
+        let elsewhere: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        for v in 1..=3 {
+            persistence::persist_descriptor(&elsewhere, &bip86_on(&group, &[6 + v as u8; 32], v))
+                .unwrap();
+        }
+        let moved_on: Vec<(String, Vec<u8>)> =
+            [DESCRIPTOR_KEY_PREFIX, DESCRIPTOR_HISTORY_KEY_PREFIX]
+                .into_iter()
+                .map(|prefix| {
+                    let key = format!("{prefix}{}", hex::encode(group));
+                    let data = elsewhere.load_share_by_key(key.clone()).unwrap();
+                    (key, data)
+                })
+                .collect();
+        let storage = hooked(Box::new(move |inner| {
+            for (key, data) in moved_on {
+                inner
+                    .store_share_by_key(key, data, persistence::storage_metadata("descriptor"))
+                    .unwrap();
+            }
+        }));
+        assert_eq!(backed_up_versions(&storage), vec![1, 2, 3]);
+    }
+
+    // An unreadable index of the groups with history does not cost a group its
+    // replaced versions: the co-signer source still knows both chains, the
+    // backup still carries both versions with no gap, and the group deletes.
+    #[test]
+    fn an_unreadable_history_index_keeps_the_source_and_backup_whole() {
+        let pass = "a-sufficiently-long-passphrase";
+        let group = [0x02u8; 32];
+        let (a, b) = ([7u8; 32], [8u8; 32]);
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &a, 1)).unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &b, 2)).unwrap();
+        storage
+            .store_share_by_key(
+                DESCRIPTOR_HISTORY_INDEX_KEY.into(),
+                b"not json".to_vec(),
+                persistence::storage_metadata("descriptor_history_index"),
+            )
+            .unwrap();
+        assert_eq!(known_chains(&storage, &group), vec![a, b]);
+        assert!(mobile.backup_descriptor_gaps().unreadable_groups.is_empty());
+        let bytes = mobile.create_backup(pass.into()).unwrap();
+        assert_eq!(
+            decrypt_backup_data(&bytes, pass)
+                .unwrap()
+                .wallet_descriptors
+                .iter()
+                .map(|d| d.version)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        mobile.wallet_descriptor_delete(hex::encode(group)).unwrap();
+        assert!(wallet_descriptor_source(Arc::clone(&storage))(&group)
+            .unwrap()
+            .is_empty());
+    }
+
+    // A recovery-tree version stored over a BIP-86 version on chain X leaves X
+    // the group's only BIP-86 chain: it stays known, and the legacy chain is
+    // not, as for a co-signer that keeps every version.
+    #[test]
+    fn a_recovery_tree_over_a_bip86_version_keeps_its_chain() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let group = [0x02u8; 32];
+        let x = [9u8; 32];
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &x, 1)).unwrap();
+        let recovery = format!("tr({},pk({}))", hex::encode(group), hex::encode([3u8; 32]));
+        persistence::persist_descriptor(&storage, &stored_version(&group, recovery, 2)).unwrap();
+        let chains = known_chains(&storage, &group);
+        assert_eq!(chains, vec![x]);
+        assert!(!chains.contains(&keep_core::frost_bip32::legacy_chaincode(&group)));
     }
 
     // The list surface must not hand foreign code a raw registration token,
@@ -12018,6 +12463,7 @@ mod sign_request_mapping_tests {
             structured_payload: None,
             derivation_path: vec![],
             taproot_tweak: None,
+            wallet_chain: None,
         }
     }
 
@@ -12575,6 +13021,7 @@ mod cosign_prompt_e2e_tests {
             pair.requester.request_key_path_spend(
                 sighash.to_vec(),
                 payload,
+                &keep_core::frost_bip32::legacy_chaincode(&pair.group_pubkey),
                 vec![],
                 Default::default(),
             ),
@@ -13105,6 +13552,7 @@ mod baseline_presign_policy_tests {
             structured_payload: None,
             derivation_path: Vec::new(),
             taproot_tweak: None,
+            wallet_chain: None,
         }
     }
 
