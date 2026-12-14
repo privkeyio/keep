@@ -934,7 +934,7 @@ pub(crate) enum WalletCommands {
         yes: bool,
     },
     /// Sign a message for one of the group's addresses with a BIP-322 simple
-    /// signature, which Bitcoin Knots and Core `verifymessage` check, using
+    /// signature, which Bitcoin Knots `verifymessage` checks, using
     /// threshold shares held in this vault. It is printed as base64 with no
     /// variant prefix.
     SignMessage {

@@ -91,7 +91,7 @@ pub fn to_sign(message_challenge: &ScriptBuf, message: &[u8]) -> Result<Psbt> {
 
 /// The simple signature of a `to_sign` PSBT whose input has its key-path
 /// signature: the witness stack, consensus-encoded and base64-encoded, with no
-/// variant prefix, which is what Bitcoin Knots and Core `verifymessage` read.
+/// variant prefix, which is what Bitcoin Knots `verifymessage` reads.
 pub fn simple_signature(psbt: &Psbt) -> Result<String> {
     let signature = psbt
         .inputs
