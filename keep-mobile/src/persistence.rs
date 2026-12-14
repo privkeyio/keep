@@ -1959,10 +1959,10 @@ mod descriptor_index_tests {
         unwritable: Mutex<HashSet<String>>,
         /// Every key deleted, in order.
         deleted: Mutex<Vec<String>>,
-        /// After the next read of this key, every record is
+        /// After the next read of any of these keys, every record is
         /// replaced with these, as a concurrent writer landing right after
         /// that read would leave them.
-        after_read: Mutex<Option<(String, Records)>>,
+        after_read: Mutex<Option<(Vec<String>, Records)>>,
     }
 
     impl FaultyStorage {
@@ -2043,7 +2043,10 @@ mod descriptor_index_tests {
                 .cloned()
                 .ok_or(KeepMobileError::StorageNotFound);
             let mut after_read = self.after_read.lock().unwrap();
-            if after_read.as_ref().is_some_and(|(k, _)| *k == key) {
+            if after_read
+                .as_ref()
+                .is_some_and(|(keys, _)| keys.contains(&key))
+            {
                 let (_, records) = after_read.take().unwrap();
                 *self.records.lock().unwrap() = records;
             }
@@ -2499,7 +2502,9 @@ mod descriptor_index_tests {
 
     // A save that lands between the reader's two reads cannot hide the version
     // it replaces: the latest read first still holds it, or the history read
-    // second already does.
+    // second already does. The save lands after whichever of the two records
+    // is read first, so a reader that read the history first sees it absent
+    // and the latest already replaced.
     #[test]
     fn a_save_between_the_two_reads_keeps_every_version() {
         let (_, writer) = empty_storage();
@@ -2507,7 +2512,10 @@ mod descriptor_index_tests {
         let (faulty, storage) = empty_storage();
         *faulty.records.lock().unwrap() = writer_records(&writer);
         persist_descriptor(&writer, &version(AA, 2, "b")).unwrap();
-        *faulty.after_read.lock().unwrap() = Some((descriptor_key(AA), writer_records(&writer)));
+        *faulty.after_read.lock().unwrap() = Some((
+            vec![descriptor_key(AA), descriptor_history_key(AA)],
+            writer_records(&writer),
+        ));
         assert_eq!(
             versions_of(&storage, AA),
             vec![(1, "tr(xpub-a/0/*)".into())]

@@ -171,14 +171,16 @@ pub const MAX_FAILOVER_ATTEMPTS: usize = 3;
 /// pongs, so the all-online path is bounded by one round-trip, not this value.
 const LIVENESS_PING_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The total time a request spends in rounds a co-signer refused because it
-/// does not know the wallet chain, while those rounds use up no failover
-/// attempt. An honest refusal answers the request at once, as a pong answers a
-/// ping, so it gets the liveness ping's bound. A refusal that arrives after
+/// The total time a request waits on the network, after this node's own
+/// `pre_sign`, in rounds a co-signer refused because it does not know the
+/// wallet chain, while those rounds use up no failover attempt. A human
+/// approving `pre_sign` is not charged here. An honest refusal answers the
+/// request at once, as a pong answers a ping, so it gets the liveness ping's
+/// bound. A refusal that arrives after
 /// this is spent counts as a failover attempt.
 const CHAIN_DISCOVERY_BUDGET: Duration = LIVENESS_PING_TIMEOUT;
 
-/// Whether a wallet-chain refusal round that took `this_round` uses up no
+/// Whether a wallet-chain refusal that took `this_round` to arrive uses up no
 /// failover attempt, with `refusals_left` such rounds left in the count budget
 /// and `spent` already taken by earlier ones.
 fn chain_refusal_is_free(refusals_left: usize, spent: Duration, this_round: Duration) -> bool {
@@ -202,11 +204,13 @@ pub const MAX_SIGNING_REQUEST_DURATION: Duration = Duration::from_secs(
 /// Error from a single signing round. `attempted` lists the non-self peers that
 /// failed to respond in this round, so a timed-out round can exclude them and
 /// fail over to other live co-signers. `chain_unavailable` is set when the one
-/// peer excluded refused only because it does not know the wallet chain.
+/// peer excluded refused only because it does not know the wallet chain, to how
+/// long the round waited on the network for that refusal, from after this
+/// node's own `pre_sign`.
 struct SigningRoundError {
     error: FrostNetError,
     attempted: Vec<u16>,
-    chain_unavailable: bool,
+    chain_unavailable: Option<Duration>,
 }
 
 impl SigningRoundError {
@@ -214,7 +218,7 @@ impl SigningRoundError {
         Self {
             error,
             attempted: Vec::new(),
-            chain_unavailable: false,
+            chain_unavailable: None,
         }
     }
 }
@@ -2628,7 +2632,6 @@ impl KfpNode {
         let mut round = 0;
         while attempt < MAX_FAILOVER_ATTEMPTS {
             let last = attempt + 1 == MAX_FAILOVER_ATTEMPTS;
-            let started = tokio::time::Instant::now();
             let result = self
                 .signing_round(
                     message.clone(),
@@ -2644,22 +2647,16 @@ impl KfpNode {
                 )
                 .await;
             round += 1;
-            let elapsed = started.elapsed();
 
             match result {
                 Ok(sig) => return Ok(sig),
                 Err(SigningRoundError {
                     error: FrostNetError::Timeout(reason),
                     attempted,
-                    chain_unavailable: true,
-                }) if chain_refusal_is_free(
-                    chain_refusals_left,
-                    chain_discovery_spent,
-                    elapsed,
-                ) =>
-                {
+                    chain_unavailable: Some(waited),
+                }) if chain_refusal_is_free(chain_refusals_left, chain_discovery_spent, waited) => {
                     chain_refusals_left -= 1;
-                    chain_discovery_spent += elapsed;
+                    chain_discovery_spent += waited;
                     warn!(
                         excluded = ?attempted,
                         "co-signer does not know the wallet chain; excluding it and selecting another"
@@ -3157,7 +3154,8 @@ impl KfpNode {
                         offending = ?failure.offending_index,
                         "peer reported non-recoverable signing error; excluding and failing over"
                     );
-                    let chain_unavailable = refused_for_wallet_chain(&failure);
+                    let chain_unavailable =
+                        refused_for_wallet_chain(&failure).then(|| round_start.elapsed());
                     Err(SigningRoundError {
                         error: FrostNetError::Timeout(failure.error),
                         attempted,
@@ -3194,7 +3192,7 @@ impl KfpNode {
                 Err(SigningRoundError {
                     error: FrostNetError::Timeout("Signing request timed out".into()),
                     attempted: unresponsive,
-                    chain_unavailable: false,
+                    chain_unavailable: None,
                 })
             }
         }
