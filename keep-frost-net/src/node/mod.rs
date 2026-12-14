@@ -1443,10 +1443,10 @@ pub struct KfpNode {
     /// Where the group's stored wallet versions are read from to resolve a
     /// sign request's wallet chain. `None` knows no stored version.
     pub(crate) wallet_descriptor_source: Option<WalletDescriptorSource>,
-    /// The chaincodes of the stored versions at the last successful read, used
-    /// when a later read fails (a locked vault), so a node that once knew a
-    /// chain keeps signing on it.
-    pub(crate) known_wallet_chains: RwLock<Option<zeroize::Zeroizing<Vec<[u8; 32]>>>>,
+    /// The wallet chains of the stored versions at the last successful read,
+    /// used when a later read fails (a locked vault), so a node that once knew
+    /// a chain keeps signing on it.
+    pub(crate) known_wallet_chains: RwLock<Option<signing::StoredWalletChains>>,
     pub(crate) recovery_signer_registry:
         Option<Arc<dyn crate::recovery_signers::RecoverySignerRegistry>>,
 }

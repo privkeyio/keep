@@ -201,6 +201,15 @@ pub const MAX_SIGNING_REQUEST_DURATION: Duration = Duration::from_secs(
         + 5,
 );
 
+/// The wallet chains a read of the group's stored versions gave.
+#[derive(Clone)]
+pub(crate) enum StoredWalletChains {
+    Known(Zeroizing<Vec<[u8; 32]>>),
+    /// The versions were read but leave the chains unknown: one names a
+    /// network that does not parse and none of the rest is a BIP-86 wallet.
+    Unavailable,
+}
+
 /// Error from a single signing round. `attempted` lists the non-self peers that
 /// failed to respond in this round, so a timed-out round can exclude them and
 /// fail over to other live co-signers. `chain_unavailable` is set when the one
@@ -611,34 +620,22 @@ impl KfpNode {
         );
     }
 
-    /// The chaincodes of the group's stored wallet versions
+    /// The wallet chains of the group's stored wallet versions
     /// ([`keep_bitcoin::frost_psbt::group_wallet_chaincodes`]), read from the
     /// node's descriptor source on each call and remembered. A failed read
-    /// falls back to the last chains a read returned; `None` when no read ever
-    /// succeeded. A node without a source knows no stored version.
-    fn stored_wallet_chaincodes(&self) -> Option<Zeroizing<Vec<[u8; 32]>>> {
+    /// falls back to what the last read gave; `None` when no read ever
+    /// succeeded. Versions that were read but leave the chains unknown are
+    /// remembered as [`StoredWalletChains::Unavailable`], so a later failed
+    /// read does not bring back an earlier chain. A node without a source
+    /// knows no stored version.
+    fn stored_wallet_chaincodes(&self) -> Option<StoredWalletChains> {
         let Some(source) = &self.wallet_descriptor_source else {
-            return keep_bitcoin::frost_psbt::group_wallet_chaincodes(&self.group_pubkey, &[]).ok();
+            return keep_bitcoin::frost_psbt::group_wallet_chaincodes(&self.group_pubkey, &[])
+                .ok()
+                .map(StoredWalletChains::Known);
         };
-        let read = source(&self.group_pubkey)
-            .map_err(|e| e.to_string())
-            .and_then(|mut versions| {
-                let chains = keep_bitcoin::frost_psbt::group_wallet_chaincodes(
-                    &self.group_pubkey,
-                    &versions,
-                )
-                .map_err(|e| format!("stored wallet descriptors: {e}"));
-                for d in &mut versions {
-                    zeroize::Zeroize::zeroize(&mut d.external_descriptor);
-                    zeroize::Zeroize::zeroize(&mut d.internal_descriptor);
-                }
-                chains
-            });
-        match read {
-            Ok(chains) => {
-                *self.known_wallet_chains.write() = Some(chains.clone());
-                Some(chains)
-            }
+        let mut versions = match source(&self.group_pubkey) {
+            Ok(versions) => versions,
             Err(e) => {
                 let cached = self.known_wallet_chains.read().clone();
                 warn!(
@@ -646,9 +643,27 @@ impl KfpNode {
                     cached = cached.is_some(),
                     "Cannot read the stored wallet versions; resolving from the last read"
                 );
-                cached
+                return cached;
             }
+        };
+        let chains =
+            keep_bitcoin::frost_psbt::group_wallet_chaincodes(&self.group_pubkey, &versions);
+        for d in &mut versions {
+            zeroize::Zeroize::zeroize(&mut d.external_descriptor);
+            zeroize::Zeroize::zeroize(&mut d.internal_descriptor);
         }
+        let chains = match chains {
+            Ok(chains) => StoredWalletChains::Known(chains),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "The stored wallet versions leave the wallet chains unknown; refusing them"
+                );
+                StoredWalletChains::Unavailable
+            }
+        };
+        *self.known_wallet_chains.write() = Some(chains.clone());
+        Some(chains)
     }
 
     /// The chaincodes of the group's wallet chains this node knows from its own
@@ -660,7 +675,14 @@ impl KfpNode {
             self.stored_wallet_chaincodes(),
             self.share.metadata.wallet_chaincode,
         ) {
-            (Some(stored), _) => stored,
+            (Some(StoredWalletChains::Known(stored)), _) => stored,
+            // The store names a chain this node cannot read, so the share's
+            // own chaincode is no safer a guess than the legacy one.
+            (Some(StoredWalletChains::Unavailable), _) => {
+                return Err(FrostNetError::PolicyViolation(
+                    "the stored wallet versions leave the wallet chains unknown".into(),
+                ))
+            }
             (None, Some(_)) => Zeroizing::new(Vec::new()),
             (None, None) => {
                 return Err(FrostNetError::PolicyViolation(
@@ -4471,6 +4493,56 @@ mod gate_tests {
             OTHER_CHAIN
         );
         assert!(node.resolve_wallet_chain(&path, None).is_err());
+    }
+
+    /// Stored versions that leave the chains unknown (a version on a network
+    /// that does not parse and no BIP-86 one besides) refuse every path
+    /// request, replacing the chains an earlier read gave, and the share's own
+    /// chaincode is not used in their place. A later failed read keeps
+    /// refusing, and a read that gives chains again restores them.
+    #[tokio::test]
+    async fn stored_versions_that_leave_the_chains_unknown_refuse_path_requests() {
+        let path = [0u32, 1];
+        let other_id = crate::wallet_chain_id(&OTHER_CHAIN);
+        let (mut node, _relay, _peer) = node_with_requester().await;
+        node.share.metadata.wallet_chaincode = Some(OTHER_CHAIN);
+        let group = *node.group_pubkey();
+        let legacy = legacy_chaincode(&group);
+        let good = vec![crate::test_support::bip86_wallet_version(
+            &group, &legacy, 1,
+        )];
+        let mut unknown = crate::test_support::bip86_wallet_version(&group, &OTHER_CHAIN, 2);
+        unknown.network = "nowhere".into();
+        let stored = std::sync::Arc::new(parking_lot::Mutex::new(Some(good.clone())));
+        let reads = std::sync::Arc::clone(&stored);
+        let node = node.with_descriptor_lookup(std::sync::Arc::new(
+            crate::KeepDescriptorLookup::new(move || reads.lock().clone()),
+        ));
+
+        assert_eq!(*node.resolve_wallet_chain(&path, None).unwrap(), legacy);
+        *stored.lock() = Some(vec![good[0].clone(), unknown.clone()]);
+        assert_eq!(*node.resolve_wallet_chain(&path, None).unwrap(), legacy);
+
+        *stored.lock() = Some(vec![unknown]);
+        for (stage, store) in [("unknown", false), ("then locked", true)] {
+            if store {
+                *stored.lock() = None;
+            }
+            let e = node.resolve_wallet_chain(&path, None).unwrap_err();
+            assert!(e.to_string().contains("chains unknown"), "{stage}: {e}");
+            assert!(
+                node.resolve_wallet_chain(&path, Some(&other_id)).is_err(),
+                "{stage}"
+            );
+        }
+        assert!(node.resolve_wallet_chain(&[], None).is_ok());
+
+        *stored.lock() = Some(good);
+        assert_eq!(*node.resolve_wallet_chain(&path, None).unwrap(), legacy);
+        assert_eq!(
+            *node.resolve_wallet_chain(&path, Some(&other_id)).unwrap(),
+            OTHER_CHAIN
+        );
     }
 
     /// A request naming a wallet chain goes only to peers announcing they
