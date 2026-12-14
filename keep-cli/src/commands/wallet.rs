@@ -379,10 +379,25 @@ fn group_frost_wallet(
             .add_older(&d.external_descriptor)
             .map_err(|e| version_error(d.version, e))?;
     }
+    let chain_error = |e: keep_bitcoin::BitcoinError| {
+        KeepError::Runtime(format!("stored wallet descriptors: {e}"))
+    };
     for chain in chains.iter() {
-        wallet
-            .add_chain(*chain)
-            .map_err(|e| KeepError::Runtime(format!("stored wallet descriptors: {e}")))?;
+        wallet.add_chain(*chain, network).map_err(chain_error)?;
+    }
+    // Each chain a version stored for another network is on keeps that
+    // network's full origins readable. A version whose network does not parse
+    // was skipped above with a warning.
+    for d in versions.iter().filter(|d| d.network != latest.network) {
+        let Ok(version_network) = keep_bitcoin::parse_network(&d.network) else {
+            continue;
+        };
+        if let Some(chain) = bip86_wallet_chaincode(&group, &d.external_descriptor, version_network)
+        {
+            wallet
+                .add_chain(chain, version_network)
+                .map_err(chain_error)?;
+        }
     }
     Ok(wallet)
 }
@@ -2933,11 +2948,20 @@ mod tests {
 
         /// A BIP-86 version on `chaincode` stored for signet.
         fn on_signet(v: u32, chaincode: &[u8; 32]) -> WalletDescriptor {
+            on_network(v, chaincode, Network::Signet, "signet")
+        }
+
+        /// A BIP-86 version on `chaincode` stored for `network`, named `name`.
+        fn on_network(
+            v: u32,
+            chaincode: &[u8; 32],
+            network: Network,
+            name: &str,
+        ) -> WalletDescriptor {
             let export =
-                DescriptorExport::from_frost_wallet(&group(), chaincode, None, Network::Signet)
-                    .unwrap();
+                DescriptorExport::from_frost_wallet(&group(), chaincode, None, network).unwrap();
             let mut d = stored(v, export.descriptor);
-            d.network = "signet".into();
+            d.network = name.into();
             d
         }
 
@@ -2962,8 +2986,8 @@ mod tests {
         }
 
         /// A PSBT with one input at `/0/3` on each of `chaincodes`, each named
-        /// by a bare origin.
-        fn psbt(chaincodes: &[[u8; 32]]) -> Psbt {
+        /// by the origin path `origin`.
+        fn psbt_named(chaincodes: &[[u8; 32]], origin: &str) -> Psbt {
             let g = group();
             let fp = Fingerprint::from_str(&DescriptorExport::pubkey_fingerprint(&g)).unwrap();
             let tx = Transaction {
@@ -2992,7 +3016,7 @@ mod tests {
                 });
                 input.tap_key_origins.insert(
                     xonly,
-                    (vec![], (fp, DerivationPath::from_str("0/3").unwrap())),
+                    (vec![], (fp, DerivationPath::from_str(origin).unwrap())),
                 );
             }
             psbt
@@ -3001,6 +3025,11 @@ mod tests {
         /// Which of an input on the legacy chain and one on [`OTHER`] the
         /// wallet built from `versions` (the last is the latest) signs.
         fn signable(versions: &[WalletDescriptor]) -> Vec<usize> {
+            signable_named(versions, "0/3")
+        }
+
+        /// [`signable`], each input named by the origin path `origin`.
+        fn signable_named(versions: &[WalletDescriptor], origin: &str) -> Vec<usize> {
             let wallet = group_frost_wallet(
                 group(),
                 versions.last().unwrap(),
@@ -3009,9 +3038,58 @@ mod tests {
             )
             .unwrap();
             let (analysis, _) = wallet
-                .analyze(&psbt(&[legacy_chaincode(&group()), OTHER]))
+                .analyze(&psbt_named(&[legacy_chaincode(&group()), OTHER], origin))
                 .unwrap();
             analysis.signable_inputs
+        }
+
+        /// An input on a chain an older mainnet version is on is signed when
+        /// named by that version's full origin, as by a bare one, while the
+        /// latest version is on a test network. A full mainnet origin does not
+        /// name an output on a chain only a test-network version is on.
+        #[test]
+        fn a_full_origin_from_an_older_network_is_read_for_its_chain() {
+            let legacy = legacy_chaincode(&group());
+            let versions = [
+                on_network(1, &legacy, Network::Bitcoin, "bitcoin"),
+                recovery(2),
+            ];
+            assert_eq!(signable(&versions), vec![0]);
+            assert_eq!(signable_named(&versions, "86'/0'/0'/0/3"), vec![0]);
+            assert_eq!(signable_named(&versions, "86'/1'/0'/0/3"), vec![0]);
+
+            let versions = [
+                on_network(1, &legacy, Network::Bitcoin, "bitcoin"),
+                bip86(2, &OTHER),
+            ];
+            assert_eq!(signable(&versions), vec![0, 1]);
+            assert_eq!(signable_named(&versions, "86'/0'/0'/0/3"), vec![0]);
+
+            assert_eq!(
+                signable_named(&[bip86(1, &legacy), recovery(2)], "86'/0'/0'/0/3"),
+                Vec::<usize>::new()
+            );
+        }
+
+        /// A version whose network does not parse is skipped and the chains of
+        /// the rest stay signable. When it leaves no BIP-86 version, the
+        /// chains are unavailable rather than the legacy one.
+        #[test]
+        fn a_version_on_an_unknown_network_is_skipped() {
+            let legacy = legacy_chaincode(&group());
+            let mut unknown = bip86(1, &OTHER);
+            unknown.network = "nowhere".into();
+            assert_eq!(signable(&[unknown.clone(), bip86(2, &legacy)]), vec![0]);
+            let e = group_frost_wallet(
+                group(),
+                &recovery(2),
+                &[unknown, recovery(2)],
+                Network::Regtest,
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(e.contains("unavailable"), "{e}");
         }
 
         #[test]

@@ -145,15 +145,25 @@ pub fn bip86_wallet_chaincode(
 /// `versions`: the chaincode of each BIP-86 version, on whatever network it is
 /// stored for (a chaincode and the outputs under it do not depend on the
 /// network), or the legacy chaincode while no version is BIP-86. Versions of
-/// other groups are ignored, and a version whose network does not parse is an
-/// error rather than skipped, so it cannot imply the legacy chain.
+/// other groups are ignored. A version whose network does not parse is skipped
+/// with a warning, and when it leaves no BIP-86 version the chains are
+/// unavailable rather than the legacy one, since the skipped version could
+/// have been on another chain.
 pub fn group_wallet_chaincodes(
     group: &[u8; 32],
     versions: &[keep_core::wallet::WalletDescriptor],
 ) -> Result<Zeroizing<Vec<[u8; 32]>>> {
     let mut chaincodes = Zeroizing::new(Vec::new());
+    let mut skipped = 0usize;
     for d in versions.iter().filter(|d| &d.group_pubkey == group) {
-        let network = crate::parse_network(&d.network)?;
+        let Ok(network) = crate::parse_network(&d.network) else {
+            tracing::warn!(
+                version = d.version,
+                "Skipping a stored wallet descriptor version whose network does not parse"
+            );
+            skipped += 1;
+            continue;
+        };
         if let Some(chaincode) =
             bip86_wallet_chaincode(group, &d.external_descriptor, network).map(Zeroizing::new)
         {
@@ -163,6 +173,12 @@ pub fn group_wallet_chaincodes(
         }
     }
     if chaincodes.is_empty() {
+        if skipped > 0 {
+            return Err(BitcoinError::Descriptor(format!(
+                "the group's wallet chains are unavailable: {skipped} stored version(s) \
+                 name a network that does not parse and none of the rest is a BIP-86 wallet"
+            )));
+        }
         chaincodes.push(keep_core::frost_bip32::legacy_chaincode(group));
     }
     Ok(chaincodes)
@@ -183,6 +199,10 @@ pub struct FrostWallet {
     /// the derivations one input or output costs stay under the same bound as
     /// its origins.
     chains: Vec<[u8; 32]>,
+    /// The BIP-86 coin types other than the wallet network's that a chain's
+    /// full origins are read with, one per chain a version stored for another
+    /// network is on.
+    other_coins: Vec<([u8; 32], u32)>,
     /// The `tr(<group>[, <tree>])` outputs of every version: each spent with its
     /// tree's root.
     singles: Vec<(ScriptBuf, Option<[u8; 32]>)>,
@@ -215,6 +235,7 @@ impl FrostWallet {
             network,
             fingerprint,
             chains: vec![chaincode],
+            other_coins: Vec::new(),
             singles: Vec::new(),
             change_chain: None,
             single_change: None,
@@ -231,8 +252,13 @@ impl FrostWallet {
     }
 
     /// Also spend the group's BIP-86 outputs under `chaincode`, a chain one of
-    /// its versions stored for another network is on.
-    pub fn add_chain(&mut self, chaincode: [u8; 32]) -> Result<()> {
+    /// its versions stored for `network` is on, reading that chain's full
+    /// origins with `network`'s coin type as well as the wallet's.
+    pub fn add_chain(&mut self, chaincode: [u8; 32], network: Network) -> Result<()> {
+        let coin = coin_type(network);
+        if coin != coin_type(self.network) && !self.other_coins.contains(&(chaincode, coin)) {
+            self.other_coins.push((chaincode, coin));
+        }
         if !self.chains.contains(&chaincode) {
             if self.chains.len() >= MAX_WALLET_ORIGINS {
                 return Err(BitcoinError::Descriptor(format!(
@@ -330,21 +356,35 @@ impl FrostWallet {
     /// The path below the group key an origin names, if it has the wallet's
     /// shape: `86'/coin'/0'/{0,1}/i`, or `{0,1}/i` below a bare origin.
     fn group_path(&self, path: &DerivationPath) -> Option<Vec<u32>> {
-        let coin = coin_type(self.network);
-        let tail = match path.as_ref() {
+        self.group_path_and_coin(path).map(|(path, _)| path)
+    }
+
+    /// [`Self::group_path`], with the coin type a full origin names. A full
+    /// origin is read with the wallet network's coin type, or another one a
+    /// chain was added for.
+    fn group_path_and_coin(&self, path: &DerivationPath) -> Option<(Vec<u32>, Option<u32>)> {
+        let own = coin_type(self.network);
+        let (tail, coin) = match path.as_ref() {
             [ChildNumber::Hardened { index: 86 }, ChildNumber::Hardened { index: c }, ChildNumber::Hardened { index: 0 }, tail @ ..]
-                if *c == coin =>
+                if *c == own || self.other_coins.iter().any(|(_, other)| other == c) =>
             {
-                tail
+                (tail, Some(*c))
             }
-            tail => tail,
+            tail => (tail, None),
         };
         match tail {
             [ChildNumber::Normal {
                 index: chain @ (0 | 1),
-            }, ChildNumber::Normal { index }] => Some(vec![*chain, *index]),
+            }, ChildNumber::Normal { index }] => Some((vec![*chain, *index], coin)),
             _ => None,
         }
+    }
+
+    /// Whether a full origin naming `coin` can name an output on `chaincode`.
+    fn chain_reads_coin(&self, chaincode: &[u8; 32], coin: Option<u32>) -> bool {
+        coin.is_none_or(|c| {
+            c == coin_type(self.network) || self.other_coins.contains(&(*chaincode, c))
+        })
     }
 
     /// The BIP-86 path below the group key, and its chaincode, an origin set
@@ -387,7 +427,7 @@ impl FrostWallet {
             if !leaves.is_empty() || *fp != self.fingerprint || !read(path) {
                 continue;
             }
-            let Some(group_path) = self.group_path(path) else {
+            let Some((group_path, coin)) = self.group_path_and_coin(path) else {
                 continue;
             };
             // A forged origin is dropped after one tweak; only the origin
@@ -399,7 +439,9 @@ impl FrostWallet {
                 continue;
             }
             for chaincode in chains {
-                if self.bip86_script(chaincode, &group_path)? == *spent {
+                if self.chain_reads_coin(chaincode, coin)
+                    && self.bip86_script(chaincode, &group_path)? == *spent
+                {
                     return Ok(Some((group_path, *chaincode)));
                 }
             }
@@ -1526,8 +1568,20 @@ mod tests {
             stored(&group, signet, "signet", 3),
         ];
         assert_eq!(chains(&across_networks), vec![OTHER_CHAINCODE, [9; 32]]);
-        assert!(
-            group_wallet_chaincodes(&group, &[stored(&group, other_bip86, "nowhere", 1)]).is_err()
+        // A version on a network that does not parse is skipped, and when it
+        // leaves no BIP-86 version the chains are unavailable, not the legacy one.
+        let unknown = stored(&group, other_bip86.clone(), "nowhere", 1);
+        let e = group_wallet_chaincodes(&group, std::slice::from_ref(&unknown))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("unavailable"), "{e}");
+        assert!(group_wallet_chaincodes(&group, &[unknown.clone(), recovery.clone()]).is_err());
+        assert_eq!(
+            chains(&[
+                unknown,
+                stored(&group, bip86_descriptor(&group, &legacy), "regtest", 2)
+            ]),
+            vec![legacy]
         );
     }
 
