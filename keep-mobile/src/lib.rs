@@ -1490,6 +1490,9 @@ fn descriptors_for_backup(
     storage: &Arc<dyn SecureStorage>,
     held: Vec<String>,
 ) -> (persistence::DescriptorLoad, bool) {
+    // The writers' lock, so each group's latest and its replaced versions are
+    // read as one snapshot that no save lands between.
+    let _index_lock = persistence::descriptor_index_lock();
     let (latest, index_unreadable) = match persistence::load_descriptors(storage) {
         Ok(load) => (load, false),
         Err(e) => {
@@ -1512,10 +1515,17 @@ fn descriptors_for_backup(
     };
     for d in latest.loaded {
         match persistence::load_descriptor_versions(storage, &d.group_pubkey) {
-            Ok(versions) if versions.last().is_some_and(|v| v.version == d.version) => {
+            Ok(mut versions) => {
+                if !versions.iter().any(|v| {
+                    v.version == d.version
+                        && v.external_descriptor == d.external_descriptor
+                        && v.internal_descriptor == d.internal_descriptor
+                }) {
+                    versions.push(d);
+                    versions.sort_by_key(|v| v.version);
+                }
                 load.loaded.extend(versions)
             }
-            Ok(_) => load.loaded.push(d),
             Err(e) => {
                 tracing::warn!(
                     group = %d.group_pubkey,
@@ -9806,6 +9816,136 @@ mod import_teardown_tests {
                 .collect::<Vec<_>>(),
             vec![(group, 2)]
         );
+    }
+
+    /// Runs `during` once, right after the first read of `key`.
+    struct HookedStorage {
+        inner: Arc<MemStorage>,
+        key: String,
+        during: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl SecureStorage for HookedStorage {
+        crate::storage::quarantine_unsupported!();
+        fn store_share(&self, d: Vec<u8>, m: ShareMetadataInfo) -> Result<(), KeepMobileError> {
+            self.inner.store_share(d, m)
+        }
+        fn load_share(&self) -> Result<Vec<u8>, KeepMobileError> {
+            self.inner.load_share()
+        }
+        fn has_share(&self) -> bool {
+            self.inner.has_share()
+        }
+        fn get_share_metadata(&self) -> Option<ShareMetadataInfo> {
+            self.inner.get_share_metadata()
+        }
+        fn delete_share(&self) -> Result<(), KeepMobileError> {
+            self.inner.delete_share()
+        }
+        fn store_share_by_key(
+            &self,
+            k: String,
+            d: Vec<u8>,
+            m: ShareMetadataInfo,
+        ) -> Result<(), KeepMobileError> {
+            self.inner.store_share_by_key(k, d, m)
+        }
+        fn load_share_by_key(&self, k: String) -> Result<Vec<u8>, KeepMobileError> {
+            let hooked = k == self.key;
+            let read = self.inner.load_share_by_key(k);
+            if hooked {
+                if let Some(during) = self.during.lock().unwrap().take() {
+                    during();
+                }
+            }
+            read
+        }
+        fn list_all_shares(&self) -> Vec<ShareMetadataInfo> {
+            self.inner.list_all_shares()
+        }
+        fn read_share_registry(&self) -> crate::storage::ShareRegistryRead {
+            self.inner.read_share_registry()
+        }
+        fn delete_share_by_key(&self, k: String) -> Result<(), KeepMobileError> {
+            self.inner.delete_share_by_key(k)
+        }
+        fn get_active_share_key(&self) -> Option<String> {
+            self.inner.get_active_share_key()
+        }
+        fn read_active_share_key(&self) -> crate::signing_policy::StorageRead {
+            self.inner.read_active_share_key()
+        }
+        fn set_active_share_key(&self, k: Option<String>) -> Result<(), KeepMobileError> {
+            self.inner.set_active_share_key(k)
+        }
+    }
+
+    fn backed_up_versions(storage: &Arc<dyn SecureStorage>) -> Vec<u32> {
+        descriptors_for_backup(storage, Vec::new())
+            .0
+            .loaded
+            .iter()
+            .map(|d| d.version)
+            .collect()
+    }
+
+    // A save that starts while a backup reads a group waits for the backup, so
+    // the backup carries the versions it found and the next one the saved one
+    // too. A latest that moved on between the backup's reads anyway, written
+    // past the lock, still leaves every version it found in the backup.
+    #[test]
+    fn a_save_during_a_backup_neither_splits_nor_drops_its_versions() {
+        let group = [0x02u8; 32];
+        let latest_key = format!("{DESCRIPTOR_KEY_PREFIX}{}", hex::encode(group));
+        let hooked = |during: Box<dyn FnOnce(Arc<MemStorage>) + Send>| {
+            let inner = Arc::new(MemStorage::default());
+            let shared: Arc<dyn SecureStorage> = inner.clone();
+            persistence::persist_descriptor(&shared, &bip86_on(&group, &[7u8; 32], 1)).unwrap();
+            persistence::persist_descriptor(&shared, &bip86_on(&group, &[8u8; 32], 2)).unwrap();
+            let writer = Arc::clone(&inner);
+            let storage: Arc<dyn SecureStorage> = Arc::new(HookedStorage {
+                inner,
+                key: latest_key.clone(),
+                during: StdMutex::new(Some(Box::new(move || during(writer)))),
+            });
+            storage
+        };
+
+        let (saved_tx, saved_rx) = std::sync::mpsc::channel();
+        let storage = hooked(Box::new(move |inner| {
+            let save = std::thread::spawn(move || {
+                let inner: Arc<dyn SecureStorage> = inner;
+                persistence::persist_descriptor(&inner, &bip86_on(&group, &[9u8; 32], 3)).unwrap();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            saved_tx.send(save).unwrap();
+        }));
+        assert_eq!(backed_up_versions(&storage), vec![1, 2]);
+        saved_rx.recv().unwrap().join().unwrap();
+        assert_eq!(backed_up_versions(&storage), vec![1, 2, 3]);
+
+        let elsewhere: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        for v in 1..=3 {
+            persistence::persist_descriptor(&elsewhere, &bip86_on(&group, &[6 + v as u8; 32], v))
+                .unwrap();
+        }
+        let moved_on: Vec<(String, Vec<u8>)> =
+            [DESCRIPTOR_KEY_PREFIX, DESCRIPTOR_HISTORY_KEY_PREFIX]
+                .into_iter()
+                .map(|prefix| {
+                    let key = format!("{prefix}{}", hex::encode(group));
+                    let data = elsewhere.load_share_by_key(key.clone()).unwrap();
+                    (key, data)
+                })
+                .collect();
+        let storage = hooked(Box::new(move |inner| {
+            for (key, data) in moved_on {
+                inner
+                    .store_share_by_key(key, data, persistence::storage_metadata("descriptor"))
+                    .unwrap();
+            }
+        }));
+        assert_eq!(backed_up_versions(&storage), vec![1, 2, 3]);
     }
 
     // An unreadable index of the groups with history does not cost a group its

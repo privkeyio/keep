@@ -650,18 +650,24 @@ pub(crate) fn load_descriptor_versions(
     storage: &Arc<dyn SecureStorage>,
     group_pubkey_hex: &str,
 ) -> Result<Vec<WalletDescriptorInfo>, KeepMobileError> {
-    let mut versions = load_descriptor_history(storage, group_pubkey_hex)?;
-    match storage.load_share_by_key(descriptor_key(group_pubkey_hex)) {
-        Ok(data) => {
-            let latest: StoredDescriptor =
-                serde_json::from_slice(&data).map_err(|e| KeepMobileError::StorageError {
+    // The latest before the history: a save archives the version it replaces
+    // before it writes the new latest, so a version replaced between the two
+    // reads is still in the history read second.
+    let latest = match storage.load_share_by_key(descriptor_key(group_pubkey_hex)) {
+        Ok(data) => Some(
+            serde_json::from_slice::<StoredDescriptor>(&data).map_err(|e| {
+                KeepMobileError::StorageError {
                     msg: format!("Failed to deserialize descriptor: {e}"),
-                })?;
-            versions.retain(|v| !same_descriptor(v, &latest));
-            versions.push(latest);
-        }
-        Err(KeepMobileError::StorageNotFound) => {}
+                }
+            })?,
+        ),
+        Err(KeepMobileError::StorageNotFound) => None,
         Err(e) => return Err(e),
+    };
+    let mut versions = load_descriptor_history(storage, group_pubkey_hex)?;
+    if let Some(latest) = latest {
+        versions.retain(|v| !same_descriptor(v, &latest));
+        versions.push(latest);
     }
     versions.sort_by_key(|v| v.version);
     Ok(versions.into_iter().map(stored_to_info).collect())
@@ -789,7 +795,7 @@ fn load_descriptor_index(storage: &Arc<dyn SecureStorage>) -> Result<Vec<String>
 /// a peer's coordination round at any moment.
 static DESCRIPTOR_INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn descriptor_index_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn descriptor_index_lock() -> std::sync::MutexGuard<'static, ()> {
     DESCRIPTOR_INDEX_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1931,6 +1937,8 @@ mod descriptor_index_tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
 
+    type Records = HashMap<String, Vec<u8>>;
+
     /// Keyed storage reproducing the fault modes a backend can produce, which
     /// are not the same as "the read returns an error". The Android backend
     /// produced the two collapsing ones below before it reported absent and
@@ -1951,6 +1959,10 @@ mod descriptor_index_tests {
         unwritable: Mutex<HashSet<String>>,
         /// Every key deleted, in order.
         deleted: Mutex<Vec<String>>,
+        /// After the next read of this key, every record is
+        /// replaced with these, as a concurrent writer landing right after
+        /// that read would leave them.
+        after_read: Mutex<Option<(String, Records)>>,
     }
 
     impl FaultyStorage {
@@ -2023,12 +2035,19 @@ mod descriptor_index_tests {
                     msg: "cannot decrypt right now".into(),
                 });
             }
-            self.records
+            let read = self
+                .records
                 .lock()
                 .unwrap()
                 .get(&key)
                 .cloned()
-                .ok_or(KeepMobileError::StorageNotFound)
+                .ok_or(KeepMobileError::StorageNotFound);
+            let mut after_read = self.after_read.lock().unwrap();
+            if after_read.as_ref().is_some_and(|(k, _)| *k == key) {
+                let (_, records) = after_read.take().unwrap();
+                *self.records.lock().unwrap() = records;
+            }
+            read
         }
         fn list_all_shares(&self) -> Vec<ShareMetadataInfo> {
             vec![]
@@ -2476,6 +2495,40 @@ mod descriptor_index_tests {
             .into_iter()
             .map(|v| (v.version, v.external_descriptor))
             .collect()
+    }
+
+    // A save that lands between the reader's two reads cannot hide the version
+    // it replaces: the latest read first still holds it, or the history read
+    // second already does.
+    #[test]
+    fn a_save_between_the_two_reads_keeps_every_version() {
+        let (_, writer) = empty_storage();
+        persist_descriptor(&writer, &version(AA, 1, "a")).unwrap();
+        let (faulty, storage) = empty_storage();
+        *faulty.records.lock().unwrap() = writer_records(&writer);
+        persist_descriptor(&writer, &version(AA, 2, "b")).unwrap();
+        *faulty.after_read.lock().unwrap() = Some((descriptor_key(AA), writer_records(&writer)));
+        assert_eq!(
+            versions_of(&storage, AA),
+            vec![(1, "tr(xpub-a/0/*)".into())]
+        );
+        assert!(faulty.after_read.lock().unwrap().is_none());
+        assert_eq!(
+            versions_of(&storage, AA),
+            vec![(1, "tr(xpub-a/0/*)".into()), (2, "tr(xpub-b/0/*)".into())]
+        );
+    }
+
+    fn writer_records(storage: &Arc<dyn SecureStorage>) -> Records {
+        [
+            DESCRIPTOR_INDEX_KEY.to_string(),
+            DESCRIPTOR_HISTORY_INDEX_KEY.to_string(),
+            descriptor_key(AA),
+            descriptor_history_key(AA),
+        ]
+        .into_iter()
+        .filter_map(|k| storage.load_share_by_key(k.clone()).ok().map(|v| (k, v)))
+        .collect()
     }
 
     // The history is written before the latest, so a latest write that fails

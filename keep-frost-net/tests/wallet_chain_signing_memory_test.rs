@@ -35,20 +35,34 @@ async fn group(
     requester_chains: fn([u8; 32]) -> Vec<[u8; 32]>,
     co_signer_chains: fn([u8; 32]) -> Vec<[u8; 32]>,
 ) -> Group {
-    let dealer = TrustedDealer::new(ThresholdConfig::two_of_three());
+    group_of(ThresholdConfig::two_of_three(), move |i, legacy| {
+        if i == 2 {
+            requester_chains(legacy)
+        } else {
+            co_signer_chains(legacy)
+        }
+    })
+    .await
+}
+
+/// A group of `config` whose last node requests and whose other nodes
+/// co-sign, node `i` storing wallet versions on the chaincodes `chains`
+/// returns for `i` and the legacy chaincode.
+async fn group_of(
+    config: ThresholdConfig,
+    chains: impl Fn(usize, [u8; 32]) -> Vec<[u8; 32]>,
+) -> Group {
+    let dealer = TrustedDealer::new(config);
     let (shares, _) = dealer.generate("mem-wallet-chain").unwrap();
     let group_pubkey = *shares[0].group_pubkey();
     let legacy = legacy_chaincode(&group_pubkey);
     let bus = MemoryBus::new();
+    let requester = shares.len() - 1;
     let mut nodes: Vec<KfpNode> = shares
         .into_iter()
         .enumerate()
         .map(|(i, share)| {
-            let chains = if i == 2 {
-                requester_chains(legacy)
-            } else {
-                co_signer_chains(legacy)
-            };
+            let chains = chains(i, legacy);
             let versions: Vec<WalletDescriptor> = chains
                 .iter()
                 .zip(1..)
@@ -66,7 +80,7 @@ async fn group(
             })))
         })
         .collect();
-    for node in &nodes[..2] {
+    for node in &nodes[..requester] {
         node.set_hooks(Arc::new(ServeHooks {
             refuse_raw_sign: false,
             require_structured_payload: false,
@@ -79,7 +93,7 @@ async fn group(
             spend_window: keep_frost_net::KeySpendWindow::daily(10_000_000),
         }));
     }
-    let mut rx = nodes[2].subscribe();
+    let mut rx = nodes[requester].subscribe();
     for node in &mut nodes {
         std::mem::forget(node.take_shutdown_handle());
     }
@@ -91,18 +105,18 @@ async fn group(
         });
     }
     timeout(Duration::from_secs(30), async {
-        let mut n = 0;
-        while n < 2 {
-            if let Ok(KfpNodeEvent::PeerDiscovered { .. }) = rx.recv().await {
-                n += 1;
+        let mut discovered = std::collections::BTreeSet::new();
+        while discovered.len() < requester {
+            if let Ok(KfpNodeEvent::PeerDiscovered { share_index, .. }) = rx.recv().await {
+                discovered.insert(share_index);
             }
         }
     })
     .await
-    .expect("the requester must discover both co-signers");
+    .expect("the requester must discover every co-signer");
     Group {
         group_pubkey,
-        requester: Arc::clone(&nodes[2]),
+        requester: Arc::clone(&nodes[requester]),
     }
 }
 
@@ -230,4 +244,46 @@ async fn a_co_signer_refuses_the_legacy_chain_after_the_group_moved() {
 
     let (spent, sighash, sig) = spend(&g, &OTHER_CHAIN, &path, 1).await;
     verify_key_path_signature(&sig.expect("signed on the stored chain"), &sighash, &spent).unwrap();
+}
+
+/// In a 2-of-5 group where one co-signer of four knows the requested chain,
+/// the requester keeps selecting until it reaches that co-signer, however
+/// many of the others it picks first. Selection is random, so the spend is
+/// repeated until one reaches it only after all three others refused.
+#[tokio::test]
+async fn a_request_reaches_the_one_co_signer_that_knows_the_chain() {
+    let g = group_of(ThresholdConfig::new(2, 5).unwrap(), |i, legacy| match i {
+        0 | 4 => vec![legacy, OTHER_CHAIN],
+        _ => vec![legacy],
+    })
+    .await;
+    let mut rx = g.requester.subscribe();
+    for n in 0..40u32 {
+        let path = [0u32, n];
+        let (spent, sighash, sig) = spend(&g, &OTHER_CHAIN, &path, n).await;
+        verify_key_path_signature(
+            &sig.unwrap_or_else(|e| panic!("spend {n} must reach the co-signer on the chain: {e}")),
+            &sighash,
+            &spent,
+        )
+        .unwrap();
+        let mut refusals = std::collections::BTreeSet::new();
+        while let Ok(event) = rx.try_recv() {
+            if let KfpNodeEvent::SigningFailed {
+                error,
+                offending_index: Some(idx),
+                ..
+            } = event
+            {
+                if error.contains("wallet chain not available on this co-signer") {
+                    refusals.insert(idx);
+                }
+            }
+        }
+        assert!(!refusals.contains(&1), "{refusals:?}");
+        if refusals.len() == 3 {
+            return;
+        }
+    }
+    panic!("no spend selected the three co-signers without the chain first");
 }

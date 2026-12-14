@@ -171,23 +171,42 @@ pub const MAX_FAILOVER_ATTEMPTS: usize = 3;
 /// pongs, so the all-online path is bounded by one round-trip, not this value.
 const LIVENESS_PING_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The total time a request spends in rounds a co-signer refused because it
+/// does not know the wallet chain, while those rounds use up no failover
+/// attempt. An honest refusal answers the request at once, as a pong answers a
+/// ping, so it gets the liveness ping's bound. A refusal that arrives after
+/// this is spent counts as a failover attempt.
+const CHAIN_DISCOVERY_BUDGET: Duration = LIVENESS_PING_TIMEOUT;
+
+/// Whether a wallet-chain refusal round that took `this_round` uses up no
+/// failover attempt, with `refusals_left` such rounds left in the count budget
+/// and `spent` already taken by earlier ones.
+fn chain_refusal_is_free(refusals_left: usize, spent: Duration, this_round: Duration) -> bool {
+    refusals_left > 0 && spent.saturating_add(this_round) <= CHAIN_DISCOVERY_BUDGET
+}
+
 /// The longest [`KfpNode::request_signature`] can take outside this node's
-/// own `pre_sign`, which runs once per failover attempt and is not bounded
-/// here: the one liveness ping before the first attempt, every attempt held
-/// open for a co-signer's approval, and a margin. A caller's timeout shorter
-/// than this can abandon a round a co-signer is still approving.
+/// own `pre_sign`, which runs once per round and is not bounded here: the one
+/// liveness ping before the first attempt, the rounds refused for an unknown
+/// wallet chain that use up no attempt ([`CHAIN_DISCOVERY_BUDGET`]), every
+/// attempt held open for a co-signer's approval, and a margin. A caller's
+/// timeout shorter than this can abandon a round a co-signer is still
+/// approving.
 pub const MAX_SIGNING_REQUEST_DURATION: Duration = Duration::from_secs(
     LIVENESS_PING_TIMEOUT.as_secs()
+        + CHAIN_DISCOVERY_BUDGET.as_secs()
         + MAX_FAILOVER_ATTEMPTS as u64 * APPROVAL_ROUND_HARD_CAP.as_secs()
         + 5,
 );
 
 /// Error from a single signing round. `attempted` lists the non-self peers that
 /// failed to respond in this round, so a timed-out round can exclude them and
-/// fail over to other live co-signers.
+/// fail over to other live co-signers. `chain_unavailable` is set when the one
+/// peer excluded refused only because it does not know the wallet chain.
 struct SigningRoundError {
     error: FrostNetError,
     attempted: Vec<u16>,
+    chain_unavailable: bool,
 }
 
 impl SigningRoundError {
@@ -195,6 +214,7 @@ impl SigningRoundError {
         Self {
             error,
             attempted: Vec::new(),
+            chain_unavailable: false,
         }
     }
 }
@@ -222,6 +242,17 @@ struct PeerRoundFailure {
 /// co-signer cannot reliably block signing.
 fn is_recoverable_peer_error(code: &str) -> bool {
     code == "stale_nonce" || code == "incomplete_pre_exchange"
+}
+
+/// Whether a peer refused the round only because it does not know the
+/// request's wallet chain, as [`WALLET_CHAIN_UNAVAILABLE`] reports it.
+fn refused_for_wallet_chain(failure: &PeerRoundFailure) -> bool {
+    failure.code == "policy_violation"
+        && failure.offending_index.is_some_and(|idx| {
+            failure
+                .error
+                .ends_with(&format!(": {WALLET_CHAIN_UNAVAILABLE} (peer {idx})"))
+        })
 }
 
 /// Extract the offending peer's share index from a peer-reported session error,
@@ -1008,7 +1039,7 @@ impl KfpNode {
         }
         match hooks.begin_approval(&session_info, admission.deadline.into_std()) {
             Approval::Decided(Ok(())) => {
-                self.continue_sign_request(from, request, requester, chaincode)
+                self.continue_approved(from, request, requester, chaincode)
                     .await
             }
             Approval::Decided(Err(e)) => {
@@ -1423,30 +1454,42 @@ impl KfpNode {
         };
         match verdict {
             Ok(()) => {
-                let session_id = request.session_id;
-                // The requester is waiting on this approval, so a failure past
-                // it is reported rather than only logged.
-                if let Err(e) = self
-                    .continue_sign_request(from, request, requester, chaincode)
+                self.continue_approved(from, request, requester, chaincode)
                     .await
-                {
-                    warn!(
-                        session_id = %hex::encode(session_id),
-                        error = %e,
-                        "Co-signing an approved sign request failed"
-                    );
-                    self.send_session_error(
-                        &from,
-                        "signing_failed",
-                        "co-signing failed after approval",
-                        session_id,
-                    )
-                    .await?;
-                }
-                Ok(())
             }
             Err(e) => self.refuse_by_policy(&from, &request, requester, &e).await,
         }
+    }
+
+    /// [`Self::continue_sign_request`] for an approved request. The requester
+    /// is waiting on it, so a failure is reported to it rather than only
+    /// logged, whether the approval was immediate or held.
+    async fn continue_approved(
+        &self,
+        from: PublicKey,
+        request: SignRequestPayload,
+        requester: u16,
+        chaincode: Zeroizing<[u8; 32]>,
+    ) -> Result<()> {
+        let session_id = request.session_id;
+        if let Err(e) = self
+            .continue_sign_request(from, request, requester, chaincode)
+            .await
+        {
+            warn!(
+                session_id = %hex::encode(session_id),
+                error = %e,
+                "Co-signing an approved sign request failed"
+            );
+            self.send_session_error(
+                &from,
+                "signing_failed",
+                "co-signing failed after approval",
+                session_id,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     fn recheck_approval(
@@ -2509,7 +2552,7 @@ impl KfpNode {
     #[allow(clippy::too_many_arguments)]
     async fn request_signature_inner(
         &self,
-        mut message: Vec<u8>,
+        message: Vec<u8>,
         message_type: &str,
         structured_payload: Option<Vec<u8>>,
         derivation_path: Vec<u32>,
@@ -2569,16 +2612,26 @@ impl KfpNode {
         let capability = required_capability(taproot_tweak.as_ref(), wallet_chain.as_ref());
         let mut excluded: Vec<u16> = self.prune_unresponsive_cosigners(capability).await;
         let mut last_error: Option<String> = None;
-        for attempt in 0..MAX_FAILOVER_ATTEMPTS {
+        // A co-signer that announces wallet chains but does not know this one
+        // refuses at once. Such a refusal excludes it without using up a
+        // failover attempt, so the request can reach the co-signers that do,
+        // up to one refusal per other member of the group and
+        // CHAIN_DISCOVERY_BUDGET of such rounds in all. Legacy requests carry
+        // no chain and fail over as before.
+        let mut chain_refusals_left = if wallet_chain.is_some() {
+            usize::from(self.share.metadata.total_shares.saturating_sub(1))
+        } else {
+            0
+        };
+        let mut chain_discovery_spent = Duration::ZERO;
+        let mut attempt = 0;
+        let mut round = 0;
+        while attempt < MAX_FAILOVER_ATTEMPTS {
             let last = attempt + 1 == MAX_FAILOVER_ATTEMPTS;
-            let round_message = if last {
-                std::mem::take(&mut message)
-            } else {
-                message.clone()
-            };
+            let started = tokio::time::Instant::now();
             let result = self
                 .signing_round(
-                    round_message,
+                    message.clone(),
                     message_type,
                     structured_payload.clone(),
                     derivation_path.clone(),
@@ -2587,15 +2640,38 @@ impl KfpNode {
                     chaincode,
                     &excluded,
                     logical_id,
-                    attempt,
+                    round,
                 )
                 .await;
+            round += 1;
+            let elapsed = started.elapsed();
 
             match result {
                 Ok(sig) => return Ok(sig),
                 Err(SigningRoundError {
                     error: FrostNetError::Timeout(reason),
                     attempted,
+                    chain_unavailable: true,
+                }) if chain_refusal_is_free(
+                    chain_refusals_left,
+                    chain_discovery_spent,
+                    elapsed,
+                ) =>
+                {
+                    chain_refusals_left -= 1;
+                    chain_discovery_spent += elapsed;
+                    warn!(
+                        excluded = ?attempted,
+                        "co-signer does not know the wallet chain; excluding it and selecting another"
+                    );
+                    last_error = Some(reason);
+                    excluded.extend(attempted);
+                    continue;
+                }
+                Err(SigningRoundError {
+                    error: FrostNetError::Timeout(reason),
+                    attempted,
+                    ..
                 }) if !last => {
                     last_error = Some(reason);
                     // Fail over on ANY round timeout while retries remain. The
@@ -2617,6 +2693,7 @@ impl KfpNode {
                         );
                         excluded.extend(attempted);
                     }
+                    attempt += 1;
                 }
                 Err(SigningRoundError {
                     error: FrostNetError::InsufficientPeers { .. },
@@ -3080,9 +3157,11 @@ impl KfpNode {
                         offending = ?failure.offending_index,
                         "peer reported non-recoverable signing error; excluding and failing over"
                     );
+                    let chain_unavailable = refused_for_wallet_chain(&failure);
                     Err(SigningRoundError {
                         error: FrostNetError::Timeout(failure.error),
                         attempted,
+                        chain_unavailable,
                     })
                 }
             }
@@ -3115,6 +3194,7 @@ impl KfpNode {
                 Err(SigningRoundError {
                     error: FrostNetError::Timeout("Signing request timed out".into()),
                     attempted: unresponsive,
+                    chain_unavailable: false,
                 })
             }
         }
@@ -3162,6 +3242,31 @@ mod tests {
     /// A regression returning `None` for every input would force a full
     /// pool wipe every time; a regression returning a wrong index would
     /// scope cleanup at the wrong peer.
+    /// A wallet-chain refusal uses up no failover attempt only while both the
+    /// count and the time budget hold, this round's time included, so a peer
+    /// that delays its refusal is charged an attempt.
+    #[test]
+    fn a_slow_chain_refusal_is_charged_as_an_attempt() {
+        let ms = Duration::from_millis;
+        assert!(chain_refusal_is_free(3, Duration::ZERO, ms(5)));
+        assert!(chain_refusal_is_free(1, ms(2_000), ms(1_000)));
+        assert!(!chain_refusal_is_free(0, Duration::ZERO, ms(5)));
+        assert!(!chain_refusal_is_free(
+            3,
+            Duration::ZERO,
+            CHAIN_DISCOVERY_BUDGET + ms(1)
+        ));
+        assert!(!chain_refusal_is_free(3, ms(2_500), ms(501)));
+        assert!(!chain_refusal_is_free(3, Duration::MAX, Duration::ZERO));
+        assert_eq!(
+            MAX_SIGNING_REQUEST_DURATION,
+            LIVENESS_PING_TIMEOUT
+                + CHAIN_DISCOVERY_BUDGET
+                + APPROVAL_ROUND_HARD_CAP * MAX_FAILOVER_ATTEMPTS as u32
+                + Duration::from_secs(5)
+        );
+    }
+
     #[test]
     fn parse_offending_peer_extracts_index_from_trailing_annotation() {
         assert_eq!(parse_offending_peer("error (peer 3)"), Some(3));
@@ -5215,6 +5320,44 @@ mod approval_tests {
         assert_eq!(
             codes(&errors_sent_to(&node, &keys).await, &session_id),
             vec!["stale_nonce".to_string()]
+        );
+    }
+
+    /// An approval decided at once is followed by a continuation that fails,
+    /// here on a full session table, and the requester is told rather than
+    /// left to wait out its round.
+    #[tokio::test]
+    async fn an_immediate_approval_that_cannot_continue_is_reported() {
+        let node = recording_node();
+        let (keys, peer) = approval_peer(true);
+        let from = peer.pubkey;
+        node.peers.write().add_peer(peer);
+        {
+            let mut sessions = node.sessions.write();
+            let mut full = false;
+            for i in 0..=u16::MAX {
+                let mut message = [0xEEu8; 32];
+                message[..2].copy_from_slice(&i.to_be_bytes());
+                let id = derive_session_id_salted(&message, &[1, 2], 2, &[]);
+                if let Err(e) =
+                    sessions.get_or_create_session_salted(id, message.to_vec(), 2, vec![1, 2], &[])
+                {
+                    assert!(e.to_string().contains("Too many active sessions"), "{e}");
+                    full = true;
+                    break;
+                }
+            }
+            assert!(full);
+        }
+
+        let request = request_for(&node, [0xA1; 32], 0);
+        let session_id = request.session_id;
+        node.handle_sign_request(from, request).await.unwrap();
+
+        assert!(node.sessions.read().get_session(&session_id).is_none());
+        assert_eq!(
+            codes(&errors_sent_to(&node, &keys).await, &session_id),
+            vec!["signing_failed".to_string()]
         );
     }
 
