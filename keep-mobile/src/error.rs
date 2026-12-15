@@ -179,6 +179,10 @@ pub enum BunkerDiscardRefusal {
     /// The only share set aside still loads and may own the settings, so the
     /// user restores it first.
     RestoreSetAsideFirst,
+    /// The only share set aside could not be checked, as when the device
+    /// was not authenticated, so the user authenticates and tries again, or
+    /// restores it.
+    SetAsideShareUnchecked,
 }
 
 impl std::fmt::Display for BunkerDiscardRefusal {
@@ -194,6 +198,9 @@ impl std::fmt::Display for BunkerDiscardRefusal {
                 "restore or discard the other set-aside share first, or select an account"
             }
             Self::RestoreSetAsideFirst => "the set-aside share still loads, restore it first",
+            Self::SetAsideShareUnchecked => {
+                "the set-aside share could not be checked, authenticate and try again, or restore it"
+            }
         })
     }
 }

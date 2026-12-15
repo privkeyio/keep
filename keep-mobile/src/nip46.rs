@@ -2385,7 +2385,10 @@ impl BunkerHandler {
     /// the global relay config that names its owner may not read, so
     /// otherwise this is refused until the other share is restored or
     /// discarded, or an account is selected. The one share set aside is
-    /// probed, and refused while it still loads, so it is restored first.
+    /// probed, and the discard runs only once the platform confirms it lost,
+    /// so the platform must have its probe cipher set for this call when
+    /// exactly one share is set aside. One that still loads is restored
+    /// first, and one that could not be checked is refused until it can.
     /// With an account active, a record that loads and goes to another
     /// account held or set aside is refused too, so that account's clients
     /// and the global grants are not lost from this one.
@@ -3320,7 +3323,7 @@ fn load_or_create_bunker_keys(
 impl BunkerHandler {
     /// For `discard_unreadable_bunker_record` with no account active: refuses
     /// unless no account is held and at most one share is set aside, and
-    /// that share does not load, so the record can belong to no other
+    /// that share is confirmed lost, so the record can belong to no other
     /// account and to none that can still be selected. The pointer is not
     /// consulted
     /// then: with nothing held it names that share or no account, and when it
@@ -3346,12 +3349,19 @@ impl BunkerHandler {
         if distinct.len() > 1 {
             return refused(BunkerDiscardRefusal::OtherShareSetAside);
         }
-        // A share that still loads is restored and its account used instead,
-        // as the record may be its own.
+        // The record may be the set-aside share's own, so it goes only once
+        // that share is confirmed lost. One that still loads is restored and
+        // its account used instead.
         for key in &set_aside {
-            if let crate::storage::ShareProbe::Loads { data } = self.mobile.probe_share(key) {
-                drop(Zeroizing::new(data));
-                return refused(BunkerDiscardRefusal::RestoreSetAsideFirst);
+            match self.mobile.probe_share(key) {
+                crate::storage::ShareProbe::Lost => {}
+                crate::storage::ShareProbe::Loads { data } => {
+                    drop(Zeroizing::new(data));
+                    return refused(BunkerDiscardRefusal::RestoreSetAsideFirst);
+                }
+                crate::storage::ShareProbe::Unknown => {
+                    return refused(BunkerDiscardRefusal::SetAsideShareUnchecked);
+                }
             }
         }
         Ok(())
@@ -3921,6 +3931,9 @@ mod tests {
         quarantine_list_fails: AtomicBool,
         /// Set-aside groups whose probe finds the share still loads.
         restorable: Mutex<Vec<String>>,
+        /// Set-aside groups whose probe cannot tell, as when the device was
+        /// not authenticated.
+        unchecked: Mutex<Vec<String>>,
     }
 
     impl MemStorage {
@@ -4001,6 +4014,9 @@ mod tests {
                 return Ok(crate::storage::ShareProbe::Loads {
                     data: b"share".to_vec(),
                 });
+            }
+            if self.unchecked.lock().unwrap().contains(&key) {
+                return Ok(crate::storage::ShareProbe::Unknown);
             }
             Ok(if self.quarantined.lock().unwrap().contains(&key) {
                 crate::storage::ShareProbe::Lost
@@ -11079,6 +11095,130 @@ mod tests {
                 }
             }
         }
+    }
+
+    // With nothing held and the one set-aside share not checked, as when the
+    // device was not authenticated, that share may still own the old record,
+    // so the discard is refused and nothing changes. Once the platform
+    // confirms it lost the discard goes through.
+    #[test]
+    fn a_discard_with_the_one_set_aside_share_unchecked_is_refused() {
+        let (mem, handler) = nothing_held(&[&group()], None);
+        mem.unchecked.lock().unwrap().push(group());
+        let mut before = mem.data.lock().unwrap().clone();
+
+        let result = handler.discard_unreadable_bunker_record(None);
+
+        assert_refused(&result, BunkerDiscardRefusal::SetAsideShareUnchecked);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+
+        mem.unchecked.lock().unwrap().clear();
+        handler.discard_unreadable_bunker_record(None).unwrap();
+        before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
+        assert_eq!(
+            *mem.data.lock().unwrap(),
+            before,
+            "only the old record goes"
+        );
+    }
+
+    // With an account active, an old record that does not load or names a
+    // malformed account is discarded, but global grants scoped to another
+    // account held or set aside stay, and the next move gives them to that
+    // account alone. Grants scoped to the active account or to none go with
+    // the record as before.
+    #[test]
+    fn a_discard_keeps_global_grants_scoped_to_another_account() {
+        for unloadable in [false, true] {
+            for (scope, keeps, b_set_aside) in [
+                (Some(GROUP_B), true, false),
+                (Some(GROUP_B), true, true),
+                (Some(GROUP), false, false),
+                (None, false, false),
+            ] {
+                let mem = Arc::new(MemStorage::default());
+                mem.hold(&[&group(), &group_b()]);
+                mem.set_active_share_key(Some(group())).unwrap();
+                let storage: Arc<dyn SecureStorage> = mem.clone();
+                let client = nostr_sdk::Keys::generate().public_key();
+                let mut legacy = write_legacy(&storage, &client, scope);
+                if unloadable {
+                    mem.corrupt(crate::BUNKER_CONFIG_STORAGE_KEY);
+                } else {
+                    legacy.migrated_to = Some("not-a-key".into());
+                    persist_bunker_config(&storage, crate::BUNKER_CONFIG_STORAGE_KEY, &legacy)
+                        .unwrap();
+                }
+                if b_set_aside {
+                    mem.quarantine_share_by_key(group_b()).unwrap();
+                }
+                let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+                let handler = BunkerHandler::new(Arc::clone(&mobile));
+                let case = format!(
+                    "unloadable {unloadable} scope {:?} set aside {b_set_aside}",
+                    scope.map(hex::encode)
+                );
+
+                handler
+                    .discard_unreadable_bunker_record(Some(group()))
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+
+                assert!(old_record_bytes(&mem).is_none(), "{case}");
+                if !keeps {
+                    assert_global_grants_cleared(&storage);
+                    continue;
+                }
+                assert_eq!(grants_of(&storage, None), vec![client.to_hex()], "{case}");
+                *mem.unreadable.lock().unwrap() = None;
+                mobile.get_bunker_config().unwrap();
+                assert_global_grants_cleared(&storage);
+                assert!(grants_of(&storage, Some(&group())).is_empty(), "{case}");
+                assert_eq!(
+                    grants_of(&storage, Some(&group_b())),
+                    vec![client.to_hex()],
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    // With an account active, an old record that loads with no account named
+    // and is held back by the accounts it may not go to is refused as a
+    // storage fault while the account its grants' scope names cannot be
+    // told, and nothing changes.
+    #[test]
+    fn a_discard_whose_record_owner_cannot_be_told_is_refused() {
+        let mem = Arc::new(MemStorage::default());
+        mem.hold(&[&group(), &group_b()]);
+        mem.set_active_share_key(Some(group())).unwrap();
+        let storage: Arc<dyn SecureStorage> = mem.clone();
+        write_legacy(
+            &storage,
+            &nostr_sdk::Keys::generate().public_key(),
+            Some(GROUP_B),
+        );
+        mem.corrupt(crate::BUNKER_OLD_RECORD_DISOWNED_KEY);
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        let faulting = Arc::clone(&mem);
+        *mem.on_load.lock().unwrap() = Some((
+            crate::relay_config_key(None),
+            Box::new(move || {
+                faulting
+                    .registry_faults
+                    .store(usize::MAX, Ordering::Release);
+            }),
+        ));
+        let before = mem.data.lock().unwrap().clone();
+
+        let result = handler.discard_unreadable_bunker_record(Some(group()));
+
+        assert!(
+            matches!(&result, Err(KeepMobileError::StorageError { msg })
+                if msg == "The account the bunker settings from before accounts go to cannot be told"),
+            "{result:?}"
+        );
+        assert_eq!(*mem.data.lock().unwrap(), before);
     }
 
     // With an account active, an old record that goes to that account is

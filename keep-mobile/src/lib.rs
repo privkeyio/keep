@@ -6340,8 +6340,9 @@ impl KeepMobile {
     /// an old device-wide record that is there but does not load, names a
     /// malformed account, or names none while the global relay config that
     /// would name it does not load, or while the accounts it may not go to
-    /// cannot be read, and the global grants when they can be read, so it
-    /// holds no account back. With `active`, the account active for the
+    /// cannot be read, and the global grants when they can be read and are
+    /// not scoped to another account, so it holds no account back. With
+    /// `active`, the account active for the
     /// discard, a record that loads and goes to another account held or set
     /// aside is refused with `BunkerDiscardRefused`, writing nothing.
     pub(crate) fn discard_unreadable_old_bunker_config(
@@ -6393,27 +6394,53 @@ impl KeepMobile {
                     )?;
                 }
                 tracing::warn!("discarding the bunker config from before accounts, which cannot be given to an account");
-                self.drop_old_bunker_config(global.ok().flatten().as_mut())?;
-                self.forget_disowned_groups();
-                self.bunker_config_migrated
-                    .store(true, std::sync::atomic::Ordering::Release);
-                Ok(())
+                self.drop_old_bunker_record_for_discard(global.ok().flatten(), active)
             }
             Err(KeepMobileError::StorageNotFound) => Ok(()),
             // Unreadable cannot be told apart from a transient fault, so it is discarded only on this explicit reset.
             Err(e) => {
                 tracing::warn!(error = %e, "discarding the unreadable bunker config from before accounts");
-                let mut global =
-                    persistence::load_relay_config(&self.storage, &relay_config_key(None))
-                        .ok()
-                        .flatten();
-                self.drop_old_bunker_config(global.as_mut())?;
-                self.forget_disowned_groups();
-                self.bunker_config_migrated
-                    .store(true, std::sync::atomic::Ordering::Release);
-                Ok(())
+                let global = persistence::load_relay_config(&self.storage, &relay_config_key(None))
+                    .ok()
+                    .flatten();
+                self.drop_old_bunker_record_for_discard(global, active)
             }
         }
+    }
+
+    /// The deletes of `discard_unreadable_old_bunker_config`: the old record,
+    /// and the grants in `global` unless their scope names an account held
+    /// or set aside other than `active`, or one that cannot be told. Grants
+    /// left are for `run_bunker_migration` to move to the account their
+    /// scope names, so it is not marked done then. Callers hold
+    /// `bunker_config_lock` and `relay_config_lock`.
+    fn drop_old_bunker_record_for_discard(
+        &self,
+        mut global: Option<persistence::StoredRelayConfig>,
+        active: Option<&str>,
+    ) -> Result<(), KeepMobileError> {
+        let scoped_elsewhere = global
+            .as_ref()
+            .and_then(|g| g.bunker_permissions_scope.as_deref())
+            .and_then(scope_group)
+            .filter(|group| Some(group.as_str()) != active)
+            .is_some_and(|group| {
+                !matches!(
+                    self.held_account(group),
+                    Ok(BunkerAccount::NotHeld | BunkerAccount::None)
+                )
+            });
+        if scoped_elsewhere {
+            tracing::warn!("leaving the global bunker grants for the account their scope names");
+            global = None;
+        }
+        self.drop_old_bunker_config(global.as_mut())?;
+        self.forget_disowned_groups();
+        if !scoped_elsewhere {
+            self.bunker_config_migrated
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
     }
 
     /// For a discard of the device-wide bunker record that loads, with
