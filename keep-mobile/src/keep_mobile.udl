@@ -49,6 +49,15 @@ interface KeepMobileError {
     BunkerLegacyMarksPending();
     BunkerLegacyMarksUnreadable();
     BunkerRevokesUnreadable();
+    BunkerDiscardRefused(BunkerDiscardRefusal reason);
+};
+
+enum BunkerDiscardRefusal {
+    "OtherAccountHeld",
+    "ActiveShareSetAside",
+    "OtherShareSetAside",
+    "RestoreSetAsideFirst",
+    "SetAsideShareUnchecked",
 };
 
 dictionary ShareMetadataInfo {

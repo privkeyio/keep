@@ -36,7 +36,7 @@ pub use audit::{
     SigningAuditStorage, SigningDecision, SigningRequestType,
 };
 pub use dkg::{DkgProgressCallback, DkgResult};
-pub use error::KeepMobileError;
+pub use error::{BunkerDiscardRefusal, KeepMobileError};
 pub use nip46::{
     parse_bunker_url, BunkerApprovalRequest, BunkerCallbacks, BunkerHandler, BunkerLogEvent,
     BunkerStatus, ParsedBunkerUrl,
@@ -5705,11 +5705,7 @@ impl KeepMobile {
         if self.is_quarantined(&group)? {
             return Ok(BunkerAccount::SetAside(group));
         }
-        let held = self
-            .held_groups_with_legacy()
-            .ok_or_else(|| KeepMobileError::StorageError {
-                msg: "The share registry cannot be read".into(),
-            })?;
+        let held = self.read_held_groups_with_legacy()?;
         Ok(if held.contains(&group) {
             BunkerAccount::Held(group)
         } else {
@@ -6120,11 +6116,7 @@ impl KeepMobile {
     /// sorted. An error when they cannot all be read, which includes a
     /// legacy single share reported present whose group does not read.
     fn every_bunker_account(&self) -> Result<Vec<String>, KeepMobileError> {
-        let mut held =
-            self.held_groups_with_legacy()
-                .ok_or_else(|| KeepMobileError::StorageError {
-                    msg: "The share registry cannot be read".into(),
-                })?;
+        let mut held = self.read_held_groups_with_legacy()?;
         for key in self.storage.list_quarantined_share_keys()? {
             if validate_hex_pubkey(&key).is_ok() {
                 held.insert(key.to_ascii_lowercase());
@@ -6348,9 +6340,15 @@ impl KeepMobile {
     /// an old device-wide record that is there but does not load, names a
     /// malformed account, or names none while the global relay config that
     /// would name it does not load, or while the accounts it may not go to
-    /// cannot be read, and the global grants when they can be read, so it
-    /// holds no account back.
-    pub(crate) fn discard_unreadable_old_bunker_config(&self) -> Result<(), KeepMobileError> {
+    /// cannot be read, and the global grants when they can be read and are
+    /// not scoped to another account, so it holds no account back. With
+    /// `active`, the account active for the
+    /// discard, a record that loads and goes to another account held or set
+    /// aside is refused with `BunkerDiscardRefused`, writing nothing.
+    pub(crate) fn discard_unreadable_old_bunker_config(
+        &self,
+        active: Option<&str>,
+    ) -> Result<(), KeepMobileError> {
         let _bunker = self
             .bunker_config_lock
             .lock()
@@ -6366,47 +6364,119 @@ impl KeepMobile {
             Ok(data) => {
                 let data = Zeroizing::new(data);
                 let global = persistence::load_relay_config(&self.storage, &relay_config_key(None));
-                let stuck = match serde_json::from_slice::<persistence::StoredBunkerConfig>(&data) {
-                    Ok(mut old) => {
-                        let stuck = match old.migrated_to.as_deref() {
-                            Some(group) => validate_hex_pubkey(group).is_err(),
-                            None => global.is_err(),
-                        };
-                        for secret in [old.transport_secret.as_mut(), old.connect_secret.as_mut()]
-                            .into_iter()
-                            .flatten()
-                        {
-                            secret.zeroize();
+                let migrated_to =
+                    match serde_json::from_slice::<persistence::StoredBunkerConfig>(&data) {
+                        Ok(mut old) => {
+                            for secret in
+                                [old.transport_secret.as_mut(), old.connect_secret.as_mut()]
+                                    .into_iter()
+                                    .flatten()
+                            {
+                                secret.zeroize();
+                            }
+                            Some(old.migrated_to)
                         }
-                        stuck
-                    }
-                    Err(_) => true,
+                        Err(_) => None,
+                    };
+                let stuck = match &migrated_to {
+                    Some(Some(group)) => validate_hex_pubkey(group).is_err(),
+                    Some(None) => global.is_err(),
+                    None => true,
                 } || self.disowned_groups().is_err();
                 if !stuck {
                     return Ok(());
                 }
+                if let (Some(active), Some(migrated_to)) = (active, &migrated_to) {
+                    self.refuse_discard_of_another_accounts_record(
+                        active,
+                        migrated_to.as_deref(),
+                        global.as_ref().ok().map(Option::as_ref),
+                    )?;
+                }
                 tracing::warn!("discarding the bunker config from before accounts, which cannot be given to an account");
-                self.drop_old_bunker_config(global.ok().flatten().as_mut())?;
-                self.forget_disowned_groups();
-                self.bunker_config_migrated
-                    .store(true, std::sync::atomic::Ordering::Release);
-                Ok(())
+                self.drop_old_bunker_record_for_discard(global.ok().flatten(), active)
             }
             Err(KeepMobileError::StorageNotFound) => Ok(()),
             // Unreadable cannot be told apart from a transient fault, so it is discarded only on this explicit reset.
             Err(e) => {
                 tracing::warn!(error = %e, "discarding the unreadable bunker config from before accounts");
-                let mut global =
-                    persistence::load_relay_config(&self.storage, &relay_config_key(None))
-                        .ok()
-                        .flatten();
-                self.drop_old_bunker_config(global.as_mut())?;
-                self.forget_disowned_groups();
-                self.bunker_config_migrated
-                    .store(true, std::sync::atomic::Ordering::Release);
-                Ok(())
+                let global = persistence::load_relay_config(&self.storage, &relay_config_key(None))
+                    .ok()
+                    .flatten();
+                self.drop_old_bunker_record_for_discard(global, active)
             }
         }
+    }
+
+    /// The deletes of `discard_unreadable_old_bunker_config`: the old record,
+    /// and the grants in `global` unless their scope names an account held
+    /// or set aside other than `active`, or one that cannot be told. Grants
+    /// left are for `run_bunker_migration` to move to the account their
+    /// scope names, so it is not marked done then. Callers hold
+    /// `bunker_config_lock` and `relay_config_lock`.
+    fn drop_old_bunker_record_for_discard(
+        &self,
+        mut global: Option<persistence::StoredRelayConfig>,
+        active: Option<&str>,
+    ) -> Result<(), KeepMobileError> {
+        let scoped_elsewhere = global
+            .as_ref()
+            .and_then(|g| g.bunker_permissions_scope.as_deref())
+            .and_then(scope_group)
+            .filter(|group| Some(group.as_str()) != active)
+            .is_some_and(|group| {
+                !matches!(
+                    self.held_account(group),
+                    Ok(BunkerAccount::NotHeld | BunkerAccount::None)
+                )
+            });
+        if scoped_elsewhere {
+            tracing::warn!("leaving the global bunker grants for the account their scope names");
+            global = None;
+        }
+        self.drop_old_bunker_config(global.as_mut())?;
+        self.forget_disowned_groups();
+        if !scoped_elsewhere {
+            self.bunker_config_migrated
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// For a discard of the device-wide bunker record that loads, with
+    /// `active` the account active for it: refuses when the record goes to
+    /// another account held or set aside, as its move would decide from
+    /// `migrated_to`, else from `global`, the global relay config when it
+    /// reads. An owner that cannot be told while it could be is refused too.
+    /// Callers hold `bunker_config_lock` and `relay_config_lock`.
+    fn refuse_discard_of_another_accounts_record(
+        &self,
+        active: &str,
+        migrated_to: Option<&str>,
+        global: Option<Option<&persistence::StoredRelayConfig>>,
+    ) -> Result<(), KeepMobileError> {
+        let owner = match (migrated_to, global) {
+            (Some(group), _) if validate_hex_pubkey(group).is_ok() => group.to_ascii_lowercase(),
+            (Some(_), _) | (None, None) => return Ok(()),
+            (None, Some(global)) => match self.old_bunker_config_owner(global) {
+                Ok(Some(group)) => group,
+                Ok(None) => return Ok(()),
+                Err(()) => return Err(KeepMobileError::StorageError {
+                    msg:
+                        "The account the bunker settings from before accounts go to cannot be told"
+                            .into(),
+                }),
+            },
+        };
+        if owner.eq_ignore_ascii_case(active) {
+            return Ok(());
+        }
+        let reason = match self.held_account(owner)? {
+            BunkerAccount::Held(_) => BunkerDiscardRefusal::OtherAccountHeld,
+            BunkerAccount::SetAside(_) => BunkerDiscardRefusal::OtherShareSetAside,
+            BunkerAccount::NotHeld | BunkerAccount::None => return Ok(()),
+        };
+        Err(KeepMobileError::BunkerDiscardRefused { reason })
     }
 
     /// Before `group`'s share is deleted, moves the device-wide bunker record
@@ -9114,12 +9184,29 @@ impl KeepMobile {
     /// The groups held here, counting a legacy single share the registry may
     /// not list, or `None` when they cannot all be read.
     fn held_groups_with_legacy(&self) -> Option<std::collections::HashSet<String>> {
-        let mut held: std::collections::HashSet<String> =
-            held_groups(&self.storage)?.into_iter().collect();
+        self.read_held_groups_with_legacy().ok()
+    }
+
+    /// `held_groups_with_legacy`, with an error naming what did not read.
+    fn read_held_groups_with_legacy(
+        &self,
+    ) -> Result<std::collections::HashSet<String>, KeepMobileError> {
+        let mut held: std::collections::HashSet<String> = held_groups(&self.storage)
+            .ok_or_else(|| KeepMobileError::StorageError {
+                msg: "The share registry cannot be read".into(),
+            })?
+            .into_iter()
+            .collect();
         if self.storage.has_share() {
-            held.insert(hex::encode(self.storage.get_share_metadata()?.group_pubkey));
+            let meta =
+                self.storage
+                    .get_share_metadata()
+                    .ok_or_else(|| KeepMobileError::StorageError {
+                        msg: "The legacy share's metadata cannot be read".into(),
+                    })?;
+            held.insert(hex::encode(meta.group_pubkey));
         }
-        Some(held)
+        Ok(held)
     }
 
     fn resolve_active_share(&self) -> Result<String, KeepMobileError> {
