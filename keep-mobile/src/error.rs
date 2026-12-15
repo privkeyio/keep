@@ -154,6 +154,48 @@ pub enum KeepMobileError {
     /// replaces it.
     #[error("The bunker revokes still owed cannot be read")]
     BunkerRevokesUnreadable,
+
+    /// `discard_unreadable_bunker_record` refused to discard the bunker
+    /// settings from before per-account state, since another account may own
+    /// them. Nothing changed. `reason` says what the user can do first.
+    /// Storage faults are `StorageError`, never this.
+    #[error("The bunker settings from before accounts were not discarded: {reason}")]
+    BunkerDiscardRefused { reason: BunkerDiscardRefusal },
+}
+
+/// Why `discard_unreadable_bunker_record` refused, in
+/// `KeepMobileError::BunkerDiscardRefused`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum BunkerDiscardRefusal {
+    /// Another account held here may own the settings, so the user selects
+    /// that account first.
+    OtherAccountHeld,
+    /// No account is active and the account the pointer names is set aside,
+    /// so the user selects another account or restores it.
+    ActiveShareSetAside,
+    /// Another set-aside share may own the settings, so the user restores or
+    /// discards it first, or selects an account.
+    OtherShareSetAside,
+    /// The only share set aside still loads and may own the settings, so the
+    /// user restores it first.
+    RestoreSetAsideFirst,
+}
+
+impl std::fmt::Display for BunkerDiscardRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OtherAccountHeld => {
+                "another account held here may own them, select that account first"
+            }
+            Self::ActiveShareSetAside => {
+                "the active share is set aside, select another account or restore it"
+            }
+            Self::OtherShareSetAside => {
+                "restore or discard the other set-aside share first, or select an account"
+            }
+            Self::RestoreSetAsideFirst => "the set-aside share still loads, restore it first",
+        })
+    }
 }
 
 impl From<keep_frost_net::FrostNetError> for KeepMobileError {
@@ -251,6 +293,13 @@ mod tests {
         assert_eq!(
             KeepMobileError::BunkerRevokesUnreadable.to_string(),
             "The bunker revokes still owed cannot be read"
+        );
+        assert_eq!(
+            KeepMobileError::BunkerDiscardRefused {
+                reason: super::BunkerDiscardRefusal::RestoreSetAsideFirst
+            }
+            .to_string(),
+            "The bunker settings from before accounts were not discarded: the set-aside share still loads, restore it first"
         );
     }
 }
