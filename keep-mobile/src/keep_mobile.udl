@@ -58,6 +58,7 @@ enum BunkerDiscardRefusal {
     "OtherShareSetAside",
     "RestoreSetAsideFirst",
     "SetAsideShareUnchecked",
+    "SetAsideShareChanged",
 };
 
 dictionary ShareMetadataInfo {

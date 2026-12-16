@@ -173,8 +173,8 @@ pub enum BunkerDiscardRefusal {
     /// No account is active and the account the pointer names is set aside,
     /// so the user selects another account or restores it.
     ActiveShareSetAside,
-    /// Another set-aside share may own the settings, so the user restores or
-    /// discards it first, or selects an account.
+    /// Another set-aside share may own the settings, so the user restores it
+    /// first, or selects an account.
     OtherShareSetAside,
     /// The only share set aside still loads and may own the settings, so the
     /// user restores it first.
@@ -183,6 +183,10 @@ pub enum BunkerDiscardRefusal {
     /// was not authenticated, so the user authenticates and tries again, or
     /// restores it.
     SetAsideShareUnchecked,
+    /// The only share set aside is not the one the platform named as
+    /// unlocked, as when the shares set aside changed since it read them, so
+    /// the platform reads them again and asks the user again.
+    SetAsideShareChanged,
 }
 
 impl std::fmt::Display for BunkerDiscardRefusal {
@@ -195,11 +199,14 @@ impl std::fmt::Display for BunkerDiscardRefusal {
                 "the active share is set aside, select another account or restore it"
             }
             Self::OtherShareSetAside => {
-                "restore or discard the other set-aside share first, or select an account"
+                "restore the other set-aside share first, or select an account"
             }
             Self::RestoreSetAsideFirst => "the set-aside share still loads, restore it first",
             Self::SetAsideShareUnchecked => {
                 "the set-aside share could not be checked, authenticate and try again, or restore it"
+            }
+            Self::SetAsideShareChanged => {
+                "the set-aside share changed, review it and try again"
             }
         })
     }
