@@ -243,8 +243,9 @@ pub struct WalletDescriptorVersionInfo {
     pub external_descriptor: String,
     pub internal_descriptor: String,
     pub created_at: u64,
-    /// Whether this is the group's latest version, the one
-    /// `wallet_descriptor_list` shows.
+    /// Whether this is the highest stored version. That is the one
+    /// `wallet_descriptor_list` shows, except after a delete that stopped
+    /// partway, which can leave replaced versions with no latest listed.
     pub is_latest: bool,
     /// Hex id of the wallet chain the co-signer signs on for this version,
     /// set exactly when it does: the version is a BIP-86 wallet of the group
@@ -279,9 +280,11 @@ pub struct WalletDescriptorVersions {
     pub legacy_chain_id_hex: Option<String>,
     /// Hex id of the wallet chain stored with the running co-signer's own
     /// share, which it also signs on, when that chain is not already a
-    /// version's or the legacy one. Reflects the node running now: `None` when
-    /// no node is running, when it runs for another group, when its share
-    /// carries no chain, or when the chains are unavailable.
+    /// version's or the legacy one. Taken from the chains the node resolves
+    /// at call time: `None` when no node is running, when it runs for another
+    /// group, when its share carries no chain, or when it resolves no chain
+    /// (as when the chains are unavailable). Query again after the node
+    /// starts or stops.
     pub share_chain_id_hex: Option<String>,
     /// True when the stored versions leave the wallet chains unknown: some
     /// name a network that does not parse and none of the rest is a BIP-86

@@ -698,6 +698,18 @@ impl KfpNode {
         Ok(chaincodes)
     }
 
+    /// The [`crate::wallet_chain_id`] of every wallet chain this node signs on,
+    /// resolved as a signing request resolves them, never the chaincodes. It
+    /// reads the stored versions through the node's source, so it takes no
+    /// lock beyond the brief one on the last read.
+    pub fn known_wallet_chain_ids(&self) -> Result<Vec<[u8; 32]>> {
+        Ok(self
+            .known_wallet_chaincodes()?
+            .iter()
+            .map(crate::wallet_chain_id)
+            .collect())
+    }
+
     /// The chaincode a request at `path` naming `wallet_chain` derives under,
     /// from this node's own state: the known chaincode whose
     /// [`crate::wallet_chain_id`] it is, or the legacy one when it names none.

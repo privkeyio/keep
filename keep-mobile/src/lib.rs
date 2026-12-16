@@ -1481,30 +1481,23 @@ fn wallet_descriptor_source(
     })
 }
 
-/// The chain id of the running node's own share chaincode for `group`, the way
-/// the node adds it to the stored chains: only for the node's group, never
-/// while the stored chains are unavailable, and only when it is not already a
-/// listed version's chain or the legacy one.
+/// The one wallet chain id in the running node's set, as it resolves the
+/// chains it signs on, that no listed version or the legacy chain already
+/// names: the chain stored with its share. `None` when the node resolves no
+/// chain (`Err`, as when the stored chains are unavailable) or names none
+/// beyond the listed ones.
 fn running_share_chain_id(
     listed: &WalletDescriptorVersions,
-    group: &[u8; 32],
-    running: Option<([u8; 32], Option<[u8; 32]>)>,
+    node_chain_ids: Option<keep_frost_net::Result<Vec<[u8; 32]>>>,
 ) -> Option<String> {
-    if listed.chains_unavailable {
-        return None;
-    }
-    let (node_group, chain_id) = running?;
-    if &node_group != group {
-        return None;
-    }
-    let chain_id = hex::encode(chain_id?);
-    let known = listed
-        .versions
-        .iter()
-        .filter_map(|v| v.wallet_chain_id_hex.as_deref())
-        .chain(listed.legacy_chain_id_hex.as_deref())
-        .any(|id| id == chain_id);
-    (!known).then_some(chain_id)
+    node_chain_ids?.ok()?.iter().map(hex::encode).find(|id| {
+        !listed
+            .versions
+            .iter()
+            .filter_map(|v| v.wallet_chain_id_hex.as_deref())
+            .chain(listed.legacy_chain_id_hex.as_deref())
+            .any(|listed_id| listed_id == id)
+    })
 }
 
 /// Every stored version of each group's descriptor, oldest first within a
@@ -3660,14 +3653,14 @@ impl KeepMobile {
             share_chain_id_hex: None,
             chains_unavailable: chains.is_none(),
         };
-        let running = self.runtime.block_on(async {
-            self.node
-                .read()
-                .await
-                .as_ref()
-                .map(|node| (*node.group_pubkey(), node.share_wallet_chain_id()))
-        });
-        listed.share_chain_id_hex = running_share_chain_id(&listed, &group, running);
+        // The Arc is cloned out so the node lock is released before the node
+        // reads the stored versions through its source.
+        let node = self
+            .runtime
+            .block_on(async { self.node.read().await.clone() })
+            .filter(|node| node.group_pubkey() == &group);
+        listed.share_chain_id_hex =
+            running_share_chain_id(&listed, node.map(|node| node.known_wallet_chain_ids()));
         Ok(listed)
     }
 
@@ -10091,11 +10084,51 @@ mod import_teardown_tests {
             None,
             None,
         )
-        .unwrap();
+        .unwrap()
+        .with_wallet_descriptor_source(wallet_descriptor_source(Arc::clone(&mobile.storage)));
         mobile
             .runtime
             .block_on(async { *mobile.node.write().await = Some(Arc::new(node)) });
         group
+    }
+
+    /// The listing for the running node's `group`, checked against the chains
+    /// the node itself resolves: every id it signs on is listed once across
+    /// the versions, the legacy chain and the share chain, and a node that
+    /// resolves none is reported as unavailable.
+    fn listed_as_the_node_resolves(
+        mobile: &KeepMobile,
+        group: &[u8; 32],
+    ) -> WalletDescriptorVersions {
+        let listed = mobile
+            .wallet_descriptor_versions(hex::encode(group))
+            .unwrap();
+        let node = mobile
+            .runtime
+            .block_on(async { mobile.node.read().await.clone() })
+            .unwrap();
+        match node.known_wallet_chain_ids() {
+            Ok(ids) => {
+                assert!(!listed.chains_unavailable);
+                let mut node_ids: Vec<String> = ids.iter().map(hex::encode).collect();
+                let mut listed_ids: Vec<String> = listed
+                    .versions
+                    .iter()
+                    .filter_map(|v| v.wallet_chain_id_hex.clone())
+                    .chain(listed.legacy_chain_id_hex.clone())
+                    .chain(listed.share_chain_id_hex.clone())
+                    .collect();
+                node_ids.sort();
+                listed_ids.sort();
+                listed_ids.dedup();
+                assert_eq!(listed_ids, node_ids);
+            }
+            Err(_) => {
+                assert!(listed.chains_unavailable);
+                assert_eq!(listed.share_chain_id_hex, None);
+            }
+        }
+        listed
     }
 
     // The running co-signer also signs on the chain stored with its share, so
@@ -10117,9 +10150,10 @@ mod import_teardown_tests {
         assert_eq!(listed(&other).share_chain_id_hex, None, "no node");
 
         let group = run_node_with_chaincode(&mobile, |_| Some(share_chain));
-        assert_eq!(listed(&group).share_chain_id_hex, chain_hex(&share_chain));
+        let resolved = |group: &[u8; 32]| listed_as_the_node_resolves(&mobile, group);
+        assert_eq!(resolved(&group).share_chain_id_hex, chain_hex(&share_chain));
         persistence::persist_descriptor(&storage, &bip86_on(&group, &a, 1)).unwrap();
-        let matching = listed(&group);
+        let matching = resolved(&group);
         assert_eq!(matching.versions[0].wallet_chain_id_hex, chain_hex(&a));
         assert_eq!(matching.share_chain_id_hex, chain_hex(&share_chain));
         assert_eq!(listed(&other).share_chain_id_hex, None, "other group");
@@ -10128,23 +10162,26 @@ mod import_teardown_tests {
         let mut odd = bip86_on(&group, &a, 1);
         odd.network = "not-a-network".into();
         persistence::persist_descriptor(&storage, &odd).unwrap();
-        let unavailable = listed(&group);
-        assert!(unavailable.chains_unavailable);
-        assert_eq!(unavailable.share_chain_id_hex, None, "unavailable");
+        let unavailable = resolved(&group);
+        assert!(unavailable.chains_unavailable, "unavailable");
 
         let group = run_node_with_chaincode(&mobile, |_| Some(a));
         persistence::persist_descriptor(&storage, &bip86_on(&group, &a, 1)).unwrap();
-        assert_eq!(listed(&group).share_chain_id_hex, None, "a version's chain");
+        assert_eq!(
+            resolved(&group).share_chain_id_hex,
+            None,
+            "a version's chain"
+        );
 
         let group = run_node_with_chaincode(&mobile, |g| {
             Some(keep_core::frost_bip32::legacy_chaincode(g))
         });
-        let on_legacy = listed(&group);
+        let on_legacy = resolved(&group);
         assert!(on_legacy.legacy_chain_id_hex.is_some());
         assert_eq!(on_legacy.share_chain_id_hex, None, "the legacy chain");
 
         let group = run_node_with_chaincode(&mobile, |_| None);
-        assert_eq!(listed(&group).share_chain_id_hex, None, "no share chain");
+        assert_eq!(resolved(&group).share_chain_id_hex, None, "no share chain");
     }
 
     // A backup carries every stored version of a group's descriptor, the way a
