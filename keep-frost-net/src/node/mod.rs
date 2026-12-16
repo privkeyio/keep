@@ -12,7 +12,9 @@ mod transport;
 
 pub use psbt::PsbtSessionSnapshot;
 pub(crate) use signing::SIGNING_ROUND_TIMEOUT;
-pub use signing::{APPROVAL_ROUND_HARD_CAP, MAX_FAILOVER_ATTEMPTS, MAX_SIGNING_REQUEST_DURATION};
+pub use signing::{
+    WalletChainIds, APPROVAL_ROUND_HARD_CAP, MAX_FAILOVER_ATTEMPTS, MAX_SIGNING_REQUEST_DURATION,
+};
 pub(crate) use transport::{require_accepted, NostrTransport};
 pub use transport::{CosignTransport, RelayHealth, RelayHealthStatus};
 
@@ -5171,37 +5173,5 @@ mod tests {
         KfpNode::new(dealer_shares(8, 9).remove(0), vec![relay_url])
             .await
             .unwrap();
-    }
-
-    #[cfg(feature = "testing")]
-    #[test]
-    fn known_wallet_chain_ids_names_each_chain_by_id() {
-        let node_with = |chaincode: Option<[u8; 32]>| {
-            let (mut shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
-                .generate("chain")
-                .unwrap();
-            let mut share = shares.remove(0);
-            share.metadata.wallet_chaincode = chaincode;
-            KfpNode::with_transport(
-                share,
-                crate::test_support::MemoryBus::new().transport() as Arc<dyn CosignTransport>,
-                None,
-                None,
-            )
-            .unwrap()
-        };
-        let node = node_with(None);
-        let legacy = crate::wallet_chain_id(&keep_core::frost_bip32::legacy_chaincode(
-            node.group_pubkey(),
-        ));
-        assert_eq!(node.known_wallet_chain_ids().unwrap(), vec![legacy]);
-        let node = node_with(Some([0x42; 32]));
-        let legacy = crate::wallet_chain_id(&keep_core::frost_bip32::legacy_chaincode(
-            node.group_pubkey(),
-        ));
-        assert_eq!(
-            node.known_wallet_chain_ids().unwrap(),
-            vec![legacy, crate::wallet_chain_id(&[0x42; 32])]
-        );
     }
 }

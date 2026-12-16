@@ -1481,25 +1481,6 @@ fn wallet_descriptor_source(
     })
 }
 
-/// The one wallet chain id in the running node's set, as it resolves the
-/// chains it signs on, that no listed version or the legacy chain already
-/// names: the chain stored with its share. `None` when the node resolves no
-/// chain (`Err`, as when the stored chains are unavailable) or names none
-/// beyond the listed ones.
-fn running_share_chain_id(
-    listed: &WalletDescriptorVersions,
-    node_chain_ids: Option<keep_frost_net::Result<Vec<[u8; 32]>>>,
-) -> Option<String> {
-    node_chain_ids?.ok()?.iter().map(hex::encode).find(|id| {
-        !listed
-            .versions
-            .iter()
-            .filter_map(|v| v.wallet_chain_id_hex.as_deref())
-            .chain(listed.legacy_chain_id_hex.as_deref())
-            .any(|listed_id| listed_id == id)
-    })
-}
-
 /// Every stored version of each group's descriptor, oldest first within a
 /// group, as a core vault backs up its versions, so a restore here or on a
 /// vault keeps the chains of replaced versions. An app that keeps only the
@@ -3604,6 +3585,16 @@ impl KeepMobile {
                 }
             })?;
         let chains = keep_bitcoin::frost_psbt::group_wallet_chaincodes(&group, &versions).ok();
+        // The running node resolves the same snapshot, without a read of its
+        // own or a change to the chains it last read. The Arc is cloned out
+        // so the node lock is not held while it resolves.
+        let share_chain_id_hex = self
+            .runtime
+            .block_on(async { self.node.read().await.clone() })
+            .filter(|node| node.group_pubkey() == &group)
+            .and_then(|node| node.wallet_chain_ids_for(&versions).ok())
+            .and_then(|ids| ids.share_chain_id)
+            .map(hex::encode);
         let chain_id =
             |chaincode: &[u8; 32]| hex::encode(keep_frost_net::wallet_chain_id(chaincode));
         let latest = versions.len().checked_sub(1);
@@ -3647,21 +3638,12 @@ impl KeepMobile {
                         .any(|v| v.wallet_chain_id_hex.as_deref() == Some(legacy_id.as_str()))
             })
             .map(|_| legacy_id.clone());
-        let mut listed = WalletDescriptorVersions {
+        Ok(WalletDescriptorVersions {
             versions,
             legacy_chain_id_hex,
-            share_chain_id_hex: None,
+            share_chain_id_hex,
             chains_unavailable: chains.is_none(),
-        };
-        // The Arc is cloned out so the node lock is released before the node
-        // reads the stored versions through its source.
-        let node = self
-            .runtime
-            .block_on(async { self.node.read().await.clone() })
-            .filter(|node| node.group_pubkey() == &group);
-        listed.share_chain_id_hex =
-            running_share_chain_id(&listed, node.map(|node| node.known_wallet_chain_ids()));
-        Ok(listed)
+        })
     }
 
     pub fn wallet_descriptor_export(
@@ -10070,6 +10052,18 @@ mod import_teardown_tests {
         mobile: &KeepMobile,
         chaincode_of: impl FnOnce(&[u8; 32]) -> Option<[u8; 32]>,
     ) -> [u8; 32] {
+        run_node_with_source(
+            mobile,
+            chaincode_of,
+            wallet_descriptor_source(Arc::clone(&mobile.storage)),
+        )
+    }
+
+    fn run_node_with_source(
+        mobile: &KeepMobile,
+        chaincode_of: impl FnOnce(&[u8; 32]) -> Option<[u8; 32]>,
+        source: keep_frost_net::WalletDescriptorSource,
+    ) -> [u8; 32] {
         use keep_core::frost::{ThresholdConfig, TrustedDealer};
         let (mut shares, _) = TrustedDealer::new(ThresholdConfig::new(2, 2).unwrap())
             .generate("chain")
@@ -10085,7 +10079,7 @@ mod import_teardown_tests {
             None,
         )
         .unwrap()
-        .with_wallet_descriptor_source(wallet_descriptor_source(Arc::clone(&mobile.storage)));
+        .with_wallet_descriptor_source(source);
         mobile
             .runtime
             .block_on(async { *mobile.node.write().await = Some(Arc::new(node)) });
@@ -10107,10 +10101,15 @@ mod import_teardown_tests {
             .runtime
             .block_on(async { mobile.node.read().await.clone() })
             .unwrap();
-        match node.known_wallet_chain_ids() {
+        let versions = wallet_descriptor_source(Arc::clone(&mobile.storage))(group).unwrap();
+        match node.wallet_chain_ids_for(&versions) {
             Ok(ids) => {
                 assert!(!listed.chains_unavailable);
-                let mut node_ids: Vec<String> = ids.iter().map(hex::encode).collect();
+                assert_eq!(
+                    listed.share_chain_id_hex,
+                    ids.share_chain_id.map(hex::encode)
+                );
+                let mut node_ids: Vec<String> = ids.chain_ids.iter().map(hex::encode).collect();
                 let mut listed_ids: Vec<String> = listed
                     .versions
                     .iter()
@@ -10182,6 +10181,32 @@ mod import_teardown_tests {
 
         let group = run_node_with_chaincode(&mobile, |_| None);
         assert_eq!(resolved(&group).share_chain_id_hex, None, "no share chain");
+    }
+
+    // The listing resolves the share chain over the versions it read itself,
+    // never over a read of the node's own, so a store that changes between
+    // the two (here a node source that names another chain) cannot get its
+    // chain labeled as the share's or drop the share's.
+    #[test]
+    fn wallet_descriptor_versions_labels_the_share_chain_from_one_read() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        let (a, moved, share_chain) = ([7u8; 32], [8u8; 32], [9u8; 32]);
+        let group = run_node_with_source(
+            &mobile,
+            |_| Some(share_chain),
+            Arc::new(move |group: &[u8; 32]| {
+                Ok(vec![keep_frost_net::test_support::bip86_wallet_version(
+                    group, &moved, 2,
+                )])
+            }),
+        );
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &a, 1)).unwrap();
+        let listed = mobile
+            .wallet_descriptor_versions(hex::encode(group))
+            .unwrap();
+        assert_eq!(listed.versions[0].wallet_chain_id_hex, chain_hex(&a));
+        assert_eq!(listed.share_chain_id_hex, chain_hex(&share_chain));
     }
 
     // A backup carries every stored version of a group's descriptor, the way a
