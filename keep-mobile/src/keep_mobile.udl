@@ -200,8 +200,6 @@ dictionary WalletDescriptorInfo {
 dictionary WalletDescriptorVersionInfo {
     u32 version;
     string network;
-    string external_descriptor;
-    string internal_descriptor;
     u64 created_at;
     boolean is_latest;
     string? wallet_chain_id_hex;

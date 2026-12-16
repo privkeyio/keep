@@ -3601,7 +3601,7 @@ impl KeepMobile {
         let versions: Vec<WalletDescriptorVersionInfo> = versions
             .into_iter()
             .enumerate()
-            .map(|(i, d)| {
+            .map(|(i, mut d)| {
                 let chaincode = keep_bitcoin::parse_network(&d.network)
                     .ok()
                     .and_then(|network| {
@@ -3616,11 +3616,11 @@ impl KeepMobile {
                     (Some(chains), Some(c)) if chains.contains(&*c) => Some(chain_id(&c)),
                     _ => None,
                 };
+                d.external_descriptor.zeroize();
+                d.internal_descriptor.zeroize();
                 WalletDescriptorVersionInfo {
                     version: d.version,
                     network: d.network,
-                    external_descriptor: d.external_descriptor,
-                    internal_descriptor: d.internal_descriptor,
                     created_at: d.created_at,
                     is_latest: Some(i) == latest,
                     wallet_chain_id_hex,
@@ -9928,9 +9928,10 @@ mod import_teardown_tests {
                 .collect::<Vec<_>>(),
             vec![(1, false, "regtest"), (2, true, "regtest")]
         );
+        let latest = &mobile.wallet_descriptor_list()[0];
         assert_eq!(
-            listed.versions[1].external_descriptor,
-            mobile.wallet_descriptor_list()[0].external_descriptor
+            (listed.versions[1].version, &listed.versions[1].network),
+            (latest.version, &latest.network)
         );
         let resolved: Vec<Option<String>> = known_chains(&storage, &group)
             .iter()

@@ -235,13 +235,12 @@ impl std::fmt::Debug for WalletDescriptorInfo {
 }
 
 /// One stored version of a group's wallet descriptor, as the FROST co-signer
-/// reads it.
-#[derive(uniffi::Record, Clone)]
+/// reads it. The descriptors themselves are left out: each carries an xpub
+/// with its chaincode, and the chain id says which chain the version is on.
+#[derive(uniffi::Record, Clone, Debug)]
 pub struct WalletDescriptorVersionInfo {
     pub version: u32,
     pub network: String,
-    pub external_descriptor: String,
-    pub internal_descriptor: String,
     pub created_at: u64,
     /// Whether this is the highest stored version. That is the one
     /// `wallet_descriptor_list` shows, except after a delete that stopped
@@ -252,20 +251,6 @@ pub struct WalletDescriptorVersionInfo {
     /// on a network that parses and the stored versions leave the chains
     /// available. Two versions on one chain carry the same id.
     pub wallet_chain_id_hex: Option<String>,
-}
-
-impl std::fmt::Debug for WalletDescriptorVersionInfo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WalletDescriptorVersionInfo")
-            .field("version", &self.version)
-            .field("network", &self.network)
-            .field("external_descriptor", &"[redacted]")
-            .field("internal_descriptor", &"[redacted]")
-            .field("created_at", &self.created_at)
-            .field("is_latest", &self.is_latest)
-            .field("wallet_chain_id_hex", &self.wallet_chain_id_hex)
-            .finish()
-    }
 }
 
 /// Every stored version of a group's wallet descriptor and the wallet chains
