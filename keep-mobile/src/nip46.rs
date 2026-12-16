@@ -2383,12 +2383,19 @@ impl BunkerHandler {
     /// aside, as on a device whose last share is set aside, whatever the
     /// pointer names. Any account held or set aside may own the record, as
     /// the global relay config that names its owner may not read, so
-    /// otherwise this is refused until the other share is restored or
-    /// discarded, or an account is selected. The one share set aside is
-    /// probed, and the discard runs only once the platform confirms it lost,
-    /// so the platform must have its probe cipher set for this call when
-    /// exactly one share is set aside. One that still loads is restored
-    /// first, and one that could not be checked is refused until it can.
+    /// otherwise this is refused until the other share is restored or an
+    /// account is selected. The one share set aside is probed, and the
+    /// discard runs only once the platform confirms it lost, so the platform
+    /// must have its probe cipher set for this call when exactly one share
+    /// is set aside. One that still loads is restored first, and one that
+    /// could not be checked is refused until it can. `expected_set_aside` is
+    /// the group pubkey hex, as `list_quarantined_shares` lists it, of the
+    /// set-aside share the platform unlocked its probe cipher for. When it
+    /// is given and the one share set aside is another, this is refused with
+    /// `SetAsideShareChanged` before any probe, so the platform reads the
+    /// list again and asks the user again. It is ignored with an `account`
+    /// or an account active, but one that is not 64 hex characters is
+    /// `InvalidShare` first, as for other group pubkeys.
     /// With an account active, a record that loads and goes to another
     /// account held or set aside is refused too, so that account's clients
     /// and the global grants are not lost from this one.
@@ -2396,18 +2403,22 @@ impl BunkerHandler {
     /// Each refusal is `BunkerDiscardRefused` with its reason, changing
     /// nothing. `StorageError` is a storage fault, such as the accounts held
     /// or set aside not reading, or a platform delete failing.
-    #[uniffi::method(default(account = None))]
+    #[uniffi::method(default(account = None, expected_set_aside = None))]
     pub fn discard_unreadable_bunker_record(
         &self,
         account: Option<String>,
+        expected_set_aside: Option<String>,
     ) -> Result<(), KeepMobileError> {
+        if let Some(expected) = expected_set_aside.as_deref() {
+            crate::network::validate_hex_pubkey(expected)?;
+        }
         let _shares = self.mobile.share_locks();
         let active = match account.as_deref() {
             Some(account) => Some(self.mobile.require_bunker_group(Some(account))?),
             None => match self.mobile.resolve_bunker_account() {
                 Ok(crate::BunkerAccount::Held(group)) => Some(group),
                 pointed => {
-                    self.refuse_discard_with_another_owner(pointed)?;
+                    self.refuse_discard_with_another_owner(pointed, expected_set_aside.as_deref())?;
                     None
                 }
             },
@@ -3324,8 +3335,10 @@ impl BunkerHandler {
     /// For `discard_unreadable_bunker_record` with no account active: refuses
     /// unless no account is held and at most one share is set aside, and
     /// that share is confirmed lost, so the record can belong to no other
-    /// account and to none that can still be selected. The pointer is not
-    /// consulted
+    /// account and to none that can still be selected. With `expected`, the
+    /// one share set aside must be that group or this is refused before the
+    /// probe, since the platform's probe cipher is for that share. The
+    /// pointer is not consulted
     /// then: with nothing held it names that share or no account, and when it
     /// will not read, is malformed or names an account that is gone, only
     /// adding a share replaces it, so refusing on it would hold the record
@@ -3333,6 +3346,7 @@ impl BunkerHandler {
     fn refuse_discard_with_another_owner(
         &self,
         pointed: Result<crate::BunkerAccount, KeepMobileError>,
+        expected: Option<&str>,
     ) -> Result<(), KeepMobileError> {
         let refused = |reason| Err(KeepMobileError::BunkerDiscardRefused { reason });
         if !self.mobile.read_held_groups_with_legacy()?.is_empty() {
@@ -3348,6 +3362,14 @@ impl BunkerHandler {
             .collect();
         if distinct.len() > 1 {
             return refused(BunkerDiscardRefusal::OtherShareSetAside);
+        }
+        if let Some(expected) = expected {
+            if set_aside
+                .iter()
+                .any(|key| !key.eq_ignore_ascii_case(expected))
+            {
+                return refused(BunkerDiscardRefusal::SetAsideShareChanged);
+            }
         }
         // The record may be the set-aside share's own, so it goes only once
         // that share is confirmed lost. One that still loads is restored and
@@ -9802,7 +9824,7 @@ mod tests {
             assert!(config_of(&storage, &group()).is_none());
 
             BunkerHandler::new(Arc::clone(&mobile))
-                .discard_unreadable_bunker_record(None)
+                .discard_unreadable_bunker_record(None, None)
                 .unwrap();
             assert!(old_record_bytes(&mem).is_none());
             assert!(mobile
@@ -10311,13 +10333,13 @@ mod tests {
         assert!(handler.revoke_all_clients(None).is_err());
         assert!(old_record_bytes(&mem).is_some());
         assert!(matches!(
-            handler.discard_unreadable_bunker_record(Some(group_b())),
+            handler.discard_unreadable_bunker_record(Some(group_b()), None),
             Err(KeepMobileError::BunkerConfigChanged)
         ));
         assert!(old_record_bytes(&mem).is_some());
 
         handler
-            .discard_unreadable_bunker_record(Some(group()))
+            .discard_unreadable_bunker_record(Some(group()), None)
             .unwrap();
         assert!(old_record_bytes(&mem).is_none());
         handler.revoke_all_clients(None).unwrap();
@@ -10482,7 +10504,9 @@ mod tests {
             "another account",
         );
 
-        handler.discard_unreadable_bunker_record(None).unwrap();
+        handler
+            .discard_unreadable_bunker_record(None, None)
+            .unwrap();
         assert!(mobile
             .get_bunker_config()
             .unwrap()
@@ -10765,7 +10789,9 @@ mod tests {
         no_account_active(&mobile);
         let mut before = mem.data.lock().unwrap().clone();
 
-        handler.discard_unreadable_bunker_record(None).unwrap();
+        handler
+            .discard_unreadable_bunker_record(None, None)
+            .unwrap();
 
         assert!(old_record_bytes(&mem).is_none());
         before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
@@ -10804,7 +10830,7 @@ mod tests {
 
         for account in [group(), group().to_uppercase(), group_b()] {
             assert!(matches!(
-                handler.discard_unreadable_bunker_record(Some(account)),
+                handler.discard_unreadable_bunker_record(Some(account), None),
                 Err(KeepMobileError::BunkerConfigChanged)
             ));
         }
@@ -10831,7 +10857,7 @@ mod tests {
             let handler = BunkerHandler::new(Arc::clone(&mobile));
             let before = mem.data.lock().unwrap().clone();
 
-            let result = handler.discard_unreadable_bunker_record(None);
+            let result = handler.discard_unreadable_bunker_record(None, None);
             if unreadable {
                 assert!(
                     matches!(&result, Err(KeepMobileError::StorageError { msg })
@@ -10868,7 +10894,7 @@ mod tests {
             no_account_active(&mobile);
             let before = mem.data.lock().unwrap().clone();
 
-            let result = handler.discard_unreadable_bunker_record(None);
+            let result = handler.discard_unreadable_bunker_record(None, None);
 
             assert_refused(&result, BunkerDiscardRefusal::OtherAccountHeld);
             assert_eq!(*mem.data.lock().unwrap(), before, "{pointer:?}");
@@ -10902,7 +10928,7 @@ mod tests {
         let before = mem.data.lock().unwrap().clone();
         mem.registry_faults.store(100, Ordering::Release);
 
-        let result = handler.discard_unreadable_bunker_record(None);
+        let result = handler.discard_unreadable_bunker_record(None, None);
 
         assert!(
             matches!(&result, Err(KeepMobileError::StorageError { msg })
@@ -10928,7 +10954,7 @@ mod tests {
             let (mem, handler) = nothing_held(&set_aside, pointer.as_deref());
             let before = mem.data.lock().unwrap().clone();
 
-            let result = handler.discard_unreadable_bunker_record(None);
+            let result = handler.discard_unreadable_bunker_record(None, None);
 
             assert_refused(&result, BunkerDiscardRefusal::OtherShareSetAside);
             assert_eq!(*mem.data.lock().unwrap(), before);
@@ -10967,7 +10993,7 @@ mod tests {
             let mut before = mem.data.lock().unwrap().clone();
 
             handler
-                .discard_unreadable_bunker_record(None)
+                .discard_unreadable_bunker_record(None, None)
                 .unwrap_or_else(|e| {
                     panic!("{set_aside:?} {pointer:?} unreadable {unreadable}: {e:?}")
                 });
@@ -10994,7 +11020,7 @@ mod tests {
         mem.restorable.lock().unwrap().push(group());
         let before = mem.data.lock().unwrap().clone();
 
-        let result = handler.discard_unreadable_bunker_record(None);
+        let result = handler.discard_unreadable_bunker_record(None, None);
 
         assert_refused(&result, BunkerDiscardRefusal::RestoreSetAsideFirst);
         assert_eq!(*mem.data.lock().unwrap(), before);
@@ -11010,7 +11036,7 @@ mod tests {
         mem.quarantine_list_fails.store(true, Ordering::Release);
         let before = mem.data.lock().unwrap().clone();
 
-        let result = handler.discard_unreadable_bunker_record(None);
+        let result = handler.discard_unreadable_bunker_record(None, None);
 
         assert!(
             matches!(&result, Err(KeepMobileError::StorageError { msg })
@@ -11030,7 +11056,7 @@ mod tests {
         mem.legacy_unreadable.store(true, Ordering::Release);
         let before = mem.data.lock().unwrap().clone();
 
-        let result = handler.discard_unreadable_bunker_record(None);
+        let result = handler.discard_unreadable_bunker_record(None, None);
 
         assert!(
             matches!(&result, Err(KeepMobileError::StorageError { msg })
@@ -11072,7 +11098,7 @@ mod tests {
                     let before = mem.data.lock().unwrap().clone();
                     let case = format!("scope {by_scope} set aside {set_aside} named {named}");
 
-                    let result = handler.discard_unreadable_bunker_record(named.then(group));
+                    let result = handler.discard_unreadable_bunker_record(named.then(group), None);
 
                     let expected = if set_aside {
                         BunkerDiscardRefusal::OtherShareSetAside
@@ -11089,7 +11115,7 @@ mod tests {
                     mem.hold(&[&group()]);
                     mem.quarantined.lock().unwrap().clear();
                     handler
-                        .discard_unreadable_bunker_record(named.then(group))
+                        .discard_unreadable_bunker_record(named.then(group), None)
                         .unwrap_or_else(|e| panic!("{case}, other gone: {e:?}"));
                     assert!(old_record_bytes(&mem).is_none(), "{case}");
                 }
@@ -11107,19 +11133,205 @@ mod tests {
         mem.unchecked.lock().unwrap().push(group());
         let mut before = mem.data.lock().unwrap().clone();
 
-        let result = handler.discard_unreadable_bunker_record(None);
+        let result = handler.discard_unreadable_bunker_record(None, None);
 
         assert_refused(&result, BunkerDiscardRefusal::SetAsideShareUnchecked);
         assert_eq!(*mem.data.lock().unwrap(), before);
 
         mem.unchecked.lock().unwrap().clear();
-        handler.discard_unreadable_bunker_record(None).unwrap();
+        handler
+            .discard_unreadable_bunker_record(None, None)
+            .unwrap();
         before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
         assert_eq!(
             *mem.data.lock().unwrap(),
             before,
             "only the old record goes"
         );
+    }
+
+    // With nothing held and the app naming the one set-aside share it
+    // unlocked, in either case, that share is probed as without a name: one
+    // not checked is refused, one that still loads is restored first, and one
+    // confirmed lost lets the discard go through.
+    #[test]
+    fn a_discard_naming_the_one_set_aside_share_probes_it() {
+        let set_aside = hex::encode([0xabu8; 32]);
+        for named in [set_aside.clone(), set_aside.to_uppercase()] {
+            let (mem, handler) = nothing_held(&[&set_aside], None);
+            let mut before = mem.data.lock().unwrap().clone();
+
+            mem.unchecked.lock().unwrap().push(set_aside.clone());
+            let result = handler.discard_unreadable_bunker_record(None, Some(named.clone()));
+            assert_refused(&result, BunkerDiscardRefusal::SetAsideShareUnchecked);
+            mem.unchecked.lock().unwrap().clear();
+
+            mem.restorable.lock().unwrap().push(set_aside.clone());
+            let result = handler.discard_unreadable_bunker_record(None, Some(named.clone()));
+            assert_refused(&result, BunkerDiscardRefusal::RestoreSetAsideFirst);
+            mem.restorable.lock().unwrap().clear();
+            assert_eq!(*mem.data.lock().unwrap(), before, "{named}");
+
+            handler
+                .discard_unreadable_bunker_record(None, Some(named.clone()))
+                .unwrap_or_else(|e| panic!("{named}: {e:?}"));
+            before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
+            assert_eq!(*mem.data.lock().unwrap(), before, "{named}");
+        }
+    }
+
+    // With nothing held and the one set-aside share not the one the app
+    // unlocked, as when the shares set aside changed since it read them,
+    // the discard is refused before that share is probed with the wrong
+    // cipher, even though it would read as lost, and nothing changes.
+    #[test]
+    fn a_discard_naming_another_set_aside_share_is_refused() {
+        let (mem, handler) = nothing_held(&[&group_b()], None);
+        let before = mem.data.lock().unwrap().clone();
+
+        let result = handler.discard_unreadable_bunker_record(None, Some(group()));
+
+        assert_refused(&result, BunkerDiscardRefusal::SetAsideShareChanged);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+        assert!(old_record_bytes(&mem).is_some());
+        assert_eq!(*mem.quarantined.lock().unwrap(), vec![group_b()]);
+    }
+
+    // Without a name the one set-aside share is probed whichever it is, as
+    // before: one not checked is refused, and once confirmed lost the
+    // discard goes through.
+    #[test]
+    fn a_discard_naming_no_set_aside_share_probes_the_one_there() {
+        let (mem, handler) = nothing_held(&[&group_b()], None);
+        let mut before = mem.data.lock().unwrap().clone();
+
+        mem.unchecked.lock().unwrap().push(group_b());
+        let result = handler.discard_unreadable_bunker_record(None, None);
+        assert_refused(&result, BunkerDiscardRefusal::SetAsideShareUnchecked);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+        mem.unchecked.lock().unwrap().clear();
+
+        handler
+            .discard_unreadable_bunker_record(None, None)
+            .unwrap();
+        before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+    }
+
+    // A set-aside key stored in upper case matches the name the app passes
+    // in lower case, so that share is still probed.
+    #[test]
+    fn a_discard_naming_an_upper_case_set_aside_key_probes_it() {
+        let stored = hex::encode([0xabu8; 32]).to_uppercase();
+        let named = stored.to_ascii_lowercase();
+        let (mem, handler) = nothing_held(&[&stored], None);
+        let mut before = mem.data.lock().unwrap().clone();
+
+        mem.unchecked.lock().unwrap().push(stored.clone());
+        let result = handler.discard_unreadable_bunker_record(None, Some(named.clone()));
+        assert_refused(&result, BunkerDiscardRefusal::SetAsideShareUnchecked);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+        mem.unchecked.lock().unwrap().clear();
+
+        handler
+            .discard_unreadable_bunker_record(None, Some(named))
+            .unwrap();
+        before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+    }
+
+    // Naming a set-aside share changes none of the other refusals: with two
+    // set aside, or an account held, the discard is refused as without a
+    // name, and nothing changes.
+    #[test]
+    fn a_discard_naming_a_set_aside_share_keeps_the_other_refusals() {
+        let (mem, handler) = nothing_held(&[&group(), &group_b()], None);
+        let before = mem.data.lock().unwrap().clone();
+        let result = handler.discard_unreadable_bunker_record(None, Some(group()));
+        assert_refused(&result, BunkerDiscardRefusal::OtherShareSetAside);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+
+        let (mem, storage, _) = mem_mobile();
+        mem.hold(&[&group(), &group_b()]);
+        write_legacy(
+            &storage,
+            &nostr_sdk::Keys::generate().public_key(),
+            Some(GROUP_B),
+        );
+        mem.corrupt(&crate::relay_config_key(None));
+        mem.set_active_share_key(None).unwrap();
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(Arc::clone(&mobile));
+        no_account_active(&mobile);
+        let before = mem.data.lock().unwrap().clone();
+        let result = handler.discard_unreadable_bunker_record(None, Some(group()));
+        assert_refused(&result, BunkerDiscardRefusal::OtherAccountHeld);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+    }
+
+    // With nothing held and nothing set aside, no account can own the old
+    // record, so naming a share that is no longer set aside still lets the
+    // discard go through.
+    #[test]
+    fn a_discard_naming_a_share_with_none_set_aside_goes_through() {
+        let (mem, handler) = nothing_held(&[], None);
+        let mut before = mem.data.lock().unwrap().clone();
+
+        handler
+            .discard_unreadable_bunker_record(None, Some(group()))
+            .unwrap();
+
+        before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+    }
+
+    // With an account named, the set-aside name is not checked against the
+    // shares set aside, so one naming a share that is not there does not
+    // hold the discard back.
+    #[test]
+    fn a_discard_naming_an_account_ignores_the_set_aside_name() {
+        let mem = Arc::new(MemStorage::default());
+        mem.hold(&[&group(), &group_b()]);
+        let storage: Arc<dyn SecureStorage> = mem.clone();
+        write_legacy(
+            &storage,
+            &nostr_sdk::Keys::generate().public_key(),
+            Some(GROUP),
+        );
+        mem.corrupt(crate::BUNKER_CONFIG_STORAGE_KEY);
+        mem.quarantine_share_by_key(group_b()).unwrap();
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let handler = BunkerHandler::new(mobile);
+
+        handler
+            .discard_unreadable_bunker_record(Some(group()), Some(hex::encode([0x77u8; 32])))
+            .unwrap();
+
+        assert!(old_record_bytes(&mem).is_none());
+    }
+
+    // A set-aside name that is not a 64-character hex group pubkey is
+    // refused before anything is read, with or without an account, and
+    // nothing changes, even where the discard would otherwise go through.
+    #[test]
+    fn a_discard_with_a_malformed_set_aside_name_is_refused() {
+        let short = "ab".repeat(31);
+        let not_hex = "zz".repeat(32);
+        for name in ["", short.as_str(), not_hex.as_str()] {
+            for account in [None, Some(group())] {
+                let (mem, handler) = nothing_held(&[&group()], None);
+                let before = mem.data.lock().unwrap().clone();
+
+                let result =
+                    handler.discard_unreadable_bunker_record(account.clone(), Some(name.into()));
+
+                assert!(
+                    matches!(&result, Err(KeepMobileError::InvalidShare { .. })),
+                    "{name:?} {account:?}: {result:?}"
+                );
+                assert_eq!(*mem.data.lock().unwrap(), before, "{name:?} {account:?}");
+            }
+        }
     }
 
     // With an account active, an old record that does not load or names a
@@ -11160,7 +11372,7 @@ mod tests {
                 );
 
                 handler
-                    .discard_unreadable_bunker_record(Some(group()))
+                    .discard_unreadable_bunker_record(Some(group()), None)
                     .unwrap_or_else(|e| panic!("{case}: {e:?}"));
 
                 assert!(old_record_bytes(&mem).is_none(), "{case}");
@@ -11211,7 +11423,7 @@ mod tests {
         ));
         let before = mem.data.lock().unwrap().clone();
 
-        let result = handler.discard_unreadable_bunker_record(Some(group()));
+        let result = handler.discard_unreadable_bunker_record(Some(group()), None);
 
         assert!(
             matches!(&result, Err(KeepMobileError::StorageError { msg })
@@ -11239,7 +11451,7 @@ mod tests {
             let handler = BunkerHandler::new(Arc::clone(&mobile));
 
             handler
-                .discard_unreadable_bunker_record(named.then(group))
+                .discard_unreadable_bunker_record(named.then(group), None)
                 .unwrap_or_else(|e| panic!("named {named}: {e:?}"));
 
             assert!(old_record_bytes(&mem).is_none(), "named {named}");
@@ -11278,7 +11490,9 @@ mod tests {
         ));
         let mut before = mem.data.lock().unwrap().clone();
 
-        handler.discard_unreadable_bunker_record(None).unwrap();
+        handler
+            .discard_unreadable_bunker_record(None, None)
+            .unwrap();
 
         before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
         assert_eq!(
@@ -11318,7 +11532,9 @@ mod tests {
             no_account_active(&mobile);
             let before = mem.data.lock().unwrap().clone();
 
-            handler.discard_unreadable_bunker_record(None).unwrap();
+            handler
+                .discard_unreadable_bunker_record(None, None)
+                .unwrap();
 
             assert_eq!(*mem.data.lock().unwrap(), before, "record {with_record}");
             assert_eq!(old_record_bytes(&mem).is_some(), with_record);
@@ -11915,7 +12131,7 @@ mod tests {
             Err(KeepMobileError::BunkerLegacyRecordUnreadable)
         ));
         BunkerHandler::new(Arc::clone(&mobile))
-            .discard_unreadable_bunker_record(None)
+            .discard_unreadable_bunker_record(None, None)
             .unwrap();
         assert!(old_record_bytes(&mem).is_none());
         assert!(mobile
@@ -12520,7 +12736,9 @@ mod tests {
         assert!(config_of(&storage, &imported).is_none());
         assert!(grants_of(&storage, Some(&imported)).is_empty());
 
-        handler.discard_unreadable_bunker_record(None).unwrap();
+        handler
+            .discard_unreadable_bunker_record(None, None)
+            .unwrap();
         assert!(old_record_bytes(&mem).is_none());
         assert!(mobile
             .get_bunker_config()
@@ -12902,7 +13120,9 @@ mod tests {
             handler.legacy_bunker_owner(),
             Err(KeepMobileError::BunkerLegacyRecordUnreadable)
         ));
-        handler.discard_unreadable_bunker_record(None).unwrap();
+        handler
+            .discard_unreadable_bunker_record(None, None)
+            .unwrap();
         assert_eq!(handler.legacy_bunker_owner().unwrap(), None, "discarded");
 
         let mem = Arc::new(MemStorage::default());
