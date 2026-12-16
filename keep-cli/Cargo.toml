@@ -41,6 +41,7 @@ url = "2.5"
 base64 = "0.23"
 
 frost-secp256k1-tr = "3.0.0"
+frost-core = { version = "3.0.0", default-features = false }
 p256 = { version = "0.13", features = ["ecdsa"] }
 sha2 = "0.10.9"
 

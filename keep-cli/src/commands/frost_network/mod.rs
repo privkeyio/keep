@@ -9,12 +9,11 @@ use secrecy::ExposeSecret;
 use tracing::{debug, error};
 use zeroize::Zeroize;
 
-use keep_core::error::{FrostError, KeepError, NetworkError, Result};
+use keep_core::error::{FrostError, KeepError, Result};
 use keep_core::wallet::{WalletDescriptor, INITIAL_DESCRIPTOR_VERSION};
 use keep_core::Keep;
 
 use crate::output::Output;
-use crate::signer::HardwareSigner;
 
 use super::get_password;
 
@@ -31,6 +30,7 @@ pub use duress::{
     cmd_frost_network_duress_clear, cmd_frost_network_duress_provision,
     DEFAULT_DURESS_CLEAR_DELAY_SECS,
 };
+pub(crate) use hardware::round2;
 pub use hardware::{cmd_frost_network_nonce_precommit, cmd_frost_network_sign_hardware};
 
 /// Fixed OPRF unlock input (the design's fixed label). Both provisioning and
@@ -911,26 +911,19 @@ pub fn cmd_frost_network_sign(
     }
 
     if let Some(device) = hardware {
-        let (threshold, participants) = match (threshold, participants) {
-            (Some(t), Some(p)) => (t, p),
-            _ => {
-                let mut signer = HardwareSigner::new(device).map_err(|e| {
-                    KeepError::NetworkErr(NetworkError::connection(format!("hardware: {e}")))
-                })?;
-                let info = signer.get_share_info(group_npub).map_err(|e| {
-                    KeepError::FrostErr(FrostError::session(format!(
-                        "failed to get share info: {e}"
-                    )))
-                })?;
-                (
-                    threshold.unwrap_or(info.threshold),
-                    participants.unwrap_or(info.participants),
-                )
-            }
-        };
+        let pinned =
+            crate::commands::frost_hardware::load_pinned_share(out, path, group_npub, share_index)?;
+        let threshold = threshold.unwrap_or(pinned.threshold());
+        let participants = participants.unwrap_or(pinned.participants());
         if threshold < 2 || threshold > participants {
             return Err(KeepError::FrostErr(FrostError::invalid_config(format!(
                 "must be 2 <= threshold ({threshold}) <= participants ({participants})"
+            ))));
+        }
+        if threshold < pinned.threshold() {
+            return Err(KeepError::FrostErr(FrostError::invalid_config(format!(
+                "threshold {threshold} is below the group's threshold {}",
+                pinned.threshold()
             ))));
         }
         return cmd_frost_network_sign_hardware(
@@ -940,6 +933,7 @@ pub fn cmd_frost_network_sign(
             message,
             relay,
             device,
+            &pinned,
             threshold,
             participants,
         );

@@ -196,6 +196,7 @@ impl NonceStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn add_nonce(&mut self, group: &str, commitment: &str) -> Result<()> {
         let group = group.to_string();
         let commitment = commitment.to_string();
@@ -237,9 +238,9 @@ impl NonceStore {
     /// could not fire. A guard whose reject depends on a second call that never
     /// happens is worse than no guard, because the call site reads as protected.
     ///
-    /// Pre-committed nonces (`add_nonce`, the kind-21106 flow) are stored
-    /// unused and are claimed here on first use, which is why this cannot simply
-    /// reject on presence.
+    /// Nonces recorded unused by `add_nonce` (once the kind-21106 pre-commit
+    /// flow, now refused for protocol 2 devices) are claimed here on first use,
+    /// which is why this cannot simply reject on presence.
     pub fn check_and_add_nonce(
         &mut self,
         group: &str,

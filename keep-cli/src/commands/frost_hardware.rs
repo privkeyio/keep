@@ -4,12 +4,12 @@
 use std::path::Path;
 
 use secrecy::ExposeSecret;
-use zeroize::Zeroizing;
 
 use keep_core::error::{KeepError, Result};
 use keep_core::Keep;
 
 use crate::output::Output;
+use crate::signer::hardware::{require_protocol, DeviceInfo, PinnedShare};
 use crate::signer::HardwareSigner;
 
 use super::{get_confirm, get_password, get_password_with_confirm};
@@ -29,15 +29,102 @@ pub fn cmd_frost_hardware_ping(out: &Output, device: &str) -> Result<()> {
     spinner.finish();
 
     let spinner = out.spinner("Sending ping...");
-    let version = signer.ping().map_err(|e| {
+    let info = signer.ping().map_err(|e| {
         KeepError::NetworkErr(keep_core::error::NetworkError::connection(format!(
             "hardware ping: {e}"
         )))
     })?;
     spinner.finish();
 
-    out.success(&format!("Hardware signer v{version} - OK"));
+    out.success(&format!(
+        "Hardware signer v{} (protocol {}) - OK",
+        info.version, info.protocol_version
+    ));
+    if let Err(e) = require_protocol(info.protocol_version) {
+        out.warn(&e.to_string());
+    }
     Ok(())
+}
+
+/// Open `device` and ping it, showing its firmware version.
+pub(crate) fn connect_device(out: &Output, device: &str) -> Result<(HardwareSigner, DeviceInfo)> {
+    let spinner = out.spinner("Connecting to hardware...");
+    let mut signer = HardwareSigner::new(device).map_err(|e| {
+        KeepError::NetworkErr(keep_core::error::NetworkError::connection(format!(
+            "hardware: {e}"
+        )))
+    })?;
+    spinner.finish();
+
+    let spinner = out.spinner("Verifying connection...");
+    let info = signer.ping().map_err(|e| {
+        KeepError::NetworkErr(keep_core::error::NetworkError::connection(format!(
+            "hardware ping: {e}"
+        )))
+    })?;
+    spinner.finish();
+    out.field("Hardware version", &info.version);
+    Ok((signer, info))
+}
+
+const SHARE_NOT_IN_VAULT: &str = "signing with a device checks every share it returns \
+     against that share in this keep vault, so the share must be in this vault. If you \
+     deleted it after a hardware import on an earlier keep, re-import it from your backup \
+     with `keep frost import`";
+
+/// Load the share a device holds from this vault: the one named by
+/// `share_index`, or the vault's only share of the group. Its identifier,
+/// verifying share and group key are what device replies are checked against.
+pub(crate) fn load_pinned_share(
+    out: &Output,
+    path: &Path,
+    group_npub: &str,
+    share_index: Option<u16>,
+) -> Result<PinnedShare> {
+    let mut keep = Keep::open(path)?;
+    let password = get_password("Enter password")?;
+
+    let spinner = out.spinner("Unlocking vault...");
+    keep.unlock(password.expose_secret())?;
+    spinner.finish();
+
+    let group_pubkey = keep_core::keys::npub_to_bytes(group_npub)?;
+    let mut indexes: Vec<u16> = keep
+        .frost_list_shares()?
+        .iter()
+        .filter(|s| {
+            s.metadata.group_pubkey == group_pubkey
+                && s.ciphersuite == keep_core::frost::Ciphersuite::Secp256k1Tr
+        })
+        .map(|s| s.metadata.identifier)
+        .collect();
+    indexes.sort_unstable();
+    let index = match share_index {
+        Some(index) if indexes.contains(&index) => index,
+        Some(index) => {
+            return Err(KeepError::KeyNotFound(format!(
+                "this vault holds no share {index} of the group; {SHARE_NOT_IN_VAULT}"
+            )))
+        }
+        None => match indexes.as_slice() {
+            [index] => *index,
+            [] => {
+                return Err(KeepError::KeyNotFound(format!(
+                    "this vault holds no share of the group; {SHARE_NOT_IN_VAULT}"
+                )))
+            }
+            _ => {
+                return Err(KeepError::InvalidInput(format!(
+                    "this vault holds shares {indexes:?} of the group; pass --share \
+                         with the index of the one on the device"
+                )))
+            }
+        },
+    };
+    let share = keep.frost_get_share_by_index(&group_pubkey, index)?;
+    PinnedShare::from_share(&share).map_err(|e| {
+        KeepError::FrostErr(keep_core::error::FrostError::invalid_share(e.to_string()))
+    })
 }
 
 pub fn cmd_frost_hardware_list(out: &Output, device: Option<&str>) -> Result<()> {
@@ -104,9 +191,10 @@ fn enumerate_and_list(out: &Output) -> Result<()> {
         out.field("Probing", candidate);
         match HardwareSigner::with_timeout(candidate, PROBE_TIMEOUT) {
             Ok(mut signer) => match signer.ping() {
-                Ok(version) => {
+                Ok(info) => {
                     found += 1;
-                    out.field("  Version", &version);
+                    out.field("  Version", &info.version);
+                    out.field("  Protocol", &info.protocol_version.to_string());
                     match signer.list_shares() {
                         Ok(shares) => {
                             if shares.is_empty() {
@@ -171,8 +259,6 @@ pub fn cmd_frost_hardware_import(
     group_npub: &str,
     share_index: u16,
 ) -> Result<()> {
-    use crate::signer::hardware::serialize_share_for_hardware;
-
     let mut keep = Keep::open(path)?;
     let password = get_password("Enter password")?;
 
@@ -204,71 +290,31 @@ pub fn cmd_frost_hardware_import(
     out.newline();
 
     let key_package = stored_share.key_package()?;
-    let pubkey_package = stored_share.pubkey_package()?;
-
-    let secret_share = key_package.signing_share();
-    let verifying_share = key_package.verifying_share();
-
-    let secret_serialized = secret_share.serialize();
-    let secret_bytes: Zeroizing<[u8; 32]> = Zeroizing::new(
-        secret_serialized
-            .as_slice()
-            .try_into()
-            .map_err(|_| KeepError::Frost("Invalid secret share length".into()))?,
-    );
-
-    let verifying_share_bytes = verifying_share
-        .serialize()
-        .map_err(|e| KeepError::Frost(format!("Failed to serialize verifying share: {e}")))?;
-    let mut pubkey_compressed = [0u8; 33];
-    pubkey_compressed.copy_from_slice(&verifying_share_bytes);
-
-    let group_vk = pubkey_package.verifying_key();
-    let group_vk_bytes = group_vk
-        .serialize()
-        .map_err(|e| KeepError::Frost(format!("Failed to serialize group key: {e}")))?;
-    let mut group_pubkey_compressed = [0u8; 33];
-    group_pubkey_compressed.copy_from_slice(&group_vk_bytes);
-
-    let hardware_share: Zeroizing<Vec<u8>> = Zeroizing::new(serialize_share_for_hardware(
-        &secret_bytes,
-        &pubkey_compressed,
-        &group_pubkey_compressed,
-        stored_share.metadata.identifier,
-        stored_share.metadata.total_shares,
-        stored_share.metadata.threshold,
-    ));
-
-    let share_hex: Zeroizing<String> = Zeroizing::new(hex::encode(&*hardware_share));
-
-    let spinner = out.spinner("Connecting to hardware...");
-    let mut signer = HardwareSigner::new(device).map_err(|e| {
-        KeepError::NetworkErr(keep_core::error::NetworkError::connection(format!(
-            "hardware: {e}"
-        )))
+    let pinned = PinnedShare::from_share(&stored_share).map_err(|e| {
+        KeepError::FrostErr(keep_core::error::FrostError::invalid_share(e.to_string()))
     })?;
-    spinner.finish();
 
-    let spinner = out.spinner("Verifying connection...");
-    let version = signer.ping().map_err(|e| {
-        KeepError::NetworkErr(keep_core::error::NetworkError::connection(format!(
-            "hardware ping: {e}"
-        )))
-    })?;
-    spinner.finish();
-    out.field("Hardware version", &version);
+    let (mut signer, _) = connect_device(out, device)?;
 
     let spinner = out.spinner("Importing share to hardware...");
-    signer.import_share(group_npub, &share_hex).map_err(|e| {
+    let imported =
+        signer.import_share(group_npub, &key_package, stored_share.metadata.total_shares);
+    spinner.finish();
+    let imported = imported.map_err(|e| {
         KeepError::FrostErr(keep_core::error::FrostError::invalid_share(format!(
             "import: {e}"
         )))
     })?;
-    spinner.finish();
+    pinned.check_import(&imported).map_err(|e| {
+        KeepError::FrostErr(keep_core::error::FrostError::invalid_share(format!(
+            "import: {e} with `keep frost hardware delete --device {device} --group {group_npub}`"
+        )))
+    })?;
 
     out.success("Share imported successfully");
     out.info("The share is now stored on the hardware device.");
-    out.info("You can safely delete the share from this machine.");
+    out.info("Keep it in this vault: signing with the device checks every share it returns");
+    out.info("against this share's verifying share.");
     Ok(())
 }
 
@@ -306,10 +352,12 @@ pub fn cmd_frost_hardware_delete(out: &Output, device: &str, group_npub: &str) -
 
 pub fn cmd_frost_hardware_sign(
     out: &Output,
+    path: &Path,
     device: &str,
     group_npub: &str,
     session_id_hex: &str,
-    commitments_hex: &str,
+    signing_package_hex: &str,
+    share_index: Option<u16>,
 ) -> Result<()> {
     let session_id_bytes = hex::decode(session_id_hex)
         .map_err(|_| KeepError::InvalidInput("invalid session_id hex".into()))?;
@@ -320,6 +368,12 @@ pub fn cmd_frost_hardware_sign(
     }
     let mut session_id = [0u8; 32];
     session_id.copy_from_slice(&session_id_bytes);
+    let package = hex::decode(signing_package_hex)
+        .ok()
+        .and_then(|bytes| frost_secp256k1_tr::SigningPackage::deserialize(&bytes).ok())
+        .ok_or_else(|| KeepError::InvalidInput("invalid signing package".into()))?;
+
+    let pinned = load_pinned_share(out, path, group_npub, share_index)?;
 
     out.newline();
     out.header("FROST Hardware Sign (Round 2)");
@@ -336,16 +390,23 @@ pub fn cmd_frost_hardware_sign(
     })?;
     spinner.finish();
 
+    let spend = pinned.spend_key(Vec::new(), None).map_err(|e| {
+        KeepError::FrostErr(keep_core::error::FrostError::invalid_share(e.to_string()))
+    })?;
     let spinner = out.spinner("Generating signature share...");
-    let (sig_share, index) = signer
-        .frost_sign(group_npub, &session_id, commitments_hex)
-        .map_err(|e| {
-            KeepError::FrostErr(keep_core::error::FrostError::session(format!("sign: {e}")))
-        })?;
+    let sig_share_hex = crate::commands::frost_network::round2(
+        &mut signer,
+        group_npub,
+        &session_id,
+        &pinned,
+        &spend,
+        &package,
+    );
     spinner.finish();
+    let sig_share_hex = sig_share_hex?;
 
-    out.field("Share index", &index.to_string());
-    out.field("Signature share", &hex::encode(&sig_share));
+    out.field("Share index", &pinned.index().to_string());
+    out.field("Signature share", &sig_share_hex);
     out.success("Round 2 complete");
     Ok(())
 }

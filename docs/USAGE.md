@@ -455,7 +455,7 @@ Policy decisions:
 
 ### Hardware Signing
 
-Store FROST shares on an air-gapped hardware signer. See [keep-esp32](https://github.com/privkeyio/keep-esp32) for firmware.
+Store FROST shares on an air-gapped hardware signer. See [keep-esp32](https://github.com/privkeyio/keep-esp32) for firmware. Keep speaks device protocol 2, so the device needs keep-esp32 v0.3.0 or later; `ping` shows the protocol a device speaks, and keep refuses to import to or sign with a device on any other.
 
 ```bash
 # Test connection
@@ -470,10 +470,17 @@ keep frost hardware import --device /dev/ttyACM0 --group npub1... --share 1
 # Export share from hardware (encrypted backup)
 keep frost hardware export --device /dev/ttyACM0 --group npub1... --output backup.json
 
-# Network sign using hardware (--threshold and --participants override the values read from the device)
+# Network sign using hardware (--threshold and --participants override the values of the vault share; the threshold cannot go below the group's)
 keep frost network sign --group npub1... --message <hex> --relay wss://bucket.coracle.social \
   --hardware /dev/ttyACM0 --threshold 2 --participants 3
+
+# Round 2 only: sign a hex frost-core SigningPackage for a session the device committed to
+keep frost hardware sign --device /dev/ttyACM0 --group npub1... --session-id <hex> --signing-package <hex>
 ```
+
+Keep the imported share in the vault. At import keep checks that the device stored exactly that share, and when signing it uses the share's index and verifying share from the vault, never from the device, and publishes the device's signature share only after checking it against them. When the vault holds more than one share of the group, pass `--share` with the index of the one on the device. Earlier versions of keep said the share could be deleted from the vault after a hardware import; if you did, re-import it from your backup with `keep frost import` before signing with the device.
+
+Changes from earlier versions of keep: `keep frost hardware sign` takes `--signing-package` (a frost-core `SigningPackage`) in place of `--commitments`, and it and `keep frost network sign --hardware` now unlock the vault to read the share. The device drops a signing session 30 seconds after its commitment, so peers must send their commitments within that window. `keep frost network nonce-precommit` is refused: protocol 2 firmware keeps each nonce in RAM for one session bound to its message, so commitments made ahead of time could never be used.
 
 `keep frost hardware list` without `--device` probes every `/dev/ttyACM*`, `/dev/ttyUSB*` and `/dev/cu.usbmodem*` device and lists the shares on each Keep signer it finds.
 
@@ -519,7 +526,7 @@ keep frost network dkg --group mygroup --name 'mygroup' --group-id <Group ID> \
 
 A matching group id shows the participants agree, not that the roster is right: whoever can change the command on its way to everyone can add a subkey of their own or raise the participant count, and every group id still matches. Before running it, each participant should confirm the threshold, the participant count and each peer's subkey with that peer directly. The command holds the roster in plain text, so it stays in your shell history unless you leave it out (in bash, start the line with a space when `HISTCONTROL` includes `ignorespace`).
 
-The roster stays off the relay by default because a published one is a lasting public record of the group name, the threshold, the participant count and every subkey. With `group-create --publish` the coordinator announces it as a kind 31101 event instead, and participants leave out `--participant-subkey` and `--name` so `dkg` fetches it; use a relay that stores kind 31101 events. Either way the DKG rounds pass through the relay as ephemeral events signed by the per-group subkeys, never by an identity key. Whoever watches the relay during the ceremony still sees the subkeys, the threshold, the participant count, the group public key and each participant's network address, so use a relay you trust if that link matters. Hardware DKG over relays is not supported yet.
+The roster stays off the relay by default because a published one is a lasting public record of the group name, the threshold, the participant count and every subkey. With `group-create --publish` the coordinator announces it as a kind 31101 event instead, and participants leave out `--participant-subkey` and `--name` so `dkg` fetches it; use a relay that stores kind 31101 events. Either way the DKG rounds pass through the relay as ephemeral events signed by the per-group subkeys, never by an identity key. Whoever watches the relay during the ceremony still sees the subkeys, the threshold, the participant count, the group public key and each participant's network address, so use a relay you trust if that link matters. Device protocol 2 has no on-device DKG: run the DKG in software, then move the share to the device with `keep frost hardware import`.
 
 All participants must run the command within 5 minutes. On completion, each device stores its share and outputs the group public key.
 

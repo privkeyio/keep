@@ -671,7 +671,7 @@ fn dispatch_frost_network(
         } => {
             let relay = relay.as_deref().unwrap_or(default_relay);
             commands::frost_network::cmd_frost_network_nonce_precommit(
-                out, path, &group, relay, &hardware, count,
+                &group, relay, &hardware, count,
             )
         }
         FrostNetworkCommands::HealthCheck {
@@ -762,13 +762,16 @@ fn dispatch_frost_hardware(
             device,
             group,
             session_id,
-            commitments,
+            signing_package,
+            share,
         } => commands::frost_hardware::cmd_frost_hardware_sign(
             out,
+            path,
             &device,
             &group,
             &session_id,
-            &commitments,
+            &signing_package,
+            share,
         ),
         FrostHardwareCommands::Export {
             device,
