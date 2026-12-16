@@ -197,6 +197,23 @@ dictionary WalletDescriptorInfo {
     string? policy_hash_hex;
 };
 
+dictionary WalletDescriptorVersionInfo {
+    u32 version;
+    string network;
+    string external_descriptor;
+    string internal_descriptor;
+    u64 created_at;
+    boolean is_latest;
+    string? wallet_chain_id_hex;
+};
+
+dictionary WalletDescriptorVersions {
+    sequence<WalletDescriptorVersionInfo> versions;
+    string? legacy_chain_id_hex;
+    string? share_chain_id_hex;
+    boolean chains_unavailable;
+};
+
 dictionary DeviceRegistrationInfo {
     string signer_pubkey;
     string wallet_name;
@@ -358,6 +375,9 @@ interface KeepMobile {
     void clear_certificate_pin(string hostname);
 
     sequence<WalletDescriptorInfo> wallet_descriptor_list();
+
+    [Throws=KeepMobileError]
+    WalletDescriptorVersions wallet_descriptor_versions(string group_pubkey);
 
     [Throws=KeepMobileError]
     string wallet_descriptor_export(string group_pubkey, string format);

@@ -2155,6 +2155,17 @@ impl KfpNode {
         self.share.metadata.identifier
     }
 
+    /// The [`crate::wallet_chain_id`] of the wallet chaincode stored with this
+    /// node's share, which it signs on alongside the stored versions' chains.
+    /// `None` when the share carries none.
+    pub fn share_wallet_chain_id(&self) -> Option<[u8; 32]> {
+        self.share
+            .metadata
+            .wallet_chaincode
+            .as_ref()
+            .map(crate::wallet_chain_id)
+    }
+
     /// The node's already-decrypted share material, held in memory since init.
     /// Lets callers build a local signer without re-reading and re-decrypting
     /// from storage (which, on mobile, requires a biometric-gated key that is
@@ -5171,5 +5182,29 @@ mod tests {
         KfpNode::new(dealer_shares(8, 9).remove(0), vec![relay_url])
             .await
             .unwrap();
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn share_wallet_chain_id_names_the_shares_own_chain_by_id() {
+        let node_with = |chaincode: Option<[u8; 32]>| {
+            let (mut shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+                .generate("chain")
+                .unwrap();
+            let mut share = shares.remove(0);
+            share.metadata.wallet_chaincode = chaincode;
+            KfpNode::with_transport(
+                share,
+                crate::test_support::MemoryBus::new().transport() as Arc<dyn CosignTransport>,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(node_with(None).share_wallet_chain_id(), None);
+        assert_eq!(
+            node_with(Some([0x42; 32])).share_wallet_chain_id(),
+            Some(crate::wallet_chain_id(&[0x42; 32]))
+        );
     }
 }
