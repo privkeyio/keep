@@ -2388,14 +2388,15 @@ impl BunkerHandler {
     /// discard runs only once the platform confirms it lost, so the platform
     /// must have its probe cipher set for this call when exactly one share
     /// is set aside. One that still loads is restored first, and one that
-    /// could not be checked is refused until it can. `expected_set_aside` is
-    /// the group pubkey hex, as `list_quarantined_shares` lists it, of the
-    /// set-aside share the platform unlocked its probe cipher for. When it
-    /// is given and the one share set aside is another, this is refused with
-    /// `SetAsideShareChanged` before any probe, so the platform reads the
-    /// list again and asks the user again. It is ignored with an `account`
-    /// or an account active, but one that is not 64 hex characters is
-    /// `InvalidShare` first, as for other group pubkeys.
+    /// could not be checked is refused until it can. The platform calls
+    /// `old_settings_discard_probe_target` first, unlocks its probe cipher
+    /// for the share it names if any, and passes that result back as
+    /// `expected_set_aside`. When the one share set aside is not the share
+    /// named there, or one is set aside and `None` was passed, this is
+    /// refused with `SetAsideShareChanged` before any probe, so the platform
+    /// asks again and prompts the user again. It is ignored with an
+    /// `account` or an account active, but one that is not 64 hex
+    /// characters is `InvalidShare` first, as for other group pubkeys.
     /// With an account active, a record that loads and goes to another
     /// account held or set aside is refused too, so that account's clients
     /// and the global grants are not lost from this one.
@@ -2413,18 +2414,39 @@ impl BunkerHandler {
             crate::network::validate_hex_pubkey(expected)?;
         }
         let _shares = self.mobile.share_locks();
-        let active = match account.as_deref() {
-            Some(account) => Some(self.mobile.require_bunker_group(Some(account))?),
-            None => match self.mobile.resolve_bunker_account() {
-                Ok(crate::BunkerAccount::Held(group)) => Some(group),
-                pointed => {
-                    self.refuse_discard_with_another_owner(pointed, expected_set_aside.as_deref())?;
-                    None
-                }
-            },
+        let active = match self.old_settings_discard_plan(account.as_deref())? {
+            OldSettingsDiscardPlan::ForAccount(group) => Some(group),
+            OldSettingsDiscardPlan::Refused(reason) => {
+                return Err(KeepMobileError::BunkerDiscardRefused { reason });
+            }
+            OldSettingsDiscardPlan::NoAccount { set_aside } => {
+                self.refuse_unless_set_aside_lost(&set_aside, expected_set_aside.as_deref())?;
+                None
+            }
         };
         self.mobile
             .discard_unreadable_old_bunker_config(active.as_deref())
+    }
+
+    /// The group pubkey hex of the one set-aside share that
+    /// `discard_unreadable_bunker_record` with this `account` would probe
+    /// now, as `list_quarantined_shares` lists it, so the platform unlocks
+    /// its probe cipher for that share and passes this back as its
+    /// `expected_set_aside`. `None` when nothing is set aside, or the discard
+    /// would not probe: it runs for an account, named or active, or is
+    /// refused first because another account is held or more than one share
+    /// is set aside. Reads only, under the share locks, and fails as the
+    /// discard would on the same storage faults.
+    #[uniffi::method(default(account = None))]
+    pub fn old_settings_discard_probe_target(
+        &self,
+        account: Option<String>,
+    ) -> Result<Option<String>, KeepMobileError> {
+        let _shares = self.mobile.share_locks();
+        Ok(match self.old_settings_discard_plan(account.as_deref())? {
+            OldSettingsDiscardPlan::NoAccount { set_aside } => set_aside.into_iter().next(),
+            OldSettingsDiscardPlan::ForAccount(_) | OldSettingsDiscardPlan::Refused(_) => None,
+        })
     }
 
     /// The account the bunker settings from before per-account state moved
@@ -3331,29 +3353,50 @@ fn load_or_create_bunker_keys(
     })
 }
 
+/// What `BunkerHandler::old_settings_discard_plan` found.
+enum OldSettingsDiscardPlan {
+    /// The record is discarded for this account, with nothing probed.
+    ForAccount(String),
+    /// Refused before anything is probed.
+    Refused(BunkerDiscardRefusal),
+    /// No account active, nothing held and at most one share set aside, the
+    /// keys as listed.
+    NoAccount { set_aside: Vec<String> },
+}
+
 impl BunkerHandler {
-    /// For `discard_unreadable_bunker_record` with no account active: refuses
-    /// unless no account is held and at most one share is set aside, and
-    /// that share is confirmed lost, so the record can belong to no other
-    /// account and to none that can still be selected. With `expected`, the
-    /// one share set aside must be that group or this is refused before the
-    /// probe, since the platform's probe cipher is for that share. The
-    /// pointer is not consulted
-    /// then: with nothing held it names that share or no account, and when it
-    /// will not read, is malformed or names an account that is gone, only
-    /// adding a share replaces it, so refusing on it would hold the record
-    /// back until then.
-    fn refuse_discard_with_another_owner(
+    /// What `discard_unreadable_bunker_record` and
+    /// `old_settings_discard_probe_target` find for `account`, with the share
+    /// locks held. A named account, or the account active, is the account the
+    /// record is discarded for. With no account active it is refused unless no
+    /// account is held and at most one share is set aside, so the record can
+    /// belong to no other account and to none that can still be selected.
+    /// The pointer is not consulted then: with nothing held it names that
+    /// share or no account, and when it will not read, is malformed or names
+    /// an account that is gone, only adding a share replaces it, so refusing
+    /// on it would hold the record back until then.
+    fn old_settings_discard_plan(
         &self,
-        pointed: Result<crate::BunkerAccount, KeepMobileError>,
-        expected: Option<&str>,
-    ) -> Result<(), KeepMobileError> {
-        let refused = |reason| Err(KeepMobileError::BunkerDiscardRefused { reason });
+        account: Option<&str>,
+    ) -> Result<OldSettingsDiscardPlan, KeepMobileError> {
+        let pointed = match account {
+            Some(account) => {
+                return Ok(OldSettingsDiscardPlan::ForAccount(
+                    self.mobile.require_bunker_group(Some(account))?,
+                ))
+            }
+            None => match self.mobile.resolve_bunker_account() {
+                Ok(crate::BunkerAccount::Held(group)) => {
+                    return Ok(OldSettingsDiscardPlan::ForAccount(group))
+                }
+                pointed => pointed,
+            },
+        };
         if !self.mobile.read_held_groups_with_legacy()?.is_empty() {
-            return refused(match pointed? {
+            return Ok(OldSettingsDiscardPlan::Refused(match pointed? {
                 crate::BunkerAccount::SetAside(_) => BunkerDiscardRefusal::ActiveShareSetAside,
                 _ => BunkerDiscardRefusal::OtherAccountHeld,
-            });
+            }));
         }
         let set_aside = self.mobile.list_quarantined_shares()?;
         let distinct: HashSet<String> = set_aside
@@ -3361,20 +3404,33 @@ impl BunkerHandler {
             .map(|key| key.to_ascii_lowercase())
             .collect();
         if distinct.len() > 1 {
-            return refused(BunkerDiscardRefusal::OtherShareSetAside);
+            return Ok(OldSettingsDiscardPlan::Refused(
+                BunkerDiscardRefusal::OtherShareSetAside,
+            ));
         }
-        if let Some(expected) = expected {
-            if set_aside
-                .iter()
-                .any(|key| !key.eq_ignore_ascii_case(expected))
-            {
-                return refused(BunkerDiscardRefusal::SetAsideShareChanged);
-            }
+        Ok(OldSettingsDiscardPlan::NoAccount { set_aside })
+    }
+
+    /// For `discard_unreadable_bunker_record` with no account active and at
+    /// most one share set aside: the record may be that share's own, so it
+    /// goes only once that share is confirmed lost. `expected` must name it,
+    /// and must be `None` only while none is set aside, or this is refused
+    /// before the probe, since the platform's probe cipher is for the share
+    /// it named. One that still loads is restored and its account used
+    /// instead.
+    fn refuse_unless_set_aside_lost(
+        &self,
+        set_aside: &[String],
+        expected: Option<&str>,
+    ) -> Result<(), KeepMobileError> {
+        let refused = |reason| Err(KeepMobileError::BunkerDiscardRefused { reason });
+        if set_aside
+            .iter()
+            .any(|key| !expected.is_some_and(|expected| key.eq_ignore_ascii_case(expected)))
+        {
+            return refused(BunkerDiscardRefusal::SetAsideShareChanged);
         }
-        // The record may be the set-aside share's own, so it goes only once
-        // that share is confirmed lost. One that still loads is restored and
-        // its account used instead.
-        for key in &set_aside {
+        for key in set_aside {
             match self.mobile.probe_share(key) {
                 crate::storage::ShareProbe::Lost => {}
                 crate::storage::ShareProbe::Loads { data } => {
@@ -10790,7 +10846,7 @@ mod tests {
         let mut before = mem.data.lock().unwrap().clone();
 
         handler
-            .discard_unreadable_bunker_record(None, None)
+            .discard_unreadable_bunker_record(None, Some(group()))
             .unwrap();
 
         assert!(old_record_bytes(&mem).is_none());
@@ -10993,7 +11049,10 @@ mod tests {
             let mut before = mem.data.lock().unwrap().clone();
 
             handler
-                .discard_unreadable_bunker_record(None, None)
+                .discard_unreadable_bunker_record(
+                    None,
+                    set_aside.first().map(|key| key.to_string()),
+                )
                 .unwrap_or_else(|e| {
                     panic!("{set_aside:?} {pointer:?} unreadable {unreadable}: {e:?}")
                 });
@@ -11020,7 +11079,7 @@ mod tests {
         mem.restorable.lock().unwrap().push(group());
         let before = mem.data.lock().unwrap().clone();
 
-        let result = handler.discard_unreadable_bunker_record(None, None);
+        let result = handler.discard_unreadable_bunker_record(None, Some(group()));
 
         assert_refused(&result, BunkerDiscardRefusal::RestoreSetAsideFirst);
         assert_eq!(*mem.data.lock().unwrap(), before);
@@ -11133,14 +11192,14 @@ mod tests {
         mem.unchecked.lock().unwrap().push(group());
         let mut before = mem.data.lock().unwrap().clone();
 
-        let result = handler.discard_unreadable_bunker_record(None, None);
+        let result = handler.discard_unreadable_bunker_record(None, Some(group()));
 
         assert_refused(&result, BunkerDiscardRefusal::SetAsideShareUnchecked);
         assert_eq!(*mem.data.lock().unwrap(), before);
 
         mem.unchecked.lock().unwrap().clear();
         handler
-            .discard_unreadable_bunker_record(None, None)
+            .discard_unreadable_bunker_record(None, Some(group()))
             .unwrap();
         before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
         assert_eq!(
@@ -11197,24 +11256,120 @@ mod tests {
         assert_eq!(*mem.quarantined.lock().unwrap(), vec![group_b()]);
     }
 
-    // Without a name the one set-aside share is probed whichever it is, as
-    // before: one not checked is refused, and once confirmed lost the
-    // discard goes through.
+    // No name means the platform saw nothing set aside, so with one share
+    // set aside the discard is refused before that share is probed, even
+    // though it would read as lost, and nothing changes.
     #[test]
-    fn a_discard_naming_no_set_aside_share_probes_the_one_there() {
+    fn a_discard_naming_no_set_aside_share_with_one_set_aside_is_refused() {
+        let (mem, handler) = nothing_held(&[&group_b()], None);
+        let before = mem.data.lock().unwrap().clone();
+
+        let result = handler.discard_unreadable_bunker_record(None, None);
+
+        assert_refused(&result, BunkerDiscardRefusal::SetAsideShareChanged);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+        assert!(old_record_bytes(&mem).is_some());
+    }
+
+    // The probe target is the set-aside share the discard probes, as listed,
+    // and none whenever the discard would not probe: nothing set aside, two
+    // set aside, an account held, an account named, or an account active. The set-aside share
+    // reads as unchecked, so the discard given the target is refused as
+    // unchecked exactly when it probed.
+    #[test]
+    fn the_probe_target_is_the_share_the_discard_probes() {
+        let upper = hex::encode([0xabu8; 32]).to_uppercase();
+        let held = |active: Option<String>| {
+            let (mem, storage, _) = mem_mobile();
+            let set_aside = hex::encode([0x55u8; 32]);
+            mem.hold(&[&group(), &group_b(), &set_aside]);
+            write_legacy(&storage, &nostr_sdk::Keys::generate().public_key(), None);
+            mem.corrupt(&crate::relay_config_key(None));
+            mem.quarantine_share_by_key(set_aside).unwrap();
+            mem.set_active_share_key(active.clone()).unwrap();
+            let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+            if active.is_none() {
+                no_account_active(&mobile);
+            }
+            (mem, BunkerHandler::new(mobile))
+        };
+        let cases = {
+            let (none_mem, none_handler) = nothing_held(&[], None);
+            let (one_mem, one_handler) = nothing_held(&[&group()], None);
+            let (two_mem, two_handler) = nothing_held(&[&group(), &group_b()], None);
+            let (upper_mem, upper_handler) = nothing_held(&[&upper], None);
+            let (held_mem, held_handler) = held(None);
+            let (named_mem, named_handler) = held(Some(group()));
+            let (active_mem, active_handler) = held(Some(group()));
+            vec![
+                ("none", none_mem, none_handler, None, None),
+                ("one", one_mem, one_handler, None, Some(group())),
+                ("two", two_mem, two_handler, None, None),
+                ("upper", upper_mem, upper_handler, None, Some(upper.clone())),
+                ("held", held_mem, held_handler, None, None),
+                ("named", named_mem, named_handler, Some(group()), None),
+                ("active", active_mem, active_handler, None, None),
+            ]
+        };
+        for (case, mem, handler, account, expected) in cases {
+            for key in mem.quarantined.lock().unwrap().clone() {
+                mem.unchecked.lock().unwrap().push(key);
+            }
+            let before = mem.data.lock().unwrap().clone();
+
+            let target = handler
+                .old_settings_discard_probe_target(account.clone())
+                .unwrap();
+
+            assert_eq!(target, expected, "{case}");
+            assert_eq!(
+                *mem.data.lock().unwrap(),
+                before,
+                "{case}: the query writes nothing"
+            );
+            let result = handler.discard_unreadable_bunker_record(account, target.clone());
+            let probed = matches!(
+                &result,
+                Err(KeepMobileError::BunkerDiscardRefused {
+                    reason: BunkerDiscardRefusal::SetAsideShareUnchecked
+                })
+            );
+            assert_eq!(probed, target.is_some(), "{case}: {result:?}");
+            assert!(
+                !matches!(
+                    &result,
+                    Err(KeepMobileError::BunkerDiscardRefused {
+                        reason: BunkerDiscardRefusal::SetAsideShareChanged
+                    })
+                ),
+                "{case}: {result:?}"
+            );
+        }
+    }
+
+    // The platform asks for the probe target, unlocks that share and passes
+    // the target back, and the discard goes through. When the shares set
+    // aside change in between, the discard is refused before any probe and
+    // nothing changes.
+    #[test]
+    fn the_probe_target_round_trips_through_the_discard() {
         let (mem, handler) = nothing_held(&[&group_b()], None);
         let mut before = mem.data.lock().unwrap().clone();
 
-        mem.unchecked.lock().unwrap().push(group_b());
-        let result = handler.discard_unreadable_bunker_record(None, None);
-        assert_refused(&result, BunkerDiscardRefusal::SetAsideShareUnchecked);
-        assert_eq!(*mem.data.lock().unwrap(), before);
-        mem.unchecked.lock().unwrap().clear();
-
+        let target = handler.old_settings_discard_probe_target(None).unwrap();
+        assert_eq!(target, Some(group_b()));
         handler
-            .discard_unreadable_bunker_record(None, None)
+            .discard_unreadable_bunker_record(None, target)
             .unwrap();
         before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+
+        let (mem, handler) = nothing_held(&[&group_b()], None);
+        let target = handler.old_settings_discard_probe_target(None).unwrap();
+        *mem.quarantined.lock().unwrap() = vec![group()];
+        let before = mem.data.lock().unwrap().clone();
+        let result = handler.discard_unreadable_bunker_record(None, target);
+        assert_refused(&result, BunkerDiscardRefusal::SetAsideShareChanged);
         assert_eq!(*mem.data.lock().unwrap(), before);
     }
 
@@ -11491,7 +11646,7 @@ mod tests {
         let mut before = mem.data.lock().unwrap().clone();
 
         handler
-            .discard_unreadable_bunker_record(None, None)
+            .discard_unreadable_bunker_record(None, Some(group()))
             .unwrap();
 
         before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
