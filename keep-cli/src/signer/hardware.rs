@@ -306,13 +306,17 @@ impl HardwareSigner {
     }
 
     /// Ping once per connection and refuse a device on another protocol, so no
-    /// share, passphrase, commitment or signing package is exchanged with it.
+    /// share, commitment or signing package is exchanged with it.
     fn ensure_protocol(&mut self) -> Result<()> {
-        let version = match self.protocol_version {
-            Some(v) => v,
-            None => self.ping()?.protocol_version,
-        };
+        let version = self.device_protocol()?;
         require_protocol(version)
+    }
+
+    fn device_protocol(&mut self) -> Result<u64> {
+        match self.protocol_version {
+            Some(v) => Ok(v),
+            None => Ok(self.ping()?.protocol_version),
+        }
     }
 
     pub fn list_shares(&mut self) -> Result<Vec<String>> {
@@ -370,8 +374,15 @@ impl HardwareSigner {
         Ok(())
     }
 
+    /// Export the device's share encrypted under `passphrase`. Unlike the other
+    /// calls this also runs on older protocol firmware, so a share can be taken
+    /// off a v0.2.x device before its firmware is upgraded; it sends no key
+    /// material to the device. A newer protocol is still refused.
     pub fn export_share(&mut self, group: &str, passphrase: &str) -> Result<ExportedShare> {
-        self.ensure_protocol()?;
+        let version = self.device_protocol()?;
+        if version > DEVICE_PROTOCOL_VERSION {
+            require_protocol(version)?;
+        }
         let result = self.call("export_share", Some(&ExportParams { group, passphrase }))?;
         let version: u8 = result["version"]
             .as_u64()
@@ -729,6 +740,18 @@ pub(crate) mod testing {
                     }
                     Ok(result)
                 }
+                "export_share" => Ok(serde_json::json!({
+                    "version": 1,
+                    "group": params["group"],
+                    "share_index": 1,
+                    "threshold": 2,
+                    "participants": 3,
+                    "group_pubkey": "02",
+                    "encrypted_share": "00",
+                    "nonce": "00",
+                    "salt": "00",
+                    "checksum": "00",
+                })),
                 "import_share" => {
                     if params.get("share").is_some() {
                         return Err(anyhow!("share is not accepted, send key_package"));
@@ -1061,12 +1084,11 @@ mod tests {
     }
 
     #[test]
-    fn every_rpc_but_ping_is_gated() {
+    fn every_rpc_but_ping_and_export_is_gated() {
         for version in [None, Some(1), Some(3)] {
             let (mut signer, device) = connect(MockDevice::protocol(version));
             assert!(signer.list_shares().is_err());
             assert!(signer.delete_share("g").is_err());
-            assert!(signer.export_share("g", "passphrase").is_err());
             assert!(signer
                 .frost_sign(
                     "g",
@@ -1077,9 +1099,26 @@ mod tests {
             assert_eq!(
                 methods(&device),
                 ["ping"],
-                "{version:?}: no passphrase or group reaches an unsupported device"
+                "{version:?}: no share or package reaches an unsupported device"
             );
         }
+    }
+
+    #[test]
+    fn export_runs_on_older_firmware_but_not_a_newer_protocol() {
+        for version in [None, Some(1), Some(2)] {
+            let (mut signer, device) = connect(MockDevice::protocol(version));
+            let exported = signer.export_share("g", "passphrase").unwrap();
+            assert_eq!(exported.share_index, 1, "{version:?}");
+            assert_eq!(methods(&device), ["ping", "export_share"], "{version:?}");
+        }
+        let (mut signer, device) = connect(MockDevice::protocol(Some(3)));
+        let e = signer
+            .export_share("g", "passphrase")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("upgrade keep"), "{e}");
+        assert_eq!(methods(&device), ["ping"]);
     }
 
     #[test]

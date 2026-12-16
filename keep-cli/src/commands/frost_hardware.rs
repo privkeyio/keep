@@ -69,8 +69,9 @@ pub(crate) fn connect_device(out: &Output, device: &str) -> Result<(HardwareSign
 
 const SHARE_NOT_IN_VAULT: &str = "signing with a device checks every share it returns \
      against that share in this keep vault, so the share must be in this vault. If you \
-     deleted it after a hardware import on an earlier keep, re-import it from your backup \
-     with `keep frost import`";
+     deleted it after a hardware import on an earlier keep, re-import it with `keep frost \
+     import` from a software backup made by `keep frost export`; a `keep frost hardware \
+     export` file cannot be imported";
 
 /// Load the share a device holds from this vault: the one named by
 /// `share_index`, or the vault's only share of the group. Its identifier,
