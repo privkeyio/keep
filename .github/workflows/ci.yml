@@ -308,8 +308,10 @@ jobs:
           JNA_SHA256: 260c4b1e22b1db9e110ee441c4f13ce115f841fa48c41d78750986214b395557
         run: |
           cd "$RUNNER_TEMP"
-          curl -fsSL -o kotlinc.zip "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip"
-          curl -fsSL -o jna.jar "https://repo1.maven.org/maven2/net/java/dev/jna/jna/$JNA_VERSION/jna-$JNA_VERSION.jar"
+          # GitHub release downloads intermittently answer 429. curl retries
+          # that with exponential backoff (1s doubling, about two minutes in all).
+          curl -fsSL --retry 7 -o kotlinc.zip "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip"
+          curl -fsSL --retry 7 -o jna.jar "https://repo1.maven.org/maven2/net/java/dev/jna/jna/$JNA_VERSION/jna-$JNA_VERSION.jar"
           printf '%s  kotlinc.zip\n%s  jna.jar\n' "$KOTLIN_SHA256" "$JNA_SHA256" | sha256sum -c -
           unzip -q kotlinc.zip
           ./kotlinc/bin/kotlinc kotlin/io/privkey/keep/uniffi/keep_mobile.kt -cp jna.jar -d kotlin-classes
