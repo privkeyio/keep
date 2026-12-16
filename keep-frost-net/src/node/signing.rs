@@ -210,6 +210,34 @@ pub(crate) enum StoredWalletChains {
     Unavailable,
 }
 
+impl StoredWalletChains {
+    /// The chains `versions` give `group`.
+    fn of(group: &[u8; 32], versions: &[keep_core::wallet::WalletDescriptor]) -> Self {
+        match keep_bitcoin::frost_psbt::group_wallet_chaincodes(group, versions) {
+            Ok(chains) => Self::Known(chains),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "The stored wallet versions leave the wallet chains unknown; refusing them"
+                );
+                Self::Unavailable
+            }
+        }
+    }
+}
+
+/// The wallet chains a node signs on over a given read of its group's stored
+/// versions, by [`crate::wallet_chain_id`] only, never the chaincodes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletChainIds {
+    /// Every chain the node signs on: the stored versions' chains, then the
+    /// share's own when it adds one.
+    pub chain_ids: Vec<[u8; 32]>,
+    /// The chain stored with the node's share, set only when it is not
+    /// already one of the stored versions' chains.
+    pub share_chain_id: Option<[u8; 32]>,
+}
+
 /// Error from a single signing round. `attempted` lists the non-self peers that
 /// failed to respond in this round, so a timed-out round can exclude them and
 /// fail over to other live co-signers. `chain_unavailable` is set when the one
@@ -646,22 +674,11 @@ impl KfpNode {
                 return cached;
             }
         };
-        let chains =
-            keep_bitcoin::frost_psbt::group_wallet_chaincodes(&self.group_pubkey, &versions);
+        let chains = StoredWalletChains::of(&self.group_pubkey, &versions);
         for d in &mut versions {
             zeroize::Zeroize::zeroize(&mut d.external_descriptor);
             zeroize::Zeroize::zeroize(&mut d.internal_descriptor);
         }
-        let chains = match chains {
-            Ok(chains) => StoredWalletChains::Known(chains),
-            Err(e) => {
-                warn!(
-                    error = %e,
-                    "The stored wallet versions leave the wallet chains unknown; refusing them"
-                );
-                StoredWalletChains::Unavailable
-            }
-        };
         *self.known_wallet_chains.write() = Some(chains.clone());
         Some(chains)
     }
@@ -671,10 +688,18 @@ impl KfpNode {
     /// version is on another, and the one stored with the share. Refused only
     /// when the stored versions were never read and the share carries none.
     fn known_wallet_chaincodes(&self) -> Result<Zeroizing<Vec<[u8; 32]>>> {
-        let mut chaincodes = match (
-            self.stored_wallet_chaincodes(),
-            self.share.metadata.wallet_chaincode,
-        ) {
+        self.with_share_chain(self.stored_wallet_chaincodes())
+            .map(|(chaincodes, _)| chaincodes)
+    }
+
+    /// The chains this node signs on given `stored`, the result of a read of
+    /// the stored versions (`None` when none was ever read), with whether the
+    /// share's own chain was added to them.
+    fn with_share_chain(
+        &self,
+        stored: Option<StoredWalletChains>,
+    ) -> Result<(Zeroizing<Vec<[u8; 32]>>, bool)> {
+        let mut chaincodes = match (stored, self.share.metadata.wallet_chaincode) {
             (Some(StoredWalletChains::Known(stored)), _) => stored,
             // The store names a chain this node cannot read, so the share's
             // own chaincode is no safer a guess than the legacy one.
@@ -690,12 +715,32 @@ impl KfpNode {
                 ))
             }
         };
+        let mut share_added = false;
         if let Some(chaincode) = self.share.metadata.wallet_chaincode {
             if !chaincodes.contains(&chaincode) {
                 chaincodes.push(chaincode);
+                share_added = true;
             }
         }
-        Ok(chaincodes)
+        Ok((chaincodes, share_added))
+    }
+
+    /// The wallet chains this node would sign on if `versions` were what its
+    /// source read, by the rules a signing request resolves them with. Pure:
+    /// it reads no storage and leaves the node's last read untouched, so a
+    /// display built on it cannot change what a later request falls back to.
+    pub fn wallet_chain_ids_for(
+        &self,
+        versions: &[keep_core::wallet::WalletDescriptor],
+    ) -> Result<WalletChainIds> {
+        let (chaincodes, share_added) =
+            self.with_share_chain(Some(StoredWalletChains::of(&self.group_pubkey, versions)))?;
+        Ok(WalletChainIds {
+            chain_ids: chaincodes.iter().map(crate::wallet_chain_id).collect(),
+            share_chain_id: share_added
+                .then(|| chaincodes.last().map(crate::wallet_chain_id))
+                .flatten(),
+        })
     }
 
     /// The chaincode a request at `path` naming `wallet_chain` derives under,
@@ -4493,6 +4538,74 @@ mod gate_tests {
             OTHER_CHAIN
         );
         assert!(node.resolve_wallet_chain(&path, None).is_err());
+    }
+
+    /// Resolving the chains over versions a caller read itself reads nothing
+    /// and leaves the node's last read alone, so a later request with the
+    /// store unreadable resolves exactly as if it had never run. The share's
+    /// own chain is named apart from the stored ones only when it adds one.
+    #[tokio::test]
+    async fn wallet_chain_ids_for_reads_nothing_and_leaves_the_last_read_alone() {
+        const SHARE_CHAIN: [u8; 32] = [0x5A; 32];
+        let path = [0u32, 1];
+        let id = crate::wallet_chain_id;
+        let (mut node, _relay, _peer) = node_with_requester().await;
+        node.share.metadata.wallet_chaincode = Some(SHARE_CHAIN);
+        let group = *node.group_pubkey();
+        let on = |chaincode: &[u8; 32]| {
+            vec![crate::test_support::bip86_wallet_version(
+                &group, chaincode, 1,
+            )]
+        };
+        let stored = on(&OTHER_CHAIN);
+        let readable = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let is_readable = std::sync::Arc::clone(&readable);
+        let node = node.with_descriptor_lookup(std::sync::Arc::new(
+            crate::KeepDescriptorLookup::new(move || {
+                is_readable
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .then(|| stored.clone())
+            }),
+        ));
+
+        assert_eq!(
+            node.wallet_chain_ids_for(&on(&OTHER_CHAIN)).unwrap(),
+            WalletChainIds {
+                chain_ids: vec![id(&OTHER_CHAIN), id(&SHARE_CHAIN)],
+                share_chain_id: Some(id(&SHARE_CHAIN)),
+            }
+        );
+        assert!(node.known_wallet_chains.read().is_none());
+        readable.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(node
+            .resolve_wallet_chain(&path, Some(&id(&OTHER_CHAIN)))
+            .is_err());
+        assert_eq!(
+            *node
+                .resolve_wallet_chain(&path, Some(&id(&SHARE_CHAIN)))
+                .unwrap(),
+            SHARE_CHAIN
+        );
+
+        assert_eq!(
+            node.wallet_chain_ids_for(&on(&SHARE_CHAIN)).unwrap(),
+            WalletChainIds {
+                chain_ids: vec![id(&SHARE_CHAIN)],
+                share_chain_id: None,
+            }
+        );
+        let legacy = legacy_chaincode(&group);
+        assert_eq!(
+            node.wallet_chain_ids_for(&[]).unwrap(),
+            WalletChainIds {
+                chain_ids: vec![id(&legacy), id(&SHARE_CHAIN)],
+                share_chain_id: Some(id(&SHARE_CHAIN)),
+            }
+        );
+        let mut odd = on(&OTHER_CHAIN);
+        odd[0].network = "not-a-network".into();
+        assert!(node.wallet_chain_ids_for(&odd).is_err());
+        assert!(node.known_wallet_chains.read().is_none());
     }
 
     /// Stored versions that leave the chains unknown (a version on a network

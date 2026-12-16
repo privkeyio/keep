@@ -234,6 +234,50 @@ impl std::fmt::Debug for WalletDescriptorInfo {
     }
 }
 
+/// One stored version of a group's wallet descriptor, as the FROST co-signer
+/// reads it. The descriptors themselves are left out: each carries an xpub
+/// with its chaincode, and the chain id says which chain the version is on.
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct WalletDescriptorVersionInfo {
+    pub version: u32,
+    pub network: String,
+    pub created_at: u64,
+    /// Whether this is the highest stored version. That is the one
+    /// `wallet_descriptor_list` shows, except after a delete that stopped
+    /// partway, which can leave replaced versions with no latest listed.
+    pub is_latest: bool,
+    /// Hex id of the wallet chain the co-signer signs on for this version,
+    /// set exactly when it does: the version is a BIP-86 wallet of the group
+    /// on a network that parses and the stored versions leave the chains
+    /// available. Two versions on one chain carry the same id.
+    pub wallet_chain_id_hex: Option<String>,
+}
+
+/// Every stored version of a group's wallet descriptor and the wallet chains
+/// the FROST co-signer signs on over them.
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct WalletDescriptorVersions {
+    /// Oldest first, replaced versions included.
+    pub versions: Vec<WalletDescriptorVersionInfo>,
+    /// Hex id of the legacy wallet chain, set when the co-signer signs on it
+    /// because no stored version is a BIP-86 wallet, including when the group
+    /// has no stored version.
+    pub legacy_chain_id_hex: Option<String>,
+    /// Hex id of the wallet chain stored with the running co-signer's own
+    /// share, which it also signs on, when that chain is not already a
+    /// version's or the legacy one. Taken from the chains the node resolves
+    /// at call time: `None` when no node is running, when it runs for another
+    /// group, when its share carries no chain, or when it resolves no chain
+    /// (as when the chains are unavailable). Query again after the node
+    /// starts or stops.
+    pub share_chain_id_hex: Option<String>,
+    /// True when the stored versions leave the wallet chains unknown: some
+    /// name a network that does not parse and none of the rest is a BIP-86
+    /// wallet. The co-signer then refuses every derived signing request for
+    /// the group, so no version, legacy or share chain carries an id.
+    pub chains_unavailable: bool,
+}
+
 #[derive(uniffi::Record, Clone)]
 pub struct DeviceRegistrationInfo {
     pub signer_pubkey: String,

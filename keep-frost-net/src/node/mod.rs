@@ -12,7 +12,9 @@ mod transport;
 
 pub use psbt::PsbtSessionSnapshot;
 pub(crate) use signing::SIGNING_ROUND_TIMEOUT;
-pub use signing::{APPROVAL_ROUND_HARD_CAP, MAX_FAILOVER_ATTEMPTS, MAX_SIGNING_REQUEST_DURATION};
+pub use signing::{
+    WalletChainIds, APPROVAL_ROUND_HARD_CAP, MAX_FAILOVER_ATTEMPTS, MAX_SIGNING_REQUEST_DURATION,
+};
 pub(crate) use transport::{require_accepted, NostrTransport};
 pub use transport::{CosignTransport, RelayHealth, RelayHealthStatus};
 
