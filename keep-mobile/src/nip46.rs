@@ -2435,8 +2435,10 @@ impl BunkerHandler {
     /// `expected_set_aside`. `None` when nothing is set aside, or the discard
     /// would not probe: it runs for an account, named or active, or is
     /// refused first because another account is held or more than one share
-    /// is set aside. Reads only, under the share locks, and fails as the
-    /// discard would on the same storage faults.
+    /// is set aside. Changes nothing in the core, under the share locks, and
+    /// fails as the discard would on the same storage faults. Reading the
+    /// active account goes through the platform's active share getter, as the
+    /// discard does.
     #[uniffi::method(default(account = None))]
     pub fn old_settings_discard_probe_target(
         &self,
@@ -11273,9 +11275,9 @@ mod tests {
 
     // The probe target is the set-aside share the discard probes, as listed,
     // and none whenever the discard would not probe: nothing set aside, two
-    // set aside, an account held, an account named, or an account active. The set-aside share
-    // reads as unchecked, so the discard given the target is refused as
-    // unchecked exactly when it probed.
+    // set aside, an account held, an account named, or an account active.
+    // The set-aside share reads as unchecked, so the discard given the target
+    // is refused as unchecked exactly when it probed.
     #[test]
     fn the_probe_target_is_the_share_the_discard_probes() {
         let upper = hex::encode([0xabu8; 32]).to_uppercase();
