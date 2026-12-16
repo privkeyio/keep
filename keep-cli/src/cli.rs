@@ -1392,10 +1392,9 @@ pub(crate) enum FrostNetworkCommands {
         relay: Option<String>,
         #[arg(
             long,
-            help = "Hardware signer device path (e.g., /dev/ttyACM0). NOTE: \
-                    hardware DKG is currently unsupported (not yet migrated to the \
-                    hardened coordinator) and will be refused. Omit this flag to run \
-                    software DKG in-process, storing the resulting share in the vault."
+            help = "Not supported: keep-esp32 device protocol 2 has no on-device DKG, \
+                    so this is refused. Run software DKG (omit this flag), then move \
+                    the share with `keep frost hardware import`."
         )]
         hardware: Option<String>,
         #[arg(
@@ -1436,13 +1435,13 @@ pub(crate) enum FrostNetworkCommands {
         #[arg(
             short,
             long,
-            help = "Signature threshold (required for hardware signing)"
+            help = "Signature threshold for hardware signing (defaults to the vault share's, and cannot be lower)"
         )]
         threshold: Option<u16>,
         #[arg(
             short = 'n',
             long,
-            help = "Total participants (required for hardware signing)"
+            help = "Total participants for hardware signing (defaults to the vault share's)"
         )]
         participants: Option<u16>,
     },
@@ -1488,6 +1487,8 @@ pub(crate) enum FrostNetworkCommands {
         )]
         publish: bool,
     },
+    /// Not supported: keep-esp32 device protocol 2 binds each nonce to one
+    /// short signing session, so this is refused. Use `sign --hardware`.
     NoncePrecommit {
         #[arg(short, long)]
         group: String,
@@ -1619,8 +1620,17 @@ pub(crate) enum FrostHardwareCommands {
         group: String,
         #[arg(long)]
         session_id: String,
-        #[arg(long)]
-        commitments: String,
+        #[arg(
+            long,
+            help = "Hex frost-core SigningPackage holding every signer's commitments"
+        )]
+        signing_package: String,
+        #[arg(
+            short,
+            long,
+            help = "Index of the vault share the device holds (needed when the vault holds several shares of the group)"
+        )]
+        share: Option<u16>,
     },
     Export {
         #[arg(short, long)]
