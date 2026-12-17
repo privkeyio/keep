@@ -1205,13 +1205,15 @@ mod tests {
 
     #[test]
     fn truncated_compact_payload_is_refused() {
-        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three());
+        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .with_wallet_chaincode(crate::frost::WalletChaincode::Legacy);
         let (shares, _) = dealer.generate("test").unwrap();
         let encoded = ShareExport::from_share(&shares[0], "pass")
             .unwrap()
             .to_bech32()
             .unwrap();
         let (hrp, data) = bech32::decode(&encoded).unwrap();
+        assert_eq!(data[0], COMPACT_VERSION);
         for cut in [1, 10, data.len() - 1] {
             let short = bech32::encode::<Bech32m>(hrp, &data[..cut]).unwrap();
             assert!(ShareExport::from_bech32(&short).is_err(), "cut at {cut}");
@@ -1226,10 +1228,12 @@ mod tests {
     fn absent_pubkey_package_falls_back_to_single_entry() {
         // A legacy (v1) export with the field absent imports via the single-entry
         // fallback, unchanged.
-        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three());
+        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .with_wallet_chaincode(crate::frost::WalletChaincode::Legacy);
         let (shares, _) = dealer.generate("test").unwrap();
 
         let mut export = ShareExport::from_share(&shares[0], "pass").unwrap();
+        assert_eq!(export.version, EXPORT_VERSION);
         export.encrypted_pubkey_package = None;
         export.pubkey_nonce = None;
         export.encrypted_verifying_shares = None;
@@ -1404,9 +1408,11 @@ mod tests {
     #[test]
     fn export_version_must_match_the_chaincode_fields() {
         let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .with_wallet_chaincode(crate::frost::WalletChaincode::Legacy)
             .generate("version")
             .unwrap();
         let legacy = ShareExport::from_share(&shares[0], "pass").unwrap();
+        assert_eq!(legacy.version, EXPORT_VERSION);
         let with_cc =
             ShareExport::from_share(&with_chaincode(&shares[0], [1u8; 32]), "pass").unwrap();
 
@@ -1453,9 +1459,11 @@ mod tests {
 
     fn decryption_error() -> String {
         let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .with_wallet_chaincode(crate::frost::WalletChaincode::Legacy)
             .generate("wrong")
             .unwrap();
         let export = ShareExport::from_share(&shares[0], "right").unwrap();
+        assert_eq!(export.version, EXPORT_VERSION);
         match export.to_share("wrong", "imported") {
             Err(e) => e.to_string(),
             Ok(_) => panic!("a wrong passphrase must fail"),

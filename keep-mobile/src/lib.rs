@@ -10230,6 +10230,31 @@ mod import_teardown_tests {
         assert_eq!(without_node.legacy_chain_id_hex, None);
     }
 
+    // A share stored for the group that cannot be read leaves its chaincode
+    // unknown, so the listing reports the chains as unavailable rather than
+    // guessing the legacy chain.
+    #[test]
+    fn wallet_descriptor_versions_reports_an_unreadable_share_as_unavailable() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        let group = [0x02u8; 32];
+        storage
+            .store_share_by_key(
+                hex::encode(group),
+                b"not a share".to_vec(),
+                persistence::storage_metadata("garbage"),
+            )
+            .unwrap();
+
+        let listed = mobile
+            .wallet_descriptor_versions(hex::encode(group))
+            .unwrap();
+        assert!(listed.versions.is_empty());
+        assert!(listed.chains_unavailable);
+        assert_eq!(listed.legacy_chain_id_hex, None);
+        assert_eq!(listed.share_chain_id_hex, None);
+    }
+
     // The listing resolves the share chain over the versions it read itself,
     // never over a read of the node's own, so a store that changes between
     // the two (here a node source that names another chain) cannot get its

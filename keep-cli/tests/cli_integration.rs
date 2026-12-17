@@ -2800,7 +2800,8 @@ fn test_wallet_sign_message_proves_a_group_address_and_wallet_sign_refuses_one()
 }
 
 /// A new group gets its own random wallet chaincode, `--legacy-chaincode`
-/// stores none, and the flag is refused with `--ed25519`.
+/// stores none, the flag is refused with `--ed25519`, and only a group with
+/// its own chaincode is warned about on a hardware import.
 #[test]
 fn test_frost_generate_legacy_chaincode() {
     let bin = require_binary!();
@@ -2829,6 +2830,39 @@ fn test_frost_generate_legacy_chaincode() {
     assert_ne!(random_chaincode, random_legacy);
     let (legacy_chaincode, legacy_legacy) = chaincode(&legacy);
     assert_eq!(legacy_chaincode, legacy_legacy);
+
+    let device = dir.path().join("no-such-device");
+    let import_stderr = |npub: &str| {
+        let out = KeepCmd::new(&bin)
+            .path(&vault)
+            .args([
+                "frost",
+                "hardware",
+                "import",
+                "--device",
+                device.to_str().unwrap(),
+                "--group",
+                npub,
+                "--share",
+                "1",
+            ])
+            .run();
+        assert_failure(&out);
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let random_import = import_stderr(&random);
+    assert!(
+        random_import.contains("has its own wallet chaincode")
+            && random_import.contains("--legacy-chaincode"),
+        "{random_import}"
+    );
+    let legacy_import = import_stderr(&legacy);
+    assert!(legacy_import.contains("Hardware Import"), "{legacy_import}");
+    assert!(
+        !legacy_import.contains("has its own wallet chaincode")
+            && !legacy_import.contains("--legacy-chaincode"),
+        "{legacy_import}"
+    );
 
     let out = KeepCmd::new(&bin)
         .path(&vault)

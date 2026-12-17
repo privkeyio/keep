@@ -1629,13 +1629,15 @@ mod tests {
     }
 
     /// keep-core's legacy-wallet test, which cannot parse descriptors, agrees
-    /// with [`bip86_wallet_chaincode`] on the descriptors a group stores.
+    /// with [`bip86_wallet_chaincode`] on the descriptors a group stores,
+    /// key origin and network included.
     #[test]
     fn keep_core_recognizes_exactly_the_legacy_bip86_wallets() {
         use keep_core::frost_bip32::is_legacy_bip86_wallet;
         let (_, group) = new_group();
         let (_, other) = new_group();
         let legacy = legacy_chaincode(&group);
+        let fingerprint = DescriptorExport::pubkey_fingerprint(&group);
         let xpub = DescriptorExport::frost_group_xpub(&group, &legacy, NET).unwrap();
         let mut cases = vec![
             bip86_descriptor(&group, &OTHER_CHAINCODE),
@@ -1643,21 +1645,56 @@ mod tests {
             format!("tr({xpub}/0/*,pk({xpub}/1/*))"),
             format!("tr({xpub}/0/0)"),
             format!("tr({xpub}/0/*)"),
+            format!("tr([{fingerprint}]{xpub}/0/*)"),
+            format!("tr([deadbeef/86'/1'/0']{xpub}/0/*)"),
+            format!("tr([deadbeef/86'/0'/0']{xpub}/0/*)"),
+            format!("tr([deadbeef]{xpub}/0/*)"),
+            format!("tr([{fingerprint}/86'/2'/0']{xpub}/0/*)"),
+            format!("tr([{fingerprint}/86'/1'/1']{xpub}/0/*)"),
+            format!("tr([{fingerprint}/84'/1'/0']{xpub}/0/*)"),
+            format!("tr([{fingerprint}/86h/1h/0h]{xpub}/0/*)"),
+            format!("tr([{fingerprint}/86'/1']{xpub}/0/*)"),
         ];
         for network in [NET, Network::Bitcoin] {
             let desc = DescriptorExport::from_frost_wallet(&group, &legacy, None, network).unwrap();
             cases.push(desc.external_descriptor().to_string());
             cases.push(desc.internal_descriptor().unwrap());
-            assert!(is_legacy_bip86_wallet(&group, desc.external_descriptor()));
-            assert!(!is_legacy_bip86_wallet(&other, desc.external_descriptor()));
+            let name = network.to_string();
+            assert!(is_legacy_bip86_wallet(
+                &group,
+                desc.external_descriptor(),
+                &name
+            ));
+            assert!(!is_legacy_bip86_wallet(
+                &other,
+                desc.external_descriptor(),
+                &name
+            ));
         }
-        for desc in &cases {
-            assert_eq!(
-                is_legacy_bip86_wallet(&group, desc),
-                bip86_wallet_chaincode(&group, desc, NET) == Some(legacy)
-                    || bip86_wallet_chaincode(&group, desc, Network::Bitcoin) == Some(legacy),
-                "{desc}"
-            );
+        let regtest = DescriptorExport::from_frost_wallet(&group, &legacy, None, NET).unwrap();
+        assert!(!is_legacy_bip86_wallet(
+            &group,
+            regtest.external_descriptor(),
+            "bitcoin"
+        ));
+        assert!(is_legacy_bip86_wallet(
+            &group,
+            regtest.external_descriptor(),
+            "Signet"
+        ));
+        assert!(!is_legacy_bip86_wallet(
+            &group,
+            regtest.external_descriptor(),
+            "nowhere"
+        ));
+        for network in [NET, Network::Bitcoin] {
+            for desc in &cases {
+                assert_eq!(
+                    is_legacy_bip86_wallet(&group, desc, &network.to_string()),
+                    bip86_wallet_chaincode(&group, desc, network) == Some(legacy),
+                    "{network} {desc}"
+                );
+            }
         }
     }
 

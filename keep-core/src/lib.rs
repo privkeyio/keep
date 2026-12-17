@@ -2529,7 +2529,13 @@ impl Keep {
         if self
             .list_wallet_descriptor_versions(group_pubkey)?
             .iter()
-            .any(|d| frost_bip32::is_legacy_bip86_wallet(group_pubkey, &d.external_descriptor))
+            .any(|d| {
+                frost_bip32::is_legacy_bip86_wallet(
+                    group_pubkey,
+                    &d.external_descriptor,
+                    &d.network,
+                )
+            })
         {
             return Ok(());
         }
@@ -4218,33 +4224,52 @@ mod tests {
             .frost_sign_key_path_spends(&group, &[empty_path])
             .is_ok());
 
-        let xpub = bitcoin::bip32::Xpub {
-            network: bitcoin::NetworkKind::Test,
-            depth: 0,
-            parent_fingerprint: Default::default(),
-            child_number: bitcoin::bip32::ChildNumber::from_normal_idx(0).unwrap(),
-            public_key: bitcoin::secp256k1::PublicKey::from_slice(
-                &[&[0x02u8][..], &group[..]].concat(),
-            )
-            .unwrap(),
-            chain_code: legacy.into(),
+        let store_legacy_version = |keep: &mut Keep, group: &[u8; 32], origin: &str| {
+            let xpub = bitcoin::bip32::Xpub {
+                network: bitcoin::NetworkKind::Test,
+                depth: 0,
+                parent_fingerprint: Default::default(),
+                child_number: bitcoin::bip32::ChildNumber::from_normal_idx(0).unwrap(),
+                public_key: bitcoin::secp256k1::PublicKey::from_slice(
+                    &[&[0x02u8][..], &group[..]].concat(),
+                )
+                .unwrap(),
+                chain_code: crate::frost_bip32::legacy_chaincode(group).into(),
+            };
+            keep.store_wallet_descriptor(&WalletDescriptor {
+                group_pubkey: *group,
+                external_descriptor: format!("tr({origin}{xpub}/0/*)"),
+                internal_descriptor: format!("tr({origin}{xpub}/1/*)"),
+                network: "regtest".into(),
+                created_at: 0,
+                device_registrations: Vec::new(),
+                policy_hash: [0; 32],
+                version: 1,
+                previous_descriptor_hash: None,
+                policy: None,
+            })
+            .unwrap();
         };
-        keep.store_wallet_descriptor(&WalletDescriptor {
-            group_pubkey: group,
-            external_descriptor: format!("tr({xpub}/0/*)"),
-            internal_descriptor: format!("tr({xpub}/1/*)"),
-            network: "regtest".into(),
-            created_at: 0,
-            device_registrations: Vec::new(),
-            policy_hash: [0; 32],
-            version: 1,
-            previous_descriptor_hash: None,
-            policy: None,
-        })
-        .unwrap();
+        store_legacy_version(&mut keep, &group, "");
         assert!(keep
             .frost_sign_key_path_spends(&group, &[request(&group, legacy)])
             .is_ok());
+
+        for origin in ["[deadbeef/86'/1'/0']", "[deadbeef]"] {
+            let foreign = keep
+                .frost_generate(2, 3, "foreign", frost::WalletChaincode::Random)
+                .unwrap();
+            let group = *foreign[0].group_pubkey();
+            store_legacy_version(&mut keep, &group, origin);
+            let legacy = crate::frost_bip32::legacy_chaincode(&group);
+            let e = keep
+                .frost_sign_key_path_spends(&group, &[request(&group, legacy)])
+                .unwrap_err();
+            assert!(
+                e.to_string().contains("not on the legacy chain"),
+                "{origin}: {e}"
+            );
+        }
 
         let old = keep
             .frost_generate(2, 3, "legacy", frost::WalletChaincode::Legacy)

@@ -83,10 +83,21 @@ pub fn legacy_chaincode(group_pubkey: &[u8; 32]) -> [u8; 32] {
     sha256::Hash::from_engine(engine).to_byte_array()
 }
 
-/// Whether `descriptor` is a ranged key-only BIP-86 wallet, `tr(<xpub>/0/*)`
-/// or `tr(<xpub>/<0;1>/*)` under any key origin, whose xpub is `group_pubkey`
-/// at depth 0 on the legacy chaincode.
-pub fn is_legacy_bip86_wallet(group_pubkey: &[u8; 32], descriptor: &str) -> bool {
+/// Whether `descriptor`, stored for `network`, is a ranged key-only BIP-86
+/// wallet, `tr(<xpub>/0/*)` or `tr(<xpub>/<0;1>/*)`, whose xpub is
+/// `group_pubkey` at depth 0 on the legacy chaincode, under no key origin or
+/// one a signer maps back to the group: the group's fingerprint with an empty
+/// path or `86'/coin'/0'` for `network`. `network` is named as keep-bitcoin's
+/// `parse_network` takes it, and any other name is not a wallet.
+pub fn is_legacy_bip86_wallet(group_pubkey: &[u8; 32], descriptor: &str, network: &str) -> bool {
+    use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint};
+    use std::str::FromStr;
+
+    let coin = match network.to_lowercase().as_str() {
+        "mainnet" | "bitcoin" => 0,
+        "testnet" | "signet" | "regtest" => 1,
+        _ => return false,
+    };
     let body = descriptor.split('#').next().unwrap_or(descriptor).trim();
     let Some(key) = body.strip_prefix("tr(").and_then(|b| b.strip_suffix(')')) else {
         return false;
@@ -94,11 +105,31 @@ pub fn is_legacy_bip86_wallet(group_pubkey: &[u8; 32], descriptor: &str) -> bool
     if key.contains(',') {
         return false;
     }
+    let mut lifted = [0x02u8; 33];
+    lifted[1..].copy_from_slice(group_pubkey);
     let key = match key.strip_prefix('[') {
-        Some(rest) => match rest.split_once(']') {
-            Some((_, key)) => key,
-            None => return false,
-        },
+        Some(rest) => {
+            let Some((origin, key)) = rest.split_once(']') else {
+                return false;
+            };
+            let (fingerprint, path) = origin.split_once('/').unwrap_or((origin, ""));
+            let h = bitcoin::hashes::hash160::Hash::hash(&lifted).to_byte_array();
+            if Fingerprint::from_str(fingerprint).ok()
+                != Some(Fingerprint::from([h[0], h[1], h[2], h[3]]))
+            {
+                return false;
+            }
+            if !path.is_empty() {
+                let Ok(path) = DerivationPath::from_str(&format!("m/{path}")) else {
+                    return false;
+                };
+                let bip86 = [86, coin, 0].map(|index| ChildNumber::Hardened { index });
+                if path.as_ref() != bip86 {
+                    return false;
+                }
+            }
+            key
+        }
         None => key,
     };
     let Some(xpub) = key
@@ -110,8 +141,6 @@ pub fn is_legacy_bip86_wallet(group_pubkey: &[u8; 32], descriptor: &str) -> bool
     let Ok(xpub) = xpub.parse::<bitcoin::bip32::Xpub>() else {
         return false;
     };
-    let mut lifted = [0x02u8; 33];
-    lifted[1..].copy_from_slice(group_pubkey);
     xpub.depth == 0
         && xpub.public_key.serialize() == lifted
         && xpub.chain_code.to_bytes() == legacy_chaincode(group_pubkey)
