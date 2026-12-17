@@ -1043,6 +1043,12 @@ pub(crate) enum FrostCommands {
             help = "Write the minisign public key for the group to this path (Ed25519 only)"
         )]
         pubkey_out: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with = "ed25519",
+            help = "Derive the wallet from the group's public key instead of a random chaincode. Anyone who knows the group's Nostr public key can see every address and transaction of this wallet. Needed only for a group that will include a keep-esp32 hardware signer until its firmware stores a chaincode."
+        )]
+        legacy_chaincode: bool,
     },
     Split {
         #[arg(short, long)]
@@ -1056,6 +1062,11 @@ pub(crate) enum FrostCommands {
             help = "Retain the original single-key Nostr key after splitting (default: delete it so threshold security is actually in effect)"
         )]
         keep_original: bool,
+        #[arg(
+            long,
+            help = "Derive the wallet from the group's public key instead of a random chaincode. Anyone who knows the group's Nostr public key can see every address and transaction of this wallet. Needed only for a group that will include a keep-esp32 hardware signer until its firmware stores a chaincode."
+        )]
+        legacy_chaincode: bool,
     },
     List,
     Export {

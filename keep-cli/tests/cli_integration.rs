@@ -1,6 +1,8 @@
 mod common;
 
-use common::{frost_wallet_psbt, npub_in, read_psbt, signed_key_path_inputs, write_psbt};
+use common::{
+    frost_wallet_psbt, group_chaincode, npub_in, read_psbt, signed_key_path_inputs, write_psbt,
+};
 use sha2::Digest;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -2797,8 +2799,52 @@ fn test_wallet_sign_message_proves_a_group_address_and_wallet_sign_refuses_one()
     assert!(output_contains(&out, "BIP-322 message proof"), "{out:?}");
 }
 
+/// A new group gets its own random wallet chaincode, `--legacy-chaincode`
+/// stores none, and the flag is refused with `--ed25519`.
+#[test]
+fn test_frost_generate_legacy_chaincode() {
+    let bin = require_binary!();
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("frost-chaincodes");
+    assert_success(&KeepCmd::new(&bin).path(&vault).args(["init"]).run());
+    let generate = |name: &str, extra: &[&str]| {
+        let out = KeepCmd::new(&bin)
+            .path(&vault)
+            .args(["frost", "generate", "--name", name])
+            .args(extra)
+            .run();
+        assert_success(&out);
+        npub_in(&out)
+    };
+    let random = generate("random", &[]);
+    let legacy = generate("legacy", &["--legacy-chaincode"]);
+    let chaincode = |npub: &str| {
+        let group = keep_core::keys::npub_to_bytes(npub).unwrap();
+        (
+            group_chaincode(&vault, TEST_PASSWORD, &group),
+            keep_core::frost_bip32::legacy_chaincode(&group),
+        )
+    };
+    let (random_chaincode, random_legacy) = chaincode(&random);
+    assert_ne!(random_chaincode, random_legacy);
+    let (legacy_chaincode, legacy_legacy) = chaincode(&legacy);
+    assert_eq!(legacy_chaincode, legacy_legacy);
+
+    let out = KeepCmd::new(&bin)
+        .path(&vault)
+        .args(["frost", "generate", "--ed25519", "--legacy-chaincode"])
+        .run();
+    assert_failure(&out);
+}
+
+/// A group generated with its own random wallet chaincode: the stored
+/// descriptor is on that chaincode, its first address is the group's under it
+/// and not under the legacy one, and `keep wallet sign` spends those addresses
+/// with signatures that verify.
 #[test]
 fn test_wallet_sign_local_spends_the_groups_addresses() {
+    use keep_core::frost::taproot::{internal_key, TaprootTweak};
+
     let bin = require_binary!();
     let dir = TempDir::new().unwrap();
     let vault = dir.path().join("frost-wallet");
@@ -2833,6 +2879,36 @@ fn test_wallet_sign_local_spends_the_groups_addresses() {
             .run(),
     );
 
+    let chaincode = group_chaincode(&vault, TEST_PASSWORD, &group);
+    let legacy = keep_core::frost_bip32::legacy_chaincode(&group);
+    assert_ne!(chaincode, legacy);
+    let stored = {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        let stored = keep.get_wallet_descriptor(&group).unwrap().unwrap();
+        keep.lock();
+        stored
+    };
+    assert_eq!(
+        keep_bitcoin::frost_psbt::descriptor_chaincode(&group, &stored.external_descriptor)
+            .unwrap(),
+        Some(chaincode)
+    );
+    let first = keep_bitcoin::descriptor_address_at_index(
+        &stored.external_descriptor,
+        keep_bitcoin::Network::Regtest,
+        0,
+    )
+    .unwrap()
+    .script_pubkey();
+    let on = |chaincode: &[u8; 32]| {
+        TaprootTweak::default()
+            .script_pubkey(&internal_key(&group, chaincode, &[0, 0]).unwrap())
+            .unwrap()
+    };
+    assert_eq!(first, on(&chaincode));
+    assert_ne!(first, on(&legacy));
+
     let sign = |name: &str, psbt: &bitcoin::Psbt, flags: &[&str]| {
         let file = dir.path().join(name);
         write_psbt(&file, psbt);
@@ -2855,7 +2931,7 @@ fn test_wallet_sign_local_spends_the_groups_addresses() {
         (out, signed)
     };
 
-    let psbt = frost_wallet_psbt(&group, 1, &[[0, 2], [1, 4]]);
+    let psbt = frost_wallet_psbt(&group, &chaincode, 1, &[[0, 0], [0, 2], [1, 4]]);
     let (out, signed) = sign("test-network.psbt", &psbt, &["--yes"]);
     assert_failure(&out);
     assert!(output_contains(&out, "pass --any-network"), "{out:?}");
@@ -2868,15 +2944,15 @@ fn test_wallet_sign_local_spends_the_groups_addresses() {
 
     let (out, signed) = sign("spend.psbt", &psbt, &["--any-network", "--yes"]);
     assert_success(&out);
-    assert!(output_contains(&out, "Signed 2 input(s)"));
+    assert!(output_contains(&out, "Signed 3 input(s)"));
     assert!(output_contains(&out, "(change)"));
     assert!(output_contains(&out, "Leaving this wallet"));
     assert!(output_contains(&out, "same scripts on mainnet"));
-    assert_eq!(signed_key_path_inputs(&read_psbt(&signed)), vec![0, 1]);
+    assert_eq!(signed_key_path_inputs(&read_psbt(&signed)), vec![0, 1, 2]);
 
     let (out, _) = sign(
         "foreign.psbt",
-        &frost_wallet_psbt(&group, 1, &[]),
+        &frost_wallet_psbt(&group, &chaincode, 1, &[]),
         &["--any-network", "--yes"],
     );
     assert_failure(&out);
@@ -2900,7 +2976,7 @@ fn test_wallet_sign_local_spends_the_groups_addresses() {
     );
     let (out, signed) = sign(
         "mainnet.psbt",
-        &frost_wallet_psbt(&group, 0, &[[0, 2], [1, 4]]),
+        &frost_wallet_psbt(&group, &chaincode, 0, &[[0, 2], [1, 4]]),
         &["--yes"],
     );
     assert_success(&out);
@@ -2933,6 +3009,7 @@ fn test_wallet_sign_local_spends_every_stored_chain() {
             "3",
             "--name",
             "g",
+            "--legacy-chaincode",
         ])
         .run();
     assert_success(&generated);
@@ -2992,7 +3069,12 @@ fn test_wallet_sign_local_spends_every_stored_chain() {
         )
     };
     // Input 0 is the legacy chain's /0/2, input 1 the other chain's /0/2.
-    let mut psbt = frost_wallet_psbt(&group, 1, &[[0, 2], [0, 2]]);
+    let mut psbt = frost_wallet_psbt(
+        &group,
+        &keep_core::frost_bip32::legacy_chaincode(&group),
+        1,
+        &[[0, 2], [0, 2]],
+    );
     let (spk, key, origin) = on_chain([0, 2], "0/2");
     psbt.inputs[1].witness_utxo.as_mut().unwrap().script_pubkey = spk;
     psbt.inputs[1].tap_internal_key = Some(key);

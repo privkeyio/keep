@@ -1120,7 +1120,8 @@ mod tests {
     }
 
     fn bech32_import(threshold: u16, total: u16) -> (SharePackage, SharePackage) {
-        let dealer = TrustedDealer::new(ThresholdConfig::new(threshold, total).unwrap());
+        let dealer = TrustedDealer::new(ThresholdConfig::new(threshold, total).unwrap())
+            .with_wallet_chaincode(crate::frost::WalletChaincode::Legacy);
         let (mut shares, _) = dealer.generate("test").unwrap();
         let original = shares.remove(0);
         let export = ShareExport::from_share(&original, "pass").unwrap();
@@ -1178,7 +1179,8 @@ mod tests {
 
     #[test]
     fn json_bech32_from_earlier_exports_still_imports() {
-        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three());
+        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .with_wallet_chaincode(crate::frost::WalletChaincode::Legacy);
         let (shares, _) = dealer.generate("test").unwrap();
         let mut export = ShareExport::from_share(&shares[0], "pass").unwrap();
         export.encrypted_pubkey_package = None;
@@ -1282,6 +1284,7 @@ mod tests {
     #[test]
     fn export_without_a_chaincode_stays_version_1() {
         let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .with_wallet_chaincode(crate::frost::WalletChaincode::Legacy)
             .generate("legacy")
             .unwrap();
         let export = ShareExport::from_share(&shares[0], "pass").unwrap();

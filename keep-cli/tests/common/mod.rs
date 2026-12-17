@@ -7,10 +7,26 @@
 use std::path::Path;
 use std::process::Output;
 
-/// A PSBT spending the FROST group's BIP-86 outputs at `paths` (100 000 sats
-/// each) plus one foreign input, paying 30 000 sats away and 69 000 to the
-/// group's change address `/1/5`, with the key origins a watch-only wallet adds.
-pub fn frost_wallet_psbt(group: &[u8; 32], coin: u32, paths: &[[u32; 2]]) -> bitcoin::Psbt {
+/// The wallet chaincode the vault at `vault` stores for `group`'s shares, or
+/// the legacy one for a group without its own.
+pub fn group_chaincode(vault: &Path, password: &str, group: &[u8; 32]) -> [u8; 32] {
+    let mut keep = keep_core::Keep::open(vault).unwrap();
+    keep.unlock(password).unwrap();
+    let chaincode = keep.frost_wallet_chaincode(group).unwrap();
+    keep.lock();
+    chaincode.unwrap_or_else(|| keep_core::frost_bip32::legacy_chaincode(group))
+}
+
+/// A PSBT spending the FROST group's BIP-86 outputs on `chaincode` at `paths`
+/// (100 000 sats each) plus one foreign input, paying 30 000 sats away and
+/// 69 000 to the group's change address `/1/5`, with the key origins a
+/// watch-only wallet adds.
+pub fn frost_wallet_psbt(
+    group: &[u8; 32],
+    chaincode: &[u8; 32],
+    coin: u32,
+    paths: &[[u32; 2]],
+) -> bitcoin::Psbt {
     use bitcoin::bip32::{DerivationPath, Fingerprint};
     use bitcoin::hashes::Hash;
     use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
@@ -19,9 +35,8 @@ pub fn frost_wallet_psbt(group: &[u8; 32], coin: u32, paths: &[[u32; 2]]) -> bit
 
     let fp =
         Fingerprint::from_str(&keep_bitcoin::DescriptorExport::pubkey_fingerprint(group)).unwrap();
-    let chaincode = keep_core::frost_bip32::legacy_chaincode(group);
     let child = |path: [u32; 2]| {
-        let internal = internal_key(group, &chaincode, &path).unwrap();
+        let internal = internal_key(group, chaincode, &path).unwrap();
         let origin = (
             bitcoin::XOnlyPublicKey::from_slice(&internal).unwrap(),
             (

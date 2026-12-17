@@ -1003,7 +1003,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut keep = create_test_keep(&dir.path().join("src"));
         keep.unlock("test-password-123").unwrap();
-        keep.frost_generate(2, 3, "legacy").unwrap();
+        keep.frost_generate(2, 3, "legacy", crate::frost::WalletChaincode::Legacy)
+            .unwrap();
 
         let data = create_backup(&keep, "backup-passphrase-ok").unwrap();
         assert_eq!(u16::from_le_bytes([data[8], data[9]]), VERSION);
@@ -1027,7 +1028,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut keep = create_test_keep(&dir.path().join("src"));
         keep.unlock("test-password-123").unwrap();
-        keep.frost_generate(2, 3, "chaincode").unwrap();
+        keep.frost_generate(2, 3, "chaincode", crate::frost::WalletChaincode::Random)
+            .unwrap();
         for mut stored in keep.frost_list_shares().unwrap() {
             stored.metadata.wallet_chaincode = Some([0x42u8; 32]);
             keep.restore_stored_share(&stored).unwrap();
@@ -1439,7 +1441,9 @@ mod tests {
 
         // Populate every row type the backup envelope ships.
         let key_pubkey = keep.generate_key("primary").unwrap();
-        let shares = keep.frost_split("primary", 2, 3).unwrap();
+        let shares = keep
+            .frost_split("primary", 2, 3, crate::frost::WalletChaincode::Random)
+            .unwrap();
         assert_eq!(shares.len(), 3, "split should produce 3 shares");
         let group_pubkey = shares[0].metadata.group_pubkey;
 

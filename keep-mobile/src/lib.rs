@@ -3584,7 +3584,21 @@ impl KeepMobile {
                     msg: "Cannot read the stored wallet versions".into(),
                 }
             })?;
-        let chains = keep_bitcoin::frost_psbt::group_wallet_chaincodes(&group, &versions).ok();
+        // The group's own chaincode comes from the share stored for it, so a
+        // group born with one never lists the legacy chain. A share that is
+        // stored but cannot be read leaves the chains unknown.
+        let key = hex::encode(group);
+        let own = match self.storage.load_share_by_key(key.clone()) {
+            Ok(data) => Self::share_package_from_record(&key, &Zeroizing::new(data))
+                .map(|share| Some(share.metadata.wallet_chaincode)),
+            Err(KeepMobileError::StorageNotFound) => Ok(Some(None)),
+            Err(e) => Err(e),
+        }
+        .ok()
+        .flatten();
+        let chains = own.and_then(|own| {
+            keep_bitcoin::frost_psbt::group_wallet_chaincodes(&group, &versions, own.as_ref()).ok()
+        });
         // The running node resolves the same snapshot, without a read of its
         // own or a change to the chains it last read. The Arc is cloned out
         // so the node lock is not held while it resolves.
@@ -9832,7 +9846,7 @@ mod import_teardown_tests {
 
     fn known_chains(storage: &Arc<dyn SecureStorage>, group: &[u8; 32]) -> Vec<[u8; 32]> {
         let versions = wallet_descriptor_source(Arc::clone(storage))(group).unwrap();
-        keep_bitcoin::frost_psbt::group_wallet_chaincodes(group, &versions)
+        keep_bitcoin::frost_psbt::group_wallet_chaincodes(group, &versions, None)
             .unwrap()
             .to_vec()
     }
@@ -9970,7 +9984,9 @@ mod import_teardown_tests {
             .wallet_descriptor_versions(hex::encode(group))
             .unwrap();
         let versions = wallet_descriptor_source(Arc::clone(&storage))(&group).unwrap();
-        assert!(keep_bitcoin::frost_psbt::group_wallet_chaincodes(&group, &versions).is_err());
+        assert!(
+            keep_bitcoin::frost_psbt::group_wallet_chaincodes(&group, &versions, None).is_err()
+        );
         assert!(listed.chains_unavailable);
         assert_eq!(listed.legacy_chain_id_hex, None);
         assert_eq!(listed.versions.len(), 1);
@@ -10072,6 +10088,10 @@ mod import_teardown_tests {
         let mut share = shares.remove(0);
         let group = *share.group_pubkey();
         share.metadata.wallet_chaincode = chaincode_of(&group);
+        let export = keep_core::frost::ShareExport::from_share(&share, "pass").unwrap();
+        mobile
+            .import_share(export.to_json().unwrap(), "pass".into(), "chain".into())
+            .unwrap();
         let node = KfpNode::with_transport(
             share,
             keep_frost_net::test_support::MemoryBus::new().transport()
@@ -10182,6 +10202,32 @@ mod import_teardown_tests {
 
         let group = run_node_with_chaincode(&mobile, |_| None);
         assert_eq!(resolved(&group).share_chain_id_hex, None, "no share chain");
+    }
+
+    // A group born with its own chaincode never signs on the legacy chain, so
+    // with no stored version the listing names only the share's own chain,
+    // taken from the share stored for the group, running node or not.
+    #[test]
+    fn wallet_descriptor_versions_lists_no_legacy_chain_for_a_group_with_its_own() {
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        let share_chain = [9u8; 32];
+        let group = run_node_with_chaincode(&mobile, |_| Some(share_chain));
+
+        let listed = listed_as_the_node_resolves(&mobile, &group);
+        assert!(listed.versions.is_empty());
+        assert!(!listed.chains_unavailable);
+        assert_eq!(listed.legacy_chain_id_hex, None);
+        assert_eq!(listed.share_chain_id_hex, chain_hex(&share_chain));
+
+        mobile
+            .runtime
+            .block_on(async { *mobile.node.write().await = None });
+        let without_node = mobile
+            .wallet_descriptor_versions(hex::encode(group))
+            .unwrap();
+        assert!(!without_node.chains_unavailable);
+        assert_eq!(without_node.legacy_chain_id_hex, None);
     }
 
     // The listing resolves the share chain over the versions it read itself,
