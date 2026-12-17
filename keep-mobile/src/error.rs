@@ -184,7 +184,8 @@ pub enum BunkerDiscardRefusal {
     /// restores it.
     SetAsideShareUnchecked,
     /// The only share set aside is not the one the platform named as
-    /// unlocked, as when the shares set aside changed since it read them, so
+    /// unlocked, as when the shares set aside changed since it read them, or
+    /// an account is now active where it named a share for no account, so
     /// the platform reads them again and asks the user again.
     SetAsideShareChanged,
 }

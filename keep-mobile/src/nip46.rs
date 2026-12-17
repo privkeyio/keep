@@ -2395,8 +2395,11 @@ impl BunkerHandler {
     /// named there, or one is set aside and `None` was passed, this is
     /// refused with `SetAsideShareChanged` before any probe, so the platform
     /// asks again and prompts the user again. It is ignored with an
-    /// `account` or an account active, but one that is not 64 hex
-    /// characters is `InvalidShare` first, as for other group pubkeys.
+    /// `account`, but one that is not 64 hex characters is `InvalidShare`
+    /// first, as for other group pubkeys. With no `account` and an account
+    /// active, one passed is refused with `SetAsideShareChanged` too, as
+    /// when an account was selected since the platform asked, so the
+    /// discard the user confirmed for no account never runs for that one.
     /// With an account active, a record that loads and goes to another
     /// account held or set aside is refused too, so that account's clients
     /// and the global grants are not lost from this one.
@@ -2415,6 +2418,13 @@ impl BunkerHandler {
         }
         let _shares = self.mobile.share_locks();
         let active = match self.old_settings_discard_plan(account.as_deref())? {
+            OldSettingsDiscardPlan::ForAccount(_)
+                if account.is_none() && expected_set_aside.is_some() =>
+            {
+                return Err(KeepMobileError::BunkerDiscardRefused {
+                    reason: BunkerDiscardRefusal::SetAsideShareChanged,
+                });
+            }
             OldSettingsDiscardPlan::ForAccount(group) => Some(group),
             OldSettingsDiscardPlan::Refused(reason) => {
                 return Err(KeepMobileError::BunkerDiscardRefused { reason });
@@ -11372,6 +11382,69 @@ mod tests {
         let before = mem.data.lock().unwrap().clone();
         let result = handler.discard_unreadable_bunker_record(None, target);
         assert_refused(&result, BunkerDiscardRefusal::SetAsideShareChanged);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+    }
+
+    /// `nothing_held` with `group()` then held and made the active account.
+    fn select_account(mem: &MemStorage) {
+        mem.hold(&[&group(), &group_b()]);
+        mem.set_active_share_key(Some(group())).unwrap();
+    }
+
+    // The app confirmed the discard for the one share set aside, with no
+    // account active. When an account is selected before the discard, the
+    // confirmation no longer covers it, so the discard is refused before
+    // touching that account's record, and the app asks again.
+    #[test]
+    fn a_discard_naming_a_set_aside_share_after_an_account_is_selected_is_refused() {
+        let (mem, handler) = nothing_held(&[&group_b()], None);
+        let target = handler.old_settings_discard_probe_target(None).unwrap();
+        assert_eq!(target, Some(group_b()));
+
+        select_account(&mem);
+        assert_eq!(
+            handler.old_settings_discard_probe_target(None).unwrap(),
+            None
+        );
+        let before = mem.data.lock().unwrap().clone();
+        let result = handler.discard_unreadable_bunker_record(None, target);
+
+        assert_refused(&result, BunkerDiscardRefusal::SetAsideShareChanged);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+        assert!(old_record_bytes(&mem).is_some());
+    }
+
+    // With no account active, the discard naming the one share set aside
+    // still goes through once that share reads as lost.
+    #[test]
+    fn a_discard_naming_a_set_aside_share_with_no_account_active_goes_through() {
+        let (mem, handler) = nothing_held(&[&group_b()], None);
+        let target = handler.old_settings_discard_probe_target(None).unwrap();
+        let mut before = mem.data.lock().unwrap().clone();
+
+        handler
+            .discard_unreadable_bunker_record(None, target)
+            .unwrap();
+
+        assert!(old_record_bytes(&mem).is_none());
+        before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
+        assert_eq!(*mem.data.lock().unwrap(), before);
+    }
+
+    // With an account active and no set-aside share named, the discard runs
+    // for that account as before.
+    #[test]
+    fn a_discard_for_the_active_account_naming_no_set_aside_share_goes_through() {
+        let (mem, handler) = nothing_held(&[&group_b()], None);
+        select_account(&mem);
+        let mut before = mem.data.lock().unwrap().clone();
+
+        handler
+            .discard_unreadable_bunker_record(None, None)
+            .unwrap();
+
+        assert!(old_record_bytes(&mem).is_none());
+        before.remove(crate::BUNKER_CONFIG_STORAGE_KEY);
         assert_eq!(*mem.data.lock().unwrap(), before);
     }
 
