@@ -452,6 +452,9 @@ pub enum ConnectAuthorization {
     SecretMatched,
     UserApproved,
     AutoApproved,
+    /// A client admitted before connected again without the connect secret
+    /// it used up. Nothing new was consented to: do not persist or list on it.
+    Readmitted,
 }
 
 impl From<keep_nip46::types::ConnectAuthorization> for ConnectAuthorization {
@@ -460,6 +463,7 @@ impl From<keep_nip46::types::ConnectAuthorization> for ConnectAuthorization {
             keep_nip46::types::ConnectAuthorization::SecretMatched => Self::SecretMatched,
             keep_nip46::types::ConnectAuthorization::UserApproved => Self::UserApproved,
             keep_nip46::types::ConnectAuthorization::AutoApproved => Self::AutoApproved,
+            keep_nip46::types::ConnectAuthorization::Readmitted => Self::Readmitted,
         }
     }
 }
@@ -735,6 +739,16 @@ impl ServerCallbacks for CallbackBridge {
             tracing::warn!(error = %e, "refusing connect: the used connect secret could not be replaced");
         }
         written.is_ok()
+    }
+
+    fn readmits(&self, pubkey: &PublicKey) -> bool {
+        match readmittable_clients(&self.mobile, &self.group) {
+            Ok(readmittable) => readmittable.contains(pubkey),
+            Err(e) => {
+                tracing::warn!(error = %e, "not readmitting: the authorized client list cannot be read");
+                false
+            }
+        }
     }
 }
 
@@ -2631,7 +2645,7 @@ impl BunkerHandler {
         if active != published.group {
             return None;
         }
-        match published.handler.upgrade().and_then(|h| h.connect_secret()) {
+        match published.handler.upgrade()?.connect_secret() {
             Some(secret) => Some(keep_nip46::replace_bunker_secret(&published.url, &secret)),
             None => Some(published.url),
         }
@@ -2864,6 +2878,33 @@ pub(crate) fn decode_transport_secret(hex_str: &str) -> Option<Zeroizing<[u8; 32
 /// The clients `authorized_clients` lists. Entries are parsed rather than
 /// compared as text, so one an older install stored in another case still
 /// matches, and one that does not parse names no client.
+/// The listed clients a connect readmits without the connect secret: those
+/// `authorized_clients` lists, less any whose revoke or `nostrconnect://`
+/// rollback is still pending, whose grants a start does not serve either.
+/// They still count against the app table through `listed_clients`.
+fn readmittable_clients(
+    mobile: &KeepMobile,
+    group: &str,
+) -> Result<HashSet<PublicKey>, KeepMobileError> {
+    with_bunker_config(mobile, group, |stored| {
+        if stored.pending_revoke_all {
+            return Ok(HashSet::new());
+        }
+        let held_back: HashSet<PublicKey> = stored
+            .pending_revokes
+            .iter()
+            .chain(&stored.unsettled_nostrconnect)
+            .filter_map(|c| PublicKey::from_hex(c).ok())
+            .collect();
+        Ok(stored
+            .authorized_clients
+            .iter()
+            .filter_map(|c| PublicKey::parse(c).ok())
+            .filter(|c| !held_back.contains(c))
+            .collect())
+    })
+}
+
 fn listed_clients(mobile: &KeepMobile, group: &str) -> Result<HashSet<PublicKey>, KeepMobileError> {
     with_bunker_config(mobile, group, |stored| {
         Ok(stored
@@ -12634,6 +12675,98 @@ mod tests {
         );
         assert_eq!(connect(bunker, &second, "second-new", &new_secret), None);
         restarter.stop_bunker();
+    }
+
+    fn test_engine(callbacks: Option<Arc<dyn ServerCallbacks>>) -> SignerHandler {
+        let mut keyring = keep_core::keyring::Keyring::new();
+        let keypair = keep_core::keys::NostrKeypair::generate().unwrap();
+        keyring
+            .load_key(
+                *keypair.public_bytes(),
+                *keypair.secret_bytes(),
+                keep_core::keys::KeyType::Nostr,
+                "test".into(),
+            )
+            .unwrap();
+        SignerHandler::new(
+            Arc::new(tokio::sync::Mutex::new(keyring)),
+            Arc::new(tokio::sync::Mutex::new(keep_nip46::PermissionManager::new())),
+            Arc::new(tokio::sync::Mutex::new(keep_nip46::AuditLog::new(100))),
+            callbacks,
+        )
+    }
+
+    // A listed client reconnects without the used secret, reported apart
+    // from a secret-matched connect so the platform lists nothing on it. One
+    // whose nostrconnect rollback or revoke is unfinished, which a start does
+    // not serve, still needs the current secret.
+    #[test]
+    fn only_a_settled_listed_client_is_readmitted_without_the_secret() {
+        let (_mem, _storage, mobile) = mem_mobile();
+        let (settled, unsettled, revoked) = (
+            nostr_sdk::Keys::generate().public_key(),
+            nostr_sdk::Keys::generate().public_key(),
+            nostr_sdk::Keys::generate().public_key(),
+        );
+        load_or_create_bunker_keys(&mobile, &group()).unwrap();
+        with_bunker_config(&mobile, &group(), |stored| {
+            stored.authorized_clients =
+                vec![settled.to_hex(), unsettled.to_hex(), revoked.to_hex()];
+            stored.unsettled_nostrconnect = vec![unsettled.to_hex()];
+            stored.pending_revokes = vec![revoked.to_hex()];
+            crate::persistence::persist_bunker_config(&mobile.storage, &bunker_key(), stored)
+        })
+        .unwrap();
+        let bridge = CallbackBridge {
+            group: group(),
+            callbacks: Arc::new(ApprovesAndCounts(Arc::new(AtomicUsize::new(0)))),
+            mobile: Arc::clone(&mobile),
+            approval_timeout: Duration::from_secs(5),
+            generation: *mobile.live_generation.borrow(),
+            outstanding: Arc::new(AtomicUsize::new(0)),
+            grant_scope: String::new(),
+            serving: Arc::new(AtomicBool::new(true)),
+        };
+        let engine = test_engine(Some(Arc::new(bridge) as Arc<dyn ServerCallbacks>))
+            .with_expected_secret("current".into());
+        let connect = |client: PublicKey| {
+            mobile
+                .runtime
+                .block_on(engine.handle_connect(client, None, Some("used".into()), None))
+        };
+        assert_eq!(
+            connect(settled).unwrap(),
+            keep_nip46::types::ConnectAuthorization::Readmitted
+        );
+        for held_back in [unsettled, revoked] {
+            assert!(matches!(
+                connect(held_back),
+                Err(keep_core::error::KeepError::PermissionDenied(msg)) if msg == "invalid secret"
+            ));
+        }
+    }
+
+    // A published URL whose engine is gone is not given out.
+    #[test]
+    fn the_url_of_a_dropped_engine_reads_as_not_running() {
+        let (_mem, _storage, mobile) = mem_mobile();
+        let engine = Arc::new(test_engine(None).with_expected_secret("s".into()));
+        let starter = BunkerHandler::new(Arc::clone(&mobile));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        starter
+            .publish_server(
+                "bunker://url?secret=s".into(),
+                &engine,
+                Arc::new(AtomicBool::new(true)),
+                *mobile.live_generation.borrow(),
+                &group(),
+                tx,
+                None,
+            )
+            .unwrap();
+        assert!(starter.get_bunker_url().is_some());
+        drop(engine);
+        assert_eq!(starter.get_bunker_url(), None);
     }
 
     // The URL of a server torn down since it was published is not given

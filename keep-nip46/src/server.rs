@@ -24,6 +24,9 @@ use crate::types::{
 };
 use keep_core::relay::TIMESTAMP_TWEAK_RANGE;
 
+/// Told a bunker URL that replaced the one shown before.
+pub type BunkerUrlRenewed = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct ServerConfig {
     pub max_event_json_size: usize,
     pub audit_log_capacity: usize,
@@ -34,6 +37,9 @@ pub struct ServerConfig {
     /// first app admitted on it uses it up, as NIP-46 asks, and `bunker_url`
     /// carries the fresh one from then on.
     pub reusable_secret: bool,
+    /// Told the bunker URL carrying each fresh connect secret, for an
+    /// embedder that shows the URL but keeps no callbacks.
+    pub on_bunker_url_renewed: Option<BunkerUrlRenewed>,
     pub kill_switch: Option<Arc<AtomicBool>>,
     /// Permissions granted when a client connects without requesting any.
     /// Defaults to least-privilege `Permission::DEFAULT`; an always-on bunker
@@ -156,6 +162,7 @@ impl Default for ServerConfig {
             auto_approve: false,
             expected_secret: None,
             reusable_secret: false,
+            on_bunker_url_renewed: None,
             kill_switch: None,
             connect_grant: Permission::DEFAULT,
             pre_grants: Vec::new(),
@@ -268,7 +275,7 @@ fn finalize_handler(
     mut handler: SignerHandler,
     config: &ServerConfig,
     relay_urls: &[String],
-) -> Result<(SignerHandler, Option<Zeroizing<String>>)> {
+) -> Result<SignerHandler> {
     handler = handler
         .with_relay_urls(relay_urls.to_vec())
         .with_reusable_secret(config.reusable_secret);
@@ -278,20 +285,16 @@ fn finalize_handler(
     if let Some(ref ks) = config.kill_switch {
         handler = handler.with_kill_switch(ks.clone());
     }
-    let bunker_secret = if config.auto_approve && config.expected_secret.is_none() {
+    if config.auto_approve && config.expected_secret.is_none() {
         let secret = hex::encode(keep_core::crypto::try_random_bytes::<16>()?);
         warn!("headless mode: bunker secret required for authentication");
-        handler = handler.with_expected_secret(secret.clone());
-        Some(Zeroizing::new(secret))
+        handler = handler.with_expected_secret(secret);
     } else if let Some(ref secret) = config.expected_secret {
+        // Surfaced in the bunker URL so clients, which require it in the
+        // connect handshake, can authenticate.
         handler = handler.with_expected_secret(secret.clone());
-        // Surface the configured secret in the bunker URL so clients (which
-        // require it in the connect handshake) can authenticate.
-        Some(Zeroizing::new(secret.clone()))
-    } else {
-        None
-    };
-    Ok((handler, bunker_secret))
+    }
+    Ok(handler)
 }
 
 /// Why the notification loop stopped on its own.
@@ -349,10 +352,16 @@ impl Server {
         keys: Keys,
         relay_urls: &[String],
         client: Client,
-        handler: SignerHandler,
+        mut handler: SignerHandler,
         callbacks: Option<Arc<dyn ServerCallbacks>>,
-        config: ServerConfig,
+        mut config: ServerConfig,
     ) -> Self {
+        if let Some(renewed) = config.on_bunker_url_renewed.take() {
+            let (pubkey, relays) = (keys.public_key(), relay_urls.to_vec());
+            handler = handler.with_secret_renewed(move |secret| {
+                renewed(&generate_bunker_url(&pubkey, &relays, Some(secret)))
+            });
+        }
         Self {
             keys,
             relay_url: relay_urls[0].clone(),
@@ -482,7 +491,7 @@ impl Server {
         if let Some(frost) = frost_signer {
             handler = handler.with_frost_signer(frost);
         }
-        let (handler, _) = finalize_handler(handler, &config, relay_urls)?;
+        let handler = finalize_handler(handler, &config, relay_urls)?;
 
         Ok(Self::build(
             keys, relay_urls, client, handler, callbacks, config,
@@ -593,7 +602,7 @@ impl Server {
             .with_connect_grant(config.connect_grant)
             .with_connect_auto_approve_kinds(config.connect_auto_approve_kinds.clone())
             .with_transport_pubkey(keys.public_key());
-        let (handler, _) = finalize_handler(handler, &config, relay_urls)?;
+        let handler = finalize_handler(handler, &config, relay_urls)?;
 
         Ok(Self::build(
             keys, relay_urls, client, handler, callbacks, config,
@@ -1913,10 +1922,12 @@ mod tests {
             ..ServerConfig::default()
         };
 
-        let (_handler, bunker_secret) =
+        let handler =
             finalize_handler(handler, &config, &["wss://relay.example.com".to_string()]).unwrap();
 
-        let secret = bunker_secret.expect("expected_secret should surface as bunker secret");
+        let secret = handler
+            .connect_secret()
+            .expect("expected_secret should surface as bunker secret");
         assert_eq!(secret.as_str(), "my-secret");
     }
 
@@ -2227,8 +2238,9 @@ mod tests {
             expected_secret: None,
             ..ServerConfig::default()
         };
-        let (_h, sec) =
-            finalize_handler(handler, &config, &["wss://relay.example.com".to_string()]).unwrap();
+        let sec = finalize_handler(handler, &config, &["wss://relay.example.com".to_string()])
+            .unwrap()
+            .connect_secret();
         let generated = sec.expect("headless without explicit secret must generate one");
         assert!(
             !generated.is_empty(),
@@ -2245,8 +2257,9 @@ mod tests {
             expected_secret: None,
             ..ServerConfig::default()
         };
-        let (_h, sec) =
-            finalize_handler(handler, &config, &["wss://relay.example.com".to_string()]).unwrap();
+        let sec = finalize_handler(handler, &config, &["wss://relay.example.com".to_string()])
+            .unwrap()
+            .connect_secret();
         assert!(
             sec.is_none(),
             "interactive mode without explicit secret must NOT generate one"
@@ -2266,8 +2279,9 @@ mod tests {
             expected_secret: Some("operator-supplied".to_string()),
             ..ServerConfig::default()
         };
-        let (_h, sec) =
-            finalize_handler(handler, &config, &["wss://relay.example.com".to_string()]).unwrap();
+        let sec = finalize_handler(handler, &config, &["wss://relay.example.com".to_string()])
+            .unwrap()
+            .connect_secret();
         assert_eq!(
             sec.expect("explicit secret should surface").as_str(),
             "operator-supplied"

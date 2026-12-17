@@ -141,6 +141,10 @@ pub enum ConnectAuthorization {
     /// Consumers that require explicit consent should NOT persist authorization
     /// for this case.
     AutoApproved,
+    /// An app admitted before connected again without the connect secret it
+    /// used up. Nothing new was consented to, so consumers should not persist
+    /// or list on it.
+    Readmitted,
 }
 
 /// The clients the consumer lists as connected, which decides who a connect
@@ -175,10 +179,17 @@ pub trait ServerCallbacks: Send + Sync + 'static {
     /// Called when the first app admitted on the connect secret has used it
     /// up, with the fresh secret that replaces it, before that app is
     /// admitted. Returning `false` refuses the connect and keeps the old
-    /// secret. Default: nothing is persisted, so a restart serves whatever
-    /// secret the caller configures again.
+    /// secret. Default `false`, so an embedder that keeps no record refuses
+    /// rather than serving a used secret again after a restart. One that
+    /// serves a fresh secret on every start can accept it in memory.
     fn persist_connect_secret(&self, _secret: &str) -> bool {
-        true
+        false
+    }
+    /// Whether `pubkey`, which the consumer recorded as admitted before,
+    /// connects again without the connect secret even when this engine holds
+    /// no grant for it, as after a restart. Default: none is.
+    fn readmits(&self, _pubkey: &PublicKey) -> bool {
+        false
     }
 }
 

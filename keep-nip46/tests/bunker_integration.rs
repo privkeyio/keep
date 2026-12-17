@@ -765,6 +765,9 @@ impl ServerCallbacks for RecordingRefuser {
         self.0.lock().unwrap().push(request.method);
         ApprovalResult::rejected()
     }
+    fn persist_connect_secret(&self, _secret: &str) -> bool {
+        true
+    }
 }
 
 // A client holding the connect secret names the kinds it wants signed on
@@ -1395,4 +1398,43 @@ async fn test_e2e_an_open_prompt_does_not_stall_another_app() {
     for (_, client, _) in apps {
         client.disconnect().await;
     }
+}
+
+// A headless bunker keeps no callbacks: once an app uses up its connect
+// secret, the embedder is told the URL a second app pairs with.
+#[tokio::test]
+async fn test_headless_bunker_reports_the_url_after_its_secret_is_used() {
+    let mock_relay = common::start_mock_relay().await;
+    let relay_url = mock_relay.url().await.to_string();
+    let (keyring, _) = setup_keyring();
+    let renewed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&renewed);
+    let server = Server::new_with_config(
+        keyring,
+        None,
+        None,
+        std::slice::from_ref(&relay_url),
+        None,
+        ServerConfig {
+            auto_approve: true,
+            on_bunker_url_renewed: Some(Arc::new(move |url: &str| {
+                seen.lock().unwrap().push(url.to_owned())
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("server creation");
+    let first_url = server.bunker_url();
+    let secret = extract_bunker_secret(&first_url).expect("bunker secret");
+
+    server
+        .handler()
+        .handle_connect(Keys::generate().public_key(), None, Some(secret), None)
+        .await
+        .unwrap();
+
+    let renewed = renewed.lock().unwrap().clone();
+    assert_eq!(renewed, vec![server.bunker_url()]);
+    assert_ne!(renewed[0], first_url);
 }

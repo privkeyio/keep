@@ -229,6 +229,8 @@ pub fn nostrconnect_requested_grant(
         .map_or(connect_grant, parse_permission_string)
 }
 
+type SecretRenewed = Box<dyn Fn(&str) + Send + Sync>;
+
 pub struct SignerHandler {
     keyring: Arc<Mutex<Keyring>>,
     frost_signer: Option<Arc<Mutex<FrostSigner>>>,
@@ -243,6 +245,8 @@ pub struct SignerHandler {
     /// the first app it admits uses it up and a fresh one takes its place.
     expected_secret: Option<std::sync::Mutex<Zeroizing<String>>>,
     reusable_secret: bool,
+    /// Told each fresh secret once it replaced a used one.
+    secret_renewed: Option<SecretRenewed>,
     auto_approve: bool,
     /// Permissions granted to a client that connects without requesting any
     /// (many clients, e.g. nostr-tools, send no `connect` permissions). The
@@ -336,6 +340,7 @@ impl SignerHandler {
             new_conn_timestamps: Mutex::new(VecDeque::new()),
             expected_secret: None,
             reusable_secret: false,
+            secret_renewed: None,
             auto_approve: false,
             connect_grant: Permission::DEFAULT,
             connect_auto_approve_kinds: HashSet::new(),
@@ -363,6 +368,11 @@ impl SignerHandler {
     /// the first is admitted on it, as NIP-46 asks.
     pub fn with_reusable_secret(mut self, reusable: bool) -> Self {
         self.reusable_secret = reusable;
+        self
+    }
+
+    pub fn with_secret_renewed(mut self, renewed: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.secret_renewed = Some(Box::new(renewed));
         self
     }
 
@@ -398,17 +408,19 @@ impl SignerHandler {
             }
         }
         *current = next;
+        if let Some(renewed) = &self.secret_renewed {
+            renewed(&current);
+        }
         Ok(())
     }
 
-    /// Whether `app_pubkey` was admitted before: it holds a live grant here,
-    /// or the operator lists it.
-    async fn already_admitted(&self, app_pubkey: &PublicKey) -> bool {
-        let listed = match self.callbacks.as_ref().map(|cb| cb.client_listing()) {
-            Some(ClientListing::Listed(listed)) => listed.contains(app_pubkey),
-            _ => false,
-        };
-        listed || self.permissions.lock().await.is_live(app_pubkey)
+    async fn refuse_secret(&self, app_pubkey: PublicKey) -> KeepError {
+        self.audit.lock().await.log(
+            AuditEntry::new(AuditAction::Connect, app_pubkey)
+                .with_success(false)
+                .with_reason("invalid secret"),
+        );
+        KeepError::PermissionDenied("invalid secret".into())
     }
 
     pub fn with_connect_grant(mut self, grant: Permission) -> Self {
@@ -629,22 +641,26 @@ impl SignerHandler {
         let app_id = &app_pubkey.to_hex()[..8];
         let name = format!("App {app_id}");
 
-        let mut consumes = false;
+        // Whether the secret matched, and whether the consumer readmits the
+        // app without it. Settled again under the permissions lock below.
+        let mut secret_check = None;
         let authorization = if let Some(current) = self.connect_secret() {
             let valid = Self::secret_matches(&current, secret.as_deref());
             drop(current);
             // An app admitted before reconnects without the secret it used
             // up. Any other app must present the current one.
-            let readmitted = !self.reusable_secret && self.already_admitted(&app_pubkey).await;
-            if !valid && !readmitted {
-                self.audit.lock().await.log(
-                    AuditEntry::new(AuditAction::Connect, app_pubkey)
-                        .with_success(false)
-                        .with_reason("invalid secret"),
-                );
-                return Err(KeepError::PermissionDenied("invalid secret".into()));
+            let readmits = !self.reusable_secret
+                && self
+                    .callbacks
+                    .as_ref()
+                    .is_some_and(|cb| cb.readmits(&app_pubkey));
+            if !valid
+                && !readmits
+                && (self.reusable_secret || !self.permissions.lock().await.is_live(&app_pubkey))
+            {
+                return Err(self.refuse_secret(app_pubkey).await);
             }
-            consumes = valid && !readmitted && !self.reusable_secret;
+            secret_check = Some((valid, readmits));
             ConnectAuthorization::SecretMatched
         } else if !self.auto_approve {
             // Nobody is asked to approve a connect admission would refuse.
@@ -710,7 +726,7 @@ impl SignerHandler {
         let mut requested_perms = permissions
             .as_deref()
             .map_or(self.connect_grant, parse_permission_string);
-        if authorization == ConnectAuthorization::SecretMatched {
+        if secret_check.is_some() {
             // Nobody saw this connect, so the client gets at most what the
             // operator lets a connect grant; what it asks for can only narrow
             // that.
@@ -727,6 +743,21 @@ impl SignerHandler {
             .as_ref()
             .map_or(ClientListing::Unrestricted, |cb| cb.client_listing());
         let mut pm = self.permissions.lock().await;
+        let mut authorization = authorization;
+        let mut consumes = false;
+        if let Some((valid, readmits)) = secret_check {
+            // Liveness read under the lock, so a revoke that lands after the
+            // check above leaves this connect needing the secret.
+            let readmitted = !self.reusable_secret && (readmits || pm.is_live(&app_pubkey));
+            if !valid && !readmitted {
+                drop(pm);
+                return Err(self.refuse_secret(app_pubkey).await);
+            }
+            if readmitted {
+                authorization = ConnectAuthorization::Readmitted;
+            }
+            consumes = valid && !readmitted && !self.reusable_secret;
+        }
         let (refusal, dropped) = match &listing {
             ClientListing::Unrestricted => (None, false),
             ClientListing::Listed(listed) => {
@@ -756,7 +787,7 @@ impl SignerHandler {
         }
         // Used up under the permissions lock, so of two connects racing with
         // the same secret only the first is admitted on it.
-        let consumed = consumes && !pm.is_live(&app_pubkey) && pm.would_connect(&app_pubkey);
+        let consumed = consumes && pm.would_connect(&app_pubkey);
         if consumed {
             if let Err(e) = self.consume_secret(secret.as_deref()) {
                 drop(pm);
@@ -770,6 +801,9 @@ impl SignerHandler {
                 );
                 return Err(e);
             }
+            // An expired grant left in the table would be kept as it is, so
+            // the app that used the secret gets a fresh one instead.
+            pm.revoke(&app_pubkey);
         }
         if !pm.connect_with_permissions(app_pubkey, name.clone(), requested_perms, auto_kinds) {
             drop(pm);
@@ -3564,6 +3598,12 @@ mod tests {
         fn persist_permissions(&self, grants: Vec<keep_core::relay::StoredBunkerPermission>) {
             self.snapshots.lock().unwrap().push(grants);
         }
+        fn persist_connect_secret(&self, _secret: &str) -> bool {
+            true
+        }
+        fn readmits(&self, pubkey: &PublicKey) -> bool {
+            matches!(&*self.listing.lock().unwrap(), ClientListing::Listed(listed) if listed.contains(pubkey))
+        }
     }
 
     /// A handler whose one connect secret admits every app, so admission
@@ -3846,14 +3886,14 @@ mod tests {
         handler.handle_get_public_key(first).await.unwrap();
         assert_eq!(
             connect(&handler, first, "secret").await.unwrap(),
-            ConnectAuthorization::SecretMatched
+            ConnectAuthorization::Readmitted
         );
         assert_eq!(
             handler
                 .handle_connect(first, None, None, None)
                 .await
                 .unwrap(),
-            ConnectAuthorization::SecretMatched
+            ConnectAuthorization::Readmitted
         );
         assert_eq!(handler.connect_secret().unwrap(), next);
 
@@ -3864,15 +3904,16 @@ mod tests {
         assert_ne!(handler.connect_secret().unwrap(), next);
     }
 
-    // A client the operator lists reconnects to a fresh engine, as after a
-    // restart, without the secret it used up. A stranger still cannot.
+    // A client the consumer readmits reconnects to a fresh engine, as after a
+    // restart, without the secret it used up, and is told apart from one that
+    // matched the secret. A stranger still cannot.
     #[tokio::test]
     async fn a_listed_client_reconnects_without_the_used_secret() {
         let client = Keys::generate().public_key();
         let (handler, _) = single_use_handler(ClientListing::Listed(HashSet::from([client])));
         assert_eq!(
             connect(&handler, client, "used").await.unwrap(),
-            ConnectAuthorization::SecretMatched
+            ConnectAuthorization::Readmitted
         );
         assert_eq!(handler.connect_secret().unwrap().as_str(), "secret");
         assert!(matches!(
@@ -3881,22 +3922,24 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // Two connects that both matched the secret wait on the permissions lock;
+    // only the first to take it is admitted on the secret.
+    #[tokio::test]
     async fn racing_connects_on_one_secret_admit_one_app() {
-        const RACERS: usize = 16;
         let (handler, _) = single_use_handler(ClientListing::Unrestricted);
         let handler = Arc::new(handler);
-        let start = Arc::new(tokio::sync::Barrier::new(RACERS));
-        let racers: Vec<_> = (0..RACERS)
+        let held = Arc::clone(&handler.permissions).lock_owned().await;
+        let racers: Vec<_> = (0..2)
             .map(|_| {
                 let handler = Arc::clone(&handler);
-                let start = Arc::clone(&start);
                 tokio::spawn(async move {
-                    start.wait().await;
                     connect(&handler, Keys::generate().public_key(), "secret").await
                 })
             })
             .collect();
+        // On this single-threaded runtime both run until they wait on the lock.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(held);
         let mut admitted = 0;
         for racer in racers {
             match racer.await.unwrap() {
@@ -3912,19 +3955,79 @@ mod tests {
         assert_eq!(handler.permissions.lock().await.list_apps().count(), 1);
     }
 
+    /// Revokes `app` from the engine each time the client list is read, which
+    /// a connect does just before it takes the permissions lock to admit.
+    struct RevokesOnListing {
+        permissions: Arc<Mutex<PermissionManager>>,
+        app: PublicKey,
+    }
+    impl crate::types::ServerCallbacks for RevokesOnListing {
+        fn on_log(&self, _event: crate::types::LogEvent) {}
+        fn request_approval(&self, _request: ApprovalRequest) -> ApprovalResult {
+            ApprovalResult::approved_once()
+        }
+        fn client_listing(&self) -> ClientListing {
+            self.permissions.try_lock().unwrap().revoke(&self.app);
+            ClientListing::Unrestricted
+        }
+    }
+
+    // An app that held a grant when its connect began, and lost it to a revoke
+    // before the connect was admitted, needs the secret again.
+    #[tokio::test]
+    async fn a_revoke_during_a_connect_requires_the_secret() {
+        let permissions = Arc::new(Mutex::new(PermissionManager::new()));
+        let app = Keys::generate().public_key();
+        permissions.lock().await.connect(app, "App".into());
+        let handler = SignerHandler::new(
+            setup_keyring(),
+            Arc::clone(&permissions),
+            Arc::new(Mutex::new(AuditLog::new(100))),
+            Some(Arc::new(RevokesOnListing {
+                permissions: Arc::clone(&permissions),
+                app,
+            })),
+        )
+        .with_expected_secret("secret".into());
+        assert!(matches!(
+            handler.handle_connect(app, None, None, None).await,
+            Err(KeepError::PermissionDenied(msg)) if msg == "invalid secret"
+        ));
+        assert!(permissions.lock().await.get_app(&app).is_none());
+    }
+
+    // An app whose grant expired, connecting on the right secret, uses it up
+    // and gets a grant it can use.
+    #[tokio::test]
+    async fn a_secret_matched_connect_refreshes_an_expired_grant() {
+        let (handler, _) = single_use_handler(ClientListing::Unrestricted);
+        let app = Keys::generate().public_key();
+        {
+            let mut pm = handler.permissions.lock().await;
+            pm.connect(app, "App".into());
+            pm.set_duration(&app, PermissionDuration::Seconds(0));
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(!handler.permissions.lock().await.is_live(&app));
+        assert_eq!(
+            connect(&handler, app, "secret").await.unwrap(),
+            ConnectAuthorization::SecretMatched
+        );
+        assert_ne!(handler.connect_secret().unwrap().as_str(), "secret");
+        handler.handle_get_public_key(app).await.unwrap();
+    }
+
     struct RefusesNewSecret;
     impl crate::types::ServerCallbacks for RefusesNewSecret {
         fn on_log(&self, _event: crate::types::LogEvent) {}
         fn request_approval(&self, _request: ApprovalRequest) -> ApprovalResult {
             ApprovalResult::approved_once()
         }
-        fn persist_connect_secret(&self, _secret: &str) -> bool {
-            false
-        }
     }
 
-    // A secret that cannot be replaced durably is not used up, and the app is
-    // not admitted on it, so a restart cannot bring a used secret back.
+    // An embedder that keeps no record of the new secret, as the default
+    // callback does, refuses the connect: the secret is not used up and the
+    // app is not admitted on it, so a restart cannot bring a used secret back.
     #[tokio::test]
     async fn a_connect_whose_new_secret_cannot_be_kept_is_refused() {
         let handler = SignerHandler::new(
