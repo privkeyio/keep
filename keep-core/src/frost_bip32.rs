@@ -83,67 +83,66 @@ pub fn legacy_chaincode(group_pubkey: &[u8; 32]) -> [u8; 32] {
     sha256::Hash::from_engine(engine).to_byte_array()
 }
 
-/// Whether `descriptor`, stored for `network`, is a ranged key-only BIP-86
-/// wallet, `tr(<xpub>/0/*)` or `tr(<xpub>/<0;1>/*)`, whose xpub is
-/// `group_pubkey` at depth 0 on the legacy chaincode, under no key origin or
-/// one a signer maps back to the group: the group's fingerprint with an empty
-/// path or `86'/coin'/0'` for `network`. `network` is named as keep-bitcoin's
-/// `parse_network` takes it, and any other name is not a wallet.
+/// Whether `descriptor`, stored for `network`, is a BIP-86 wallet of
+/// `group_pubkey` on the legacy chaincode ([`bip86_wallet_chaincode`]).
 pub fn is_legacy_bip86_wallet(group_pubkey: &[u8; 32], descriptor: &str, network: &str) -> bool {
+    bip86_wallet_chaincode(group_pubkey, descriptor, network)
+        .is_some_and(|chaincode| chaincode == legacy_chaincode(group_pubkey))
+}
+
+/// The chaincode of `descriptor`, stored for `network`, when it is a ranged
+/// key-only BIP-86 wallet, `tr(<xpub>/0/*)` or `tr(<xpub>/<0;1>/*)`, whose
+/// xpub is `group_pubkey` at depth 0, under no key origin or one a signer
+/// maps back to the group: the group's fingerprint with an empty path or
+/// `86'/coin'/0'` for `network`. `network` is named as keep-bitcoin's
+/// `parse_network` takes it, and any other name is not a wallet. keep-bitcoin's
+/// own `bip86_wallet_chaincode` gives the same answer.
+pub fn bip86_wallet_chaincode(
+    group_pubkey: &[u8; 32],
+    descriptor: &str,
+    network: &str,
+) -> Option<[u8; 32]> {
     use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint};
     use std::str::FromStr;
 
     let coin = match network.to_lowercase().as_str() {
         "mainnet" | "bitcoin" => 0,
         "testnet" | "signet" | "regtest" => 1,
-        _ => return false,
+        _ => return None,
     };
     let body = descriptor.split('#').next().unwrap_or(descriptor).trim();
-    let Some(key) = body.strip_prefix("tr(").and_then(|b| b.strip_suffix(')')) else {
-        return false;
-    };
+    let key = body.strip_prefix("tr(").and_then(|b| b.strip_suffix(')'))?;
     if key.contains(',') {
-        return false;
+        return None;
     }
     let mut lifted = [0x02u8; 33];
     lifted[1..].copy_from_slice(group_pubkey);
     let key = match key.strip_prefix('[') {
         Some(rest) => {
-            let Some((origin, key)) = rest.split_once(']') else {
-                return false;
-            };
+            let (origin, key) = rest.split_once(']')?;
             let (fingerprint, path) = origin.split_once('/').unwrap_or((origin, ""));
             let h = bitcoin::hashes::hash160::Hash::hash(&lifted).to_byte_array();
             if Fingerprint::from_str(fingerprint).ok()
                 != Some(Fingerprint::from([h[0], h[1], h[2], h[3]]))
             {
-                return false;
+                return None;
             }
             if !path.is_empty() {
-                let Ok(path) = DerivationPath::from_str(&format!("m/{path}")) else {
-                    return false;
-                };
+                let path = DerivationPath::from_str(&format!("m/{path}")).ok()?;
                 let bip86 = [86, coin, 0].map(|index| ChildNumber::Hardened { index });
                 if path.as_ref() != bip86 {
-                    return false;
+                    return None;
                 }
             }
             key
         }
         None => key,
     };
-    let Some(xpub) = key
+    let xpub = key
         .strip_suffix("/0/*")
-        .or_else(|| key.strip_suffix("/<0;1>/*"))
-    else {
-        return false;
-    };
-    let Ok(xpub) = xpub.parse::<bitcoin::bip32::Xpub>() else {
-        return false;
-    };
-    xpub.depth == 0
-        && xpub.public_key.serialize() == lifted
-        && xpub.chain_code.to_bytes() == legacy_chaincode(group_pubkey)
+        .or_else(|| key.strip_suffix("/<0;1>/*"))?;
+    let xpub = xpub.parse::<bitcoin::bip32::Xpub>().ok()?;
+    (xpub.depth == 0 && xpub.public_key.serialize() == lifted).then(|| xpub.chain_code.to_bytes())
 }
 
 /// Result of one BIP-32 unhardened public derivation step.

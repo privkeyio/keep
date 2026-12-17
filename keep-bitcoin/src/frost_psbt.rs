@@ -1638,9 +1638,9 @@ mod tests {
         assert!(group_wallet_chaincodes(&group, &[unknown, recovery], Some(&own)).is_err());
     }
 
-    /// keep-core's legacy-wallet test, which cannot parse descriptors, agrees
+    /// keep-core's BIP-86 wallet tests, which cannot parse descriptors, agree
     /// with [`bip86_wallet_chaincode`] on the descriptors a group stores,
-    /// key origin and network included.
+    /// key origin, chain and network included.
     #[test]
     fn keep_core_recognizes_exactly_the_legacy_bip86_wallets() {
         use keep_core::frost_bip32::is_legacy_bip86_wallet;
@@ -1710,11 +1710,28 @@ mod tests {
             regtest.external_descriptor(),
             "nowhere"
         ));
+        let other_xpub = DescriptorExport::frost_group_xpub(&group, &OTHER_CHAINCODE, NET).unwrap();
+        cases.extend([
+            format!("tr({other_xpub}/<0;1>/*)"),
+            format!("tr([{fingerprint}/86'/1'/0']{other_xpub}/0/*)"),
+            format!("tr([deadbeef/86'/1'/0']{other_xpub}/0/*)"),
+            format!("tr({other_xpub}/1/*)"),
+        ]);
         for network in [NET, Network::Bitcoin] {
             for desc in &cases {
+                let chaincode = bip86_wallet_chaincode(&group, desc, network);
                 assert_eq!(
                     is_legacy_bip86_wallet(&group, desc, &network.to_string()),
-                    bip86_wallet_chaincode(&group, desc, network) == Some(legacy),
+                    chaincode == Some(legacy),
+                    "{network} {desc}"
+                );
+                assert_eq!(
+                    keep_core::frost_bip32::bip86_wallet_chaincode(
+                        &group,
+                        desc,
+                        &network.to_string()
+                    ),
+                    chaincode,
                     "{network} {desc}"
                 );
             }

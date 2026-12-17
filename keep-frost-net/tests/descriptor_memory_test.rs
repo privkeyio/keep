@@ -279,3 +279,32 @@ async fn descriptor_coordination_completes_over_memory_transport() {
     let _ = timeout(Duration::from_secs(2), node1_handle).await;
     let _ = timeout(Duration::from_secs(2), node2_handle).await;
 }
+
+/// A proposal is held to the rules every peer checks it by before any session
+/// opens: a policy without a recovery tier, whose descriptor would be a
+/// key-only wallet on the legacy chain, is refused at the proposer.
+#[tokio::test]
+async fn a_policy_without_a_recovery_tier_is_refused_at_the_proposer() {
+    let (mut shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+        .generate("no-tier")
+        .unwrap();
+    let bus = MemoryBus::new();
+    let node = KfpNode::with_transport(
+        shares.remove(0),
+        bus.transport() as Arc<dyn CosignTransport>,
+        None,
+        None,
+    )
+    .expect("node");
+    let (xpub, fingerprint) = node.derive_account_xpub("signet").unwrap();
+    let policy = WalletPolicy {
+        recovery_tiers: vec![],
+        version: 1,
+    };
+    let err = node
+        .request_descriptor(policy, "signet", &xpub, &fingerprint)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("recovery tier"), "{err}");
+}

@@ -1415,8 +1415,9 @@ async fn test_request_descriptor_fails_with_no_peers() {
         version: 1,
     };
 
+    let (xpub, fingerprint) = node1.derive_account_xpub("signet").unwrap();
     let result = node1
-        .request_descriptor(policy, "signet", "tpub_test", "aabbccdd")
+        .request_descriptor(policy, "signet", &xpub, &fingerprint)
         .await;
 
     assert!(result.is_err());
