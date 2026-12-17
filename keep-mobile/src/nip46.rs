@@ -224,8 +224,9 @@ impl NostrConnectInfo {
 pub enum BunkerClientState {
     /// Registered in the running bunker, with a grant that has not expired.
     Live,
-    /// Listed, but the bunker is stopped or has not registered it, so its
-    /// requests are refused until it connects again or a start restores it.
+    /// Listed, but the bunker is stopped or holds no grant for it, so its
+    /// requests are refused until a start restores its grant or it pairs
+    /// again on the current connect secret.
     ListedNotLive,
     /// Not listed, even if the bunker holds it, listed only by an accept no
     /// longer in flight that did not settle, or revoked, alone or with every
@@ -744,16 +745,6 @@ impl ServerCallbacks for CallbackBridge {
             tracing::warn!(error = %e, "refusing connect: the used connect secret could not be replaced");
         }
         written.is_ok()
-    }
-
-    fn readmits(&self, pubkey: &PublicKey) -> bool {
-        match readmittable_clients(&self.mobile, &self.group) {
-            Ok(readmittable) => readmittable.contains(pubkey),
-            Err(e) => {
-                tracing::warn!(error = %e, "not readmitting: the authorized client list cannot be read");
-                false
-            }
-        }
     }
 }
 
@@ -2911,33 +2902,6 @@ pub(crate) fn decode_transport_secret(hex_str: &str) -> Option<Zeroizing<[u8; 32
         .map(|mut k| k.non_secure_erase())
         .ok()?;
     Some(bytes)
-}
-
-/// The listed clients a connect readmits without the connect secret: those
-/// `authorized_clients` lists, less any whose revoke or `nostrconnect://`
-/// rollback is still pending, whose grants a start does not serve either.
-/// They still count against the app table through `listed_clients`.
-fn readmittable_clients(
-    mobile: &KeepMobile,
-    group: &str,
-) -> Result<HashSet<PublicKey>, KeepMobileError> {
-    with_bunker_config(mobile, group, |stored| {
-        if stored.pending_revoke_all {
-            return Ok(HashSet::new());
-        }
-        let held_back: HashSet<PublicKey> = stored
-            .pending_revokes
-            .iter()
-            .chain(&stored.unsettled_nostrconnect)
-            .filter_map(|c| PublicKey::from_hex(c).ok())
-            .collect();
-        Ok(stored
-            .authorized_clients
-            .iter()
-            .filter_map(|c| PublicKey::parse(c).ok())
-            .filter(|c| !held_back.contains(c))
-            .collect())
-    })
 }
 
 /// The clients `authorized_clients` lists. Entries are parsed rather than
@@ -5972,7 +5936,8 @@ mod tests {
     // End to end over a relay with the production callback bridge: once the
     // platform lists the most clients it allows, a stranger holding the
     // connect secret is refused and granted nothing, a listed client still
-    // connects, and a slot the platform frees admits the stranger.
+    // connects on it, and a slot the platform frees admits the stranger on
+    // the secret that replaced it.
     #[test]
     fn a_connect_past_the_listed_cap_is_refused_end_to_end() {
         let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
@@ -6053,13 +6018,19 @@ mod tests {
 
         clients.remove(0);
         set_listed(&mobile, clients);
+        let renewed = load_bunker_config(&storage, &bunker_key())
+            .unwrap()
+            .unwrap()
+            .connect_secret
+            .unwrap();
+        assert_ne!(renewed, *secret, "the listed client used the secret up");
         assert_eq!(
             error_of(ask(
                 &stranger_client,
                 &stranger,
                 "freed",
                 "connect",
-                connect
+                serde_json::json!([bunker.to_hex(), renewed])
             )),
             None,
             "a freed slot admits the stranger"
@@ -8924,6 +8895,167 @@ mod tests {
 
         restarter.revoke_client(client.to_hex(), None).unwrap();
         assert_eq!(stored_connected_at(&storage, &client), None);
+        stop_and_wait(&restarter, &running);
+    }
+
+    /// Connects `client` to the bunker `handler` runs on `secret`, asking for
+    /// `get_public_key` alone.
+    fn connect_for_key(
+        mobile: &KeepMobile,
+        handler: &BunkerHandler,
+        client: PublicKey,
+        secret: &str,
+    ) -> keep_nip46::error::Result<keep_nip46::types::ConnectAuthorization> {
+        let engine = handler.live_handler(&group()).expect("bunker running");
+        mobile.runtime.block_on(engine.handle_connect(
+            client,
+            None,
+            Some(secret.into()),
+            Some("get_public_key".into()),
+        ))
+    }
+
+    fn stored_grant(
+        storage: &Arc<dyn SecureStorage>,
+        client: &PublicKey,
+    ) -> Option<keep_core::relay::StoredBunkerPermission> {
+        relay_record(storage, Some(&group()))?
+            .bunker_permissions
+            .into_iter()
+            .find(|g| g.pubkey_hex == client.to_hex())
+    }
+
+    // A client admitted on the secret is paired: its grant is stored, a
+    // restart restores it with the same permissions and duration, it
+    // reconnects on the spent secret without being asked, and a revoke drops
+    // the stored grant.
+    #[test]
+    fn a_client_paired_on_the_secret_survives_a_restart_until_a_revoke() {
+        let (_mem, storage, mobile) = mem_mobile();
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (_relay, url) = mock_relay(&mobile);
+        let client = nostr_sdk::Keys::generate().public_key();
+        let (_, secret) = load_or_create_bunker_keys(&mobile, &group()).unwrap();
+
+        let starter = BunkerHandler::new(Arc::clone(&mobile));
+        let (_, running) = serve_for_nostrconnect(&mobile, &starter, &url, None, &prompts);
+        assert_eq!(
+            connect_for_key(&mobile, &starter, client, &secret).unwrap(),
+            keep_nip46::types::ConnectAuthorization::SecretMatched
+        );
+        save_listed(&mobile, &[client]);
+        let paired = stored_grant(&storage, &client).expect("the grant is stored");
+        assert!(paired.paired);
+        let held = |handler: &BunkerHandler| {
+            let engine = handler.live_handler(&group()).expect("bunker running");
+            mobile
+                .runtime
+                .block_on(engine.list_clients())
+                .into_iter()
+                .find(|app| app.pubkey == client)
+        };
+        let before = held(&starter).unwrap();
+        assert!(before.permissions.contains(Permission::GET_PUBLIC_KEY));
+        assert!(!before.permissions.contains(Permission::SIGN_EVENT));
+        stop_and_wait(&starter, &running);
+
+        let restarter = BunkerHandler::new(Arc::clone(&mobile));
+        let (_, running) = serve_for_nostrconnect(&mobile, &restarter, &url, None, &prompts);
+        let restored = held(&restarter).expect("restored at start");
+        assert_eq!(restored.permissions, before.permissions);
+        assert_eq!(restored.duration, before.duration);
+        assert_eq!(
+            connect_for_key(&mobile, &restarter, client, &secret).unwrap(),
+            keep_nip46::types::ConnectAuthorization::Readmitted
+        );
+        assert_eq!(held(&restarter).unwrap().permissions, before.permissions);
+        assert_eq!(prompts.load(Ordering::Acquire), 0);
+
+        restarter.revoke_client(client.to_hex(), None).unwrap();
+        assert!(stored_grant(&storage, &client).is_none());
+        stop_and_wait(&restarter, &running);
+    }
+
+    // A client paired on the secret for `get_public_key` alone, whose grant
+    // a fallback rotation (another client's revoke that could not be
+    // recorded) leaves scoped to the old transport key, is not restored
+    // after a restart and cannot reconnect on the spent secret.
+    #[test]
+    fn a_fallback_rotation_and_a_restart_leave_no_client_to_readmit() {
+        let (mem, _storage, mobile) = mem_mobile();
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (_relay, url) = mock_relay(&mobile);
+        let [a, b] = [(); 2].map(|()| nostr_sdk::Keys::generate().public_key());
+        let (_, secret) = load_or_create_bunker_keys(&mobile, &group()).unwrap();
+
+        let starter = BunkerHandler::new(Arc::clone(&mobile));
+        let (_, running) = serve_for_nostrconnect(&mobile, &starter, &url, None, &prompts);
+        connect_for_key(&mobile, &starter, a, &secret).unwrap();
+        save_listed(&mobile, &[a, b]);
+        let transport = |mobile: &KeepMobile| {
+            with_bunker_config(mobile, &group(), |stored| {
+                Ok(stored.transport_secret.clone())
+            })
+            .unwrap()
+        };
+        let before = transport(&mobile);
+        *mem.fail_writes_to.lock().unwrap() = Some(crate::BUNKER_REVOKE_PENDING_KEY.into());
+        *mem.fail_next_writes_to.lock().unwrap() = Some((bunker_key(), 1));
+        assert!(starter.revoke_client(b.to_hex(), None).is_err());
+        *mem.fail_writes_to.lock().unwrap() = None;
+        assert_ne!(transport(&mobile), before, "the fallback rotated the keys");
+        stop_and_wait(&starter, &running);
+
+        let restarter = BunkerHandler::new(Arc::clone(&mobile));
+        let (_, running) = serve_for_nostrconnect(&mobile, &restarter, &url, None, &prompts);
+        assert!(matches!(
+            connect_for_key(&mobile, &restarter, a, &secret),
+            Err(keep_core::error::KeepError::PermissionDenied(msg)) if msg == "invalid secret"
+        ));
+        let engine = restarter.live_handler(&group()).unwrap();
+        assert!(mobile.runtime.block_on(engine.list_clients()).is_empty());
+        stop_and_wait(&restarter, &running);
+    }
+
+    // A transport key a start has to replace leaves the stored grants scoped
+    // to the old one, so none is restored and a client reconnecting on the
+    // spent secret is refused.
+    #[test]
+    fn a_repaired_transport_key_leaves_no_client_to_readmit() {
+        let (_mem, _storage, mobile) = mem_mobile();
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (_relay, url) = mock_relay(&mobile);
+        let client = nostr_sdk::Keys::generate().public_key();
+        let (_, secret) = load_or_create_bunker_keys(&mobile, &group()).unwrap();
+
+        let starter = BunkerHandler::new(Arc::clone(&mobile));
+        let (_, running) = serve_for_nostrconnect(&mobile, &starter, &url, None, &prompts);
+        connect_for_key(&mobile, &starter, client, &secret).unwrap();
+        save_listed(&mobile, &[client]);
+        stop_and_wait(&starter, &running);
+        with_bunker_config(&mobile, &group(), |stored| {
+            stored.transport_secret = Some("00".repeat(32));
+            persist_bunker_config(&mobile.storage, &bunker_key(), stored)
+        })
+        .unwrap();
+
+        let restarter = BunkerHandler::new(Arc::clone(&mobile));
+        let (_, running) = serve_for_nostrconnect(&mobile, &restarter, &url, None, &prompts);
+        let repaired = with_bunker_config(&mobile, &group(), |stored| {
+            Ok(stored.transport_secret.clone())
+        })
+        .unwrap();
+        assert_ne!(
+            repaired,
+            Some("00".repeat(32)),
+            "the start replaced the key"
+        );
+        assert!(matches!(
+            connect_for_key(&mobile, &restarter, client, &secret),
+            Err(keep_core::error::KeepError::PermissionDenied(msg)) if msg == "invalid secret"
+        ));
+        let engine = restarter.live_handler(&group()).unwrap();
+        assert!(mobile.runtime.block_on(engine.list_clients()).is_empty());
         stop_and_wait(&restarter, &running);
     }
 
@@ -12745,56 +12877,6 @@ mod tests {
         )
     }
 
-    // A listed client reconnects without the used secret, reported apart
-    // from a secret-matched connect so the platform lists nothing on it. One
-    // whose nostrconnect rollback or revoke is unfinished, which a start does
-    // not serve, still needs the current secret.
-    #[test]
-    fn only_a_settled_listed_client_is_readmitted_without_the_secret() {
-        let (_mem, _storage, mobile) = mem_mobile();
-        let (settled, unsettled, revoked) = (
-            nostr_sdk::Keys::generate().public_key(),
-            nostr_sdk::Keys::generate().public_key(),
-            nostr_sdk::Keys::generate().public_key(),
-        );
-        load_or_create_bunker_keys(&mobile, &group()).unwrap();
-        with_bunker_config(&mobile, &group(), |stored| {
-            stored.authorized_clients =
-                vec![settled.to_hex(), unsettled.to_hex(), revoked.to_hex()];
-            stored.unsettled_nostrconnect = vec![unsettled.to_hex()];
-            stored.pending_revokes = vec![revoked.to_hex()];
-            crate::persistence::persist_bunker_config(&mobile.storage, &bunker_key(), stored)
-        })
-        .unwrap();
-        let bridge = CallbackBridge {
-            group: group(),
-            callbacks: Arc::new(ApprovesAndCounts(Arc::new(AtomicUsize::new(0)))),
-            mobile: Arc::clone(&mobile),
-            approval_timeout: Duration::from_secs(5),
-            generation: *mobile.live_generation.borrow(),
-            outstanding: Arc::new(AtomicUsize::new(0)),
-            grant_scope: String::new(),
-            serving: Arc::new(AtomicBool::new(true)),
-        };
-        let engine = test_engine(Some(Arc::new(bridge) as Arc<dyn ServerCallbacks>))
-            .with_expected_secret("current".into());
-        let connect = |client: PublicKey| {
-            mobile
-                .runtime
-                .block_on(engine.handle_connect(client, None, Some("used".into()), None))
-        };
-        assert_eq!(
-            connect(settled).unwrap(),
-            keep_nip46::types::ConnectAuthorization::Readmitted
-        );
-        for held_back in [unsettled, revoked] {
-            assert!(matches!(
-                connect(held_back),
-                Err(keep_core::error::KeepError::PermissionDenied(msg)) if msg == "invalid secret"
-            ));
-        }
-    }
-
     fn bridge(mobile: &Arc<KeepMobile>) -> CallbackBridge {
         CallbackBridge {
             group: group(),
@@ -12859,22 +12941,21 @@ mod tests {
         assert_eq!(earlier.get_bunker_url(), None);
     }
 
-    // Rotating the credentials makes every client pair again: none is
-    // readmitted without the new secret.
+    // Rotating the credentials makes every client pair again: none stays
+    // listed.
     #[test]
-    fn rotating_the_credentials_readmits_no_client() {
-        let (_mem, _storage, mobile) = mem_mobile();
+    fn rotating_the_credentials_lists_no_client() {
+        let (_mem, storage, mobile) = mem_mobile();
         let client = nostr_sdk::Keys::generate().public_key();
         load_or_create_bunker_keys(&mobile, &group()).unwrap();
         set_listed(&mobile, vec![client.to_hex()]);
-        assert!(readmittable_clients(&mobile, &group())
-            .unwrap()
-            .contains(&client));
         BunkerHandler::new(Arc::clone(&mobile))
             .rotate_bunker_credentials(None)
             .unwrap();
-        assert!(readmittable_clients(&mobile, &group()).unwrap().is_empty());
-        assert!(!ServerCallbacks::readmits(&bridge(&mobile), &client));
+        let stored = load_bunker_config(&storage, &bunker_key())
+            .unwrap()
+            .unwrap();
+        assert!(stored.authorized_clients.is_empty());
     }
 
     // A revoke that cannot be recorded, whose fallback rotation lands,
@@ -12899,10 +12980,6 @@ mod tests {
             .unwrap();
         assert_ne!(stored.transport_secret, transport, "rotated");
         assert_eq!(stored.authorized_clients, vec![b.to_hex()]);
-        assert_eq!(
-            readmittable_clients(&mobile, &group()).unwrap(),
-            HashSet::from([b])
-        );
     }
 
     // A published URL whose engine is gone is not given out.
@@ -14121,11 +14198,10 @@ mod tests {
             .is_some());
     }
 
-    // A rotation alone clears the clients as a rotation does, so none is
-    // readmitted without the new secret, and a revoke alone gives new keys
-    // too, so the old URL stays dead.
+    // A rotation alone clears the clients as a rotation does, and a revoke
+    // alone gives new keys too, so the old URL stays dead.
     #[test]
-    fn adopting_either_mark_renews_the_keys_and_readmits_no_client() {
+    fn adopting_either_mark_renews_the_keys_and_clears_the_clients() {
         for marks in [
             LegacyBunkerMarks {
                 revoke_all: false,
@@ -14152,10 +14228,6 @@ mod tests {
             assert_ne!(after.connect_secret, before.connect_secret);
             assert!(after.authorized_clients.is_empty(), "{marks:?}");
             assert!(grants_of(&storage, Some(&group())).is_empty(), "{marks:?}");
-            assert!(
-                readmittable_clients(&mobile, &group()).unwrap().is_empty(),
-                "{marks:?}"
-            );
         }
     }
 

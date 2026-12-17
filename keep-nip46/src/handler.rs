@@ -647,26 +647,20 @@ impl SignerHandler {
         let app_id = &app_pubkey.to_hex()[..8];
         let name = format!("App {app_id}");
 
-        // Whether the secret matched, and whether the consumer readmits the
-        // app without it. Settled again under the permissions lock below.
+        // Whether the secret matched. Settled again under the permissions
+        // lock below.
         let mut secret_check = None;
         let authorization = if let Some(current) = self.connect_secret() {
             let valid = Self::secret_matches(&current, secret.as_deref());
             drop(current);
-            // An app admitted before reconnects without the secret it used
-            // up. Any other app must present the current one.
-            let readmits = !self.reusable_secret
-                && self
-                    .callbacks
-                    .as_ref()
-                    .is_some_and(|cb| cb.readmits(&app_pubkey));
+            // An app still holding a live grant reconnects without the secret
+            // it used up. Any other app must present the current one.
             if !valid
-                && !readmits
                 && (self.reusable_secret || !self.permissions.lock().await.is_live(&app_pubkey))
             {
                 return Err(self.refuse_secret(app_pubkey).await);
             }
-            secret_check = Some((valid, readmits));
+            secret_check = Some(valid);
             ConnectAuthorization::SecretMatched
         } else if !self.auto_approve {
             // Nobody is asked to approve a connect admission would refuse.
@@ -748,21 +742,12 @@ impl SignerHandler {
         let mut authorization = authorization;
         let mut consumed = false;
         let mut renewed = None;
-        if let Some((valid, _)) = secret_check {
-            // Read again under the lock, so a revoke or an unlisting that
-            // lands after the check above leaves this connect needing the
-            // secret. An expired row is never readmitted: with the current
-            // secret it is admitted afresh, so the app gets a grant it can
-            // use, and without it the connect is refused, since the row
-            // would deny the app's next request.
-            let live = pm.is_live(&app_pubkey);
-            let expired = !live && pm.get_app(&app_pubkey).is_some();
-            let readmits = !self.reusable_secret
-                && self
-                    .callbacks
-                    .as_ref()
-                    .is_some_and(|cb| cb.readmits(&app_pubkey));
-            let readmitted = !self.reusable_secret && (live || (readmits && !expired));
+        if let Some(valid) = secret_check {
+            // Read again under the lock, so a revoke that lands after the
+            // check above leaves this connect needing the secret. Only a live
+            // grant readmits, keeping the permissions it holds. An app with
+            // no grant, or an expired one, presents the current secret.
+            let readmitted = !self.reusable_secret && pm.is_live(&app_pubkey);
             if !valid && !readmitted {
                 drop(pm);
                 return Err(self.refuse_secret(app_pubkey).await);
@@ -779,7 +764,18 @@ impl SignerHandler {
                 ClientListing::Listed(listed) => pm.would_admit_listed(&app_pubkey, listed),
                 ClientListing::Unavailable => false,
             };
-            if valid && !readmitted && !self.reusable_secret && fits {
+            if valid && !readmitted && !self.reusable_secret {
+                if !fits {
+                    drop(pm);
+                    self.audit.lock().await.log(
+                        AuditEntry::new(AuditAction::Connect, app_pubkey)
+                            .with_success(false)
+                            .with_reason("not admitted"),
+                    );
+                    return Err(KeepError::CapacityExceeded(
+                        "too many connected apps".into(),
+                    ));
+                }
                 match self.consume_secret(secret.as_deref()) {
                     Ok(fresh) => renewed = fresh,
                     Err(e) => {
@@ -843,9 +839,15 @@ impl SignerHandler {
                 "too many connected apps".into(),
             ));
         }
+        if consumed {
+            // Paired, so the grant this secret admitted is persisted and
+            // restored with its own permissions, and the app reconnects on
+            // it after a restart without the secret it used up.
+            pm.pair(&app_pubkey);
+        }
         drop(pm);
         self.announce_renewed(renewed);
-        if dropped {
+        if dropped || consumed {
             self.persist_permissions().await;
         }
 
@@ -3629,9 +3631,6 @@ mod tests {
         fn persist_connect_secret(&self, _used: &str, _fresh: &str) -> bool {
             true
         }
-        fn readmits(&self, pubkey: &PublicKey) -> bool {
-            matches!(&*self.listing.lock().unwrap(), ClientListing::Listed(listed) if listed.contains(pubkey))
-        }
     }
 
     /// A handler whose one connect secret admits every app, so admission
@@ -3932,22 +3931,54 @@ mod tests {
         assert_ne!(handler.connect_secret().unwrap(), next);
     }
 
-    // A client the consumer readmits reconnects to a fresh engine, as after a
-    // restart, without the secret it used up, and is told apart from one that
-    // matched the secret. A stranger still cannot.
+    // The grant a connect admitted on the secret is persisted paired, so an
+    // engine restored from it, as after a restart, readmits that app without
+    // the secret it used up, with the permissions it held. An app with no
+    // grant, as one never paired or whose grant was not restored, cannot.
     #[tokio::test]
-    async fn a_listed_client_reconnects_without_the_used_secret() {
+    async fn a_grant_paired_on_the_secret_is_restored_and_readmits_its_app() {
         let client = Keys::generate().public_key();
-        let (handler, _) = single_use_handler(ClientListing::Listed(HashSet::from([client])));
+        let (handler, cb) = single_use_handler(ClientListing::Listed(HashSet::from([client])));
+        let handler = handler.with_connect_grant(Permission::GET_PUBLIC_KEY);
         assert_eq!(
-            connect(&handler, client, "used").await.unwrap(),
+            connect(&handler, client, "secret").await.unwrap(),
+            ConnectAuthorization::SecretMatched
+        );
+        let stored = cb.snapshots.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].paired);
+
+        let (restarted, _) = single_use_handler(ClientListing::Listed(HashSet::from([client])));
+        {
+            let mut pm = restarted.permissions.lock().await;
+            let app = crate::server::PreGrantedApp::from_stored(&stored[0]).unwrap();
+            assert!(pm.restore_persisted(
+                app.pubkey,
+                app.name,
+                app.permissions,
+                app.auto_approve_kinds,
+                app.duration,
+                app.connected_at,
+                app.timed_kind_grants,
+                app.explicitly_remembered,
+                app.paired,
+            ));
+        }
+        assert_eq!(
+            connect(&restarted, client, "used").await.unwrap(),
             ConnectAuthorization::Readmitted
         );
-        assert_eq!(handler.connect_secret().unwrap().as_str(), "secret");
+        let pm = restarted.permissions.lock().await;
+        assert!(pm.has_permission(&client, Permission::GET_PUBLIC_KEY));
+        assert!(!pm.has_permission(&client, Permission::SIGN_EVENT));
+        drop(pm);
+
+        let (empty, _) = single_use_handler(ClientListing::Listed(HashSet::from([client])));
         assert!(matches!(
-            connect(&handler, Keys::generate().public_key(), "used").await,
+            connect(&empty, client, "used").await,
             Err(KeepError::PermissionDenied(msg)) if msg == "invalid secret"
         ));
+        assert!(empty.permissions.lock().await.get_app(&client).is_none());
     }
 
     // Two connects that both matched the secret wait on the permissions lock;
@@ -4085,16 +4116,21 @@ mod tests {
         assert_eq!(handler.connect_secret().unwrap().as_str(), "secret");
     }
 
-    // Readmission without the secret installs no more than the connect grant,
-    // even on a handler that grants every method to a headless connect.
+    // Readmission without the secret keeps the grant the app holds, even on
+    // a handler that grants every method to a headless connect.
     #[tokio::test]
-    async fn a_readmitted_grant_stays_within_the_connect_grant() {
+    async fn a_readmitted_app_keeps_the_grant_it_holds() {
         let client = Keys::generate().public_key();
         let (handler, _) = prompting_handler(ClientListing::Listed(HashSet::from([client])));
         let handler = handler
             .with_expected_secret("secret".into())
-            .with_auto_approve(true)
-            .with_connect_grant(Permission::GET_PUBLIC_KEY);
+            .with_auto_approve(true);
+        handler.permissions.lock().await.connect_with_permissions(
+            client,
+            "App".into(),
+            Permission::GET_PUBLIC_KEY,
+            HashSet::new(),
+        );
         assert_eq!(
             connect(&handler, client, "used").await.unwrap(),
             ConnectAuthorization::Readmitted
@@ -4104,40 +4140,8 @@ mod tests {
         assert!(!pm.has_permission(&client, Permission::SIGN_EVENT));
     }
 
-    /// Readmits on the first ask only, as when the client is unlisted between
-    /// a connect's first check and its admission.
-    struct ReadmitsOnce(std::sync::atomic::AtomicBool);
-    impl crate::types::ServerCallbacks for ReadmitsOnce {
-        fn on_log(&self, _event: crate::types::LogEvent) {}
-        fn request_approval(&self, _request: ApprovalRequest) -> ApprovalResult {
-            ApprovalResult::rejected()
-        }
-        fn readmits(&self, _pubkey: &PublicKey) -> bool {
-            self.0.swap(false, std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    #[tokio::test]
-    async fn readmission_is_asked_again_under_the_admission_lock() {
-        let handler = SignerHandler::new(
-            setup_keyring(),
-            Arc::new(Mutex::new(PermissionManager::new())),
-            Arc::new(Mutex::new(AuditLog::new(100))),
-            Some(Arc::new(ReadmitsOnce(std::sync::atomic::AtomicBool::new(
-                true,
-            )))),
-        )
-        .with_expected_secret("secret".into());
-        let app = Keys::generate().public_key();
-        assert!(matches!(
-            connect(&handler, app, "used").await,
-            Err(KeepError::PermissionDenied(msg)) if msg == "invalid secret"
-        ));
-        assert!(handler.permissions.lock().await.get_app(&app).is_none());
-    }
-
-    // A readmitted client whose row expired, presenting the current secret,
-    // is admitted afresh on it and gets a grant it can use.
+    // A client whose row expired, presenting the current secret, is admitted
+    // afresh on it and gets a grant it can use.
     #[tokio::test]
     async fn a_listed_client_with_an_expired_grant_is_admitted_afresh_on_the_secret() {
         let client = Keys::generate().public_key();
@@ -4156,9 +4160,9 @@ mod tests {
         handler.handle_get_public_key(client).await.unwrap();
     }
 
-    // A readmittable client whose row expired is refused without the
-    // current secret, rather than acked onto a row that denies its next
-    // request, and the row is not refreshed.
+    // A client whose row expired is refused without the current secret,
+    // rather than acked onto a row that denies its next request, and the row
+    // is not refreshed.
     #[tokio::test]
     async fn a_listed_client_with_an_expired_grant_needs_the_secret() {
         let client = Keys::generate().public_key();
@@ -4175,10 +4179,10 @@ mod tests {
         assert!(!handler.permissions.lock().await.is_live(&client));
     }
 
-    // An unlisted connect refused at a full table does not evict a listed
-    // client's expired row, so that client still needs the secret.
+    // An unlisted connect refused at a full table leaves a listed client
+    // whose grant expired needing the secret.
     #[tokio::test]
-    async fn an_unlisted_connect_at_the_cap_keeps_a_listed_clients_expiry() {
+    async fn an_unlisted_connect_at_the_cap_leaves_an_expired_client_needing_the_secret() {
         let client = Keys::generate().public_key();
         let (handler, _) = single_use_handler(ClientListing::Listed(HashSet::from([client])));
         {
@@ -4200,6 +4204,32 @@ mod tests {
             ConnectAuthorization::SecretMatched
         );
         assert!(handler.permissions.lock().await.is_live(&client));
+    }
+
+    // A connect on the secret that admission would not take is refused
+    // before anything changes: the secret is kept, no expired row is
+    // evicted, and nothing is persisted.
+    #[tokio::test]
+    async fn a_connect_on_the_secret_that_does_not_fit_changes_nothing() {
+        let listed = Keys::generate().public_key();
+        let (handler, cb) = single_use_handler(ClientListing::Listed(HashSet::from([listed])));
+        let expired = Keys::generate().public_key();
+        {
+            let mut pm = handler.permissions.lock().await;
+            pm.connect(expired, "Expired".into());
+            pm.set_duration(&expired, PermissionDuration::Seconds(0));
+            for _ in 1..PermissionManager::MAX_CONNECTED_APPS {
+                assert!(pm.connect(Keys::generate().public_key(), "Other".into()));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(matches!(
+            connect(&handler, Keys::generate().public_key(), "secret").await,
+            Err(KeepError::CapacityExceeded(_))
+        ));
+        assert_eq!(handler.connect_secret().unwrap().as_str(), "secret");
+        assert!(handler.permissions.lock().await.get_app(&expired).is_some());
+        assert!(cb.snapshots.lock().unwrap().is_empty());
     }
 
     /// Lists only `listed`, records every persisted grant snapshot, and keeps
