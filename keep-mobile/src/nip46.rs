@@ -717,18 +717,23 @@ impl ServerCallbacks for CallbackBridge {
     /// Stores the secret replacing the one an app used up, under the config
     /// lock a rotate and a revoke write under, so a restart and the next
     /// bunker URL carry it. Refused once this server no longer serves the
-    /// active account, which leaves the record to whatever stopped it.
-    fn persist_connect_secret(&self, secret: &str) -> bool {
+    /// active account, which leaves the record to whatever stopped it, and
+    /// once the record no longer holds `used`, as when another engine on the
+    /// account spent it first.
+    fn persist_connect_secret(&self, used: &str, fresh: &str) -> bool {
         let written = with_bunker_config(&self.mobile, &self.group, |stored| {
             let serving = self.serving.load(Ordering::Acquire)
                 && *self.mobile.live_generation.borrow() == self.generation;
-            if !serving || self.mobile.active_bunker_group()?.as_deref() != Some(&self.group) {
+            if !serving
+                || self.mobile.active_bunker_group()?.as_deref() != Some(&self.group)
+                || stored.connect_secret.as_deref() != Some(used)
+            {
                 return Err(KeepMobileError::BunkerConfigChanged);
             }
             if let Some(old) = stored.connect_secret.as_mut() {
                 old.zeroize();
             }
-            stored.connect_secret = Some(secret.to_owned());
+            stored.connect_secret = Some(fresh.to_owned());
             crate::persistence::persist_bunker_config(
                 &self.mobile.storage,
                 &crate::bunker_config_key(&self.group),
@@ -770,6 +775,8 @@ struct PublishedUrl {
     /// The engine serving `url`, whose connect secret replaces the one `url`
     /// was made with once an app uses that up.
     handler: std::sync::Weak<SignerHandler>,
+    /// The connect secret `url` was made with.
+    secret: Option<Zeroizing<String>>,
     group: String,
     generation: u64,
     serving: Arc<AtomicBool>,
@@ -1168,6 +1175,7 @@ impl BunkerHandler {
         *self.bunker_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(PublishedUrl {
             url,
             handler: Arc::downgrade(handler),
+            secret: handler.connect_secret(),
             group: group.to_owned(),
             generation,
             serving: Arc::clone(&serving),
@@ -2625,7 +2633,15 @@ impl BunkerHandler {
         // Signal the running bunker to stop so its old keys/URL and grants tear
         // down; server shutdown completes asynchronously in its own task.
         self.stop_serving();
-        self.rewrite_bunker_config(&group, true, |_| {})
+        // Every client pairs again, so none is readmitted without the new
+        // secret.
+        self.rewrite_bunker_config(&group, true, clear_all_clients)?;
+        if let Err(e) = self.finish_pending_revokes(&group) {
+            tracing::warn!(error = %e, "revoked grants are still stored; a start will not restore them");
+        }
+        self.nostrconnect_listings()
+            .retain(|(listed_under, _), _| listed_under != &group);
+        Ok(())
     }
 
     /// The URL of the bunker started here, while it still serves, not torn
@@ -2645,9 +2661,19 @@ impl BunkerHandler {
         if active != published.group {
             return None;
         }
-        match published.handler.upgrade()?.connect_secret() {
-            Some(secret) => Some(keep_nip46::replace_bunker_secret(&published.url, &secret)),
-            None => Some(published.url),
+        // An engine another start replaced on this account no longer gives
+        // out its URL.
+        let engine = published.handler.upgrade()?;
+        if !Arc::ptr_eq(&engine, &self.live_handler(&published.group)?) {
+            return None;
+        }
+        match (published.secret, engine.connect_secret()) {
+            (Some(was), Some(now)) => Some(keep_nip46::replace_bunker_secret(
+                &published.url,
+                &was,
+                &now,
+            )),
+            _ => Some(published.url),
         }
     }
 
@@ -12744,6 +12770,88 @@ mod tests {
                 Err(keep_core::error::KeepError::PermissionDenied(msg)) if msg == "invalid secret"
             ));
         }
+    }
+
+    fn bridge(mobile: &Arc<KeepMobile>) -> CallbackBridge {
+        CallbackBridge {
+            group: group(),
+            callbacks: Arc::new(ApprovesAndCounts(Arc::new(AtomicUsize::new(0)))),
+            mobile: Arc::clone(mobile),
+            approval_timeout: Duration::from_secs(5),
+            generation: *mobile.live_generation.borrow(),
+            outstanding: Arc::new(AtomicUsize::new(0)),
+            grant_scope: String::new(),
+            serving: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    // Two engines serving one account hold the same secret. Once one has
+    // spent it, the other cannot write its own replacement over the first.
+    #[test]
+    fn a_secret_another_engine_spent_is_not_replaced_again() {
+        let (_mem, storage, mobile) = mem_mobile();
+        let (_, secret) = load_or_create_bunker_keys(&mobile, &group()).unwrap();
+        let (first, second) = (bridge(&mobile), bridge(&mobile));
+        assert!(ServerCallbacks::persist_connect_secret(
+            &first, &secret, "fresh-1"
+        ));
+        assert!(!ServerCallbacks::persist_connect_secret(
+            &second, &secret, "fresh-2"
+        ));
+        let stored = load_bunker_config(&storage, &bunker_key())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.connect_secret.as_deref(), Some("fresh-1"));
+    }
+
+    // A later start on the account supersedes the engine an earlier one
+    // published, whose URL is then not given out.
+    #[test]
+    fn a_superseded_engine_gives_out_no_url() {
+        let (_mem, _storage, mobile) = mem_mobile();
+        let publish = |starter: &BunkerHandler, engine: &Arc<SignerHandler>| {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            starter
+                .publish_server(
+                    "bunker://url?secret=s".into(),
+                    engine,
+                    Arc::new(AtomicBool::new(true)),
+                    *mobile.live_generation.borrow(),
+                    &group(),
+                    tx,
+                    None,
+                )
+                .unwrap();
+        };
+        let (earlier, later) = (
+            BunkerHandler::new(Arc::clone(&mobile)),
+            BunkerHandler::new(Arc::clone(&mobile)),
+        );
+        let old_engine = Arc::new(test_engine(None).with_expected_secret("s".into()));
+        publish(&earlier, &old_engine);
+        assert!(earlier.get_bunker_url().is_some());
+        let new_engine = Arc::new(test_engine(None).with_expected_secret("s".into()));
+        publish(&later, &new_engine);
+        assert!(later.get_bunker_url().is_some());
+        assert_eq!(earlier.get_bunker_url(), None);
+    }
+
+    // Rotating the credentials makes every client pair again: none is
+    // readmitted without the new secret.
+    #[test]
+    fn rotating_the_credentials_readmits_no_client() {
+        let (_mem, _storage, mobile) = mem_mobile();
+        let client = nostr_sdk::Keys::generate().public_key();
+        load_or_create_bunker_keys(&mobile, &group()).unwrap();
+        set_listed(&mobile, vec![client.to_hex()]);
+        assert!(readmittable_clients(&mobile, &group())
+            .unwrap()
+            .contains(&client));
+        BunkerHandler::new(Arc::clone(&mobile))
+            .rotate_bunker_credentials(None)
+            .unwrap();
+        assert!(readmittable_clients(&mobile, &group()).unwrap().is_empty());
+        assert!(!ServerCallbacks::readmits(&bridge(&mobile), &client));
     }
 
     // A published URL whose engine is gone is not given out.

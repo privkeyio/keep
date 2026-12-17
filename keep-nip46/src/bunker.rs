@@ -32,16 +32,23 @@ pub fn generate_bunker_url(
     url
 }
 
-/// `url`, made by [`generate_bunker_url`], carrying `secret` in place of the
-/// secret it had. That function writes the secret last, so all from it on is
-/// the old one. A URL made without a secret is returned as it is.
-pub fn replace_bunker_secret(url: &str, secret: &str) -> String {
-    match url.rfind("secret=") {
-        Some(at) if at > 0 && matches!(url.as_bytes()[at - 1], b'?' | b'&') => {
-            format!("{}secret={}", &url[..at], urlencoding::encode(secret))
-        }
-        _ => url.to_owned(),
+/// `url`, made by [`generate_bunker_url`] with the bunker secret `old`,
+/// carrying `new` in its place. That function appends the bunker secret
+/// last, after every relay, so only that trailing parameter is replaced and
+/// a relay's own query is left alone. A URL that does not end with `old` is
+/// returned as it is.
+pub fn replace_bunker_secret(url: &str, old: &str, new: &str) -> String {
+    let tail = format!("secret={}", urlencoding::encode(old));
+    let Some(base) = url.strip_suffix(tail.as_str()) else {
+        return url.to_owned();
+    };
+    // `&` after a relay, or the query's own `?` when there is none.
+    let appended =
+        base.ends_with('&') || (base.ends_with('?') && url.find('?') == Some(base.len() - 1));
+    if !appended {
+        return url.to_owned();
     }
+    format!("{base}secret={}", urlencoding::encode(new))
 }
 
 #[derive(Clone)]
@@ -262,11 +269,34 @@ mod tests {
         let relays = vec!["wss://a.example/".to_string(), "wss://b.example/".into()];
         let url = generate_bunker_url(&pubkey, &relays, Some("old secret"));
         assert_eq!(
-            replace_bunker_secret(&url, "new&secret"),
+            replace_bunker_secret(&url, "old secret", "new&secret"),
             generate_bunker_url(&pubkey, &relays, Some("new&secret"))
         );
         let bare = generate_bunker_url(&pubkey, &relays, None);
-        assert_eq!(replace_bunker_secret(&bare, "s"), bare);
+        assert_eq!(replace_bunker_secret(&bare, "old secret", "s"), bare);
+    }
+
+    // A relay carrying its own `secret` parameter keeps it: only the bunker
+    // secret appended after every relay is replaced.
+    #[test]
+    fn replacing_the_secret_leaves_a_relays_own_secret() {
+        let pubkey = Keys::generate().public_key();
+        let relays = vec!["wss://r.example/?secret=relay-token".to_string()];
+        let with = generate_bunker_url(&pubkey, &relays, Some("old"));
+        assert_eq!(
+            replace_bunker_secret(&with, "old", "new"),
+            generate_bunker_url(&pubkey, &relays, Some("new"))
+        );
+        let without = generate_bunker_url(&pubkey, &relays, None);
+        assert_eq!(
+            replace_bunker_secret(&without, "relay-token", "new"),
+            without
+        );
+        let alone = generate_bunker_url(&pubkey, &[], Some("old"));
+        assert_eq!(
+            replace_bunker_secret(&alone, "old", "new"),
+            generate_bunker_url(&pubkey, &[], Some("new"))
+        );
     }
 
     #[test]

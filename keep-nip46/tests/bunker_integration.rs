@@ -765,7 +765,7 @@ impl ServerCallbacks for RecordingRefuser {
         self.0.lock().unwrap().push(request.method);
         ApprovalResult::rejected()
     }
-    fn persist_connect_secret(&self, _secret: &str) -> bool {
+    fn persist_connect_secret(&self, _used: &str, _fresh: &str) -> bool {
         true
     }
 }

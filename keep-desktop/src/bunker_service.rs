@@ -180,7 +180,7 @@ impl keep_nip46::types::ServerCallbacks for DesktopCallbacks {
 
     // Only a `nostrconnect://` pairing sets a connect secret here, the
     // client's own, and nothing serves it again after the pairing ends.
-    fn persist_connect_secret(&self, _secret: &str) -> bool {
+    fn persist_connect_secret(&self, _used: &str, _fresh: &str) -> bool {
         true
     }
 }

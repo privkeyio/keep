@@ -402,7 +402,7 @@ impl SignerHandler {
         }
         let next = Zeroizing::new(hex::encode(keep_core::crypto::try_random_bytes::<16>()?));
         if let Some(cb) = &self.callbacks {
-            if !cb.persist_connect_secret(&next) {
+            if !cb.persist_connect_secret(&current, &next) {
                 return Err(KeepError::PermissionDenied(
                     "the connect secret could not be renewed".into(),
                 ));
@@ -740,21 +740,27 @@ impl SignerHandler {
         }
         let auto_kinds = self.connect_auto_approve_kinds.clone();
 
-        if self.auto_approve {
-            requested_perms = Permission::ALL;
-        }
-
         let listing = self
             .callbacks
             .as_ref()
             .map_or(ClientListing::Unrestricted, |cb| cb.client_listing());
         let mut pm = self.permissions.lock().await;
         let mut authorization = authorization;
-        let mut consumes = false;
-        if let Some((valid, readmits)) = secret_check {
-            // Liveness read under the lock, so a revoke that lands after the
-            // check above leaves this connect needing the secret.
-            let readmitted = !self.reusable_secret && (readmits || pm.is_live(&app_pubkey));
+        let mut consumed = false;
+        let mut renewed = None;
+        if let Some((valid, _)) = secret_check {
+            // Read again under the lock, so a revoke or an unlisting that
+            // lands after the check above leaves this connect needing the
+            // secret. An expired row with the current secret is admitted
+            // afresh, so the app gets a grant it can use.
+            let live = pm.is_live(&app_pubkey);
+            let expired = !live && pm.get_app(&app_pubkey).is_some();
+            let readmits = !self.reusable_secret
+                && self
+                    .callbacks
+                    .as_ref()
+                    .is_some_and(|cb| cb.readmits(&app_pubkey));
+            let readmitted = !self.reusable_secret && (live || (readmits && !(valid && expired)));
             if !valid && !readmitted {
                 drop(pm);
                 return Err(self.refuse_secret(app_pubkey).await);
@@ -762,7 +768,33 @@ impl SignerHandler {
             if readmitted {
                 authorization = ConnectAuthorization::Readmitted;
             }
-            consumes = valid && !readmitted && !self.reusable_secret;
+            // Used up under the permissions lock, so of two connects racing
+            // with the same secret only the first is admitted on it. Whether
+            // admission takes the app is settled first without changing the
+            // table, so a secret that cannot be replaced evicts nobody.
+            let fits = match &listing {
+                ClientListing::Unrestricted => pm.would_connect(&app_pubkey),
+                ClientListing::Listed(listed) => pm.would_admit_listed(&app_pubkey, listed),
+                ClientListing::Unavailable => false,
+            };
+            if valid && !readmitted && !self.reusable_secret && fits {
+                match self.consume_secret(secret.as_deref()) {
+                    Ok(fresh) => renewed = fresh,
+                    Err(e) => {
+                        drop(pm);
+                        self.audit.lock().await.log(
+                            AuditEntry::new(AuditAction::Connect, app_pubkey)
+                                .with_success(false)
+                                .with_reason(e.to_string()),
+                        );
+                        return Err(e);
+                    }
+                }
+                consumed = true;
+            }
+        }
+        if self.auto_approve && authorization != ConnectAuthorization::Readmitted {
+            requested_perms = Permission::ALL;
         }
         let (refusal, dropped) = match &listing {
             ClientListing::Unrestricted => (None, false),
@@ -781,6 +813,7 @@ impl SignerHandler {
         };
         if let Some(e) = refusal {
             drop(pm);
+            self.announce_renewed(renewed);
             if dropped {
                 self.persist_permissions().await;
             }
@@ -791,26 +824,7 @@ impl SignerHandler {
             );
             return Err(e);
         }
-        // Used up under the permissions lock, so of two connects racing with
-        // the same secret only the first is admitted on it.
-        let consumed = consumes && pm.would_connect(&app_pubkey);
-        let mut renewed = None;
         if consumed {
-            match self.consume_secret(secret.as_deref()) {
-                Ok(fresh) => renewed = fresh,
-                Err(e) => {
-                    drop(pm);
-                    if dropped {
-                        self.persist_permissions().await;
-                    }
-                    self.audit.lock().await.log(
-                        AuditEntry::new(AuditAction::Connect, app_pubkey)
-                            .with_success(false)
-                            .with_reason(e.to_string()),
-                    );
-                    return Err(e);
-                }
-            }
             // An expired grant left in the table would be kept as it is, so
             // the app that used the secret gets a fresh one instead.
             pm.revoke(&app_pubkey);
@@ -3610,7 +3624,7 @@ mod tests {
         fn persist_permissions(&self, grants: Vec<keep_core::relay::StoredBunkerPermission>) {
             self.snapshots.lock().unwrap().push(grants);
         }
-        fn persist_connect_secret(&self, _secret: &str) -> bool {
+        fn persist_connect_secret(&self, _used: &str, _fresh: &str) -> bool {
             true
         }
         fn readmits(&self, pubkey: &PublicKey) -> bool {
@@ -4067,5 +4081,131 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(handler.connect_secret().unwrap().as_str(), "secret");
+    }
+
+    // Readmission without the secret installs no more than the connect grant,
+    // even on a handler that grants every method to a headless connect.
+    #[tokio::test]
+    async fn a_readmitted_grant_stays_within_the_connect_grant() {
+        let client = Keys::generate().public_key();
+        let (handler, _) = prompting_handler(ClientListing::Listed(HashSet::from([client])));
+        let handler = handler
+            .with_expected_secret("secret".into())
+            .with_auto_approve(true)
+            .with_connect_grant(Permission::GET_PUBLIC_KEY);
+        assert_eq!(
+            connect(&handler, client, "used").await.unwrap(),
+            ConnectAuthorization::Readmitted
+        );
+        let pm = handler.permissions.lock().await;
+        assert!(pm.has_permission(&client, Permission::GET_PUBLIC_KEY));
+        assert!(!pm.has_permission(&client, Permission::SIGN_EVENT));
+    }
+
+    /// Readmits on the first ask only, as when the client is unlisted between
+    /// a connect's first check and its admission.
+    struct ReadmitsOnce(std::sync::atomic::AtomicBool);
+    impl crate::types::ServerCallbacks for ReadmitsOnce {
+        fn on_log(&self, _event: crate::types::LogEvent) {}
+        fn request_approval(&self, _request: ApprovalRequest) -> ApprovalResult {
+            ApprovalResult::rejected()
+        }
+        fn readmits(&self, _pubkey: &PublicKey) -> bool {
+            self.0.swap(false, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn readmission_is_asked_again_under_the_admission_lock() {
+        let handler = SignerHandler::new(
+            setup_keyring(),
+            Arc::new(Mutex::new(PermissionManager::new())),
+            Arc::new(Mutex::new(AuditLog::new(100))),
+            Some(Arc::new(ReadmitsOnce(std::sync::atomic::AtomicBool::new(
+                true,
+            )))),
+        )
+        .with_expected_secret("secret".into());
+        let app = Keys::generate().public_key();
+        assert!(matches!(
+            connect(&handler, app, "used").await,
+            Err(KeepError::PermissionDenied(msg)) if msg == "invalid secret"
+        ));
+        assert!(handler.permissions.lock().await.get_app(&app).is_none());
+    }
+
+    // A readmitted client whose row expired, presenting the current secret,
+    // is admitted afresh on it and gets a grant it can use.
+    #[tokio::test]
+    async fn a_listed_client_with_an_expired_grant_is_admitted_afresh_on_the_secret() {
+        let client = Keys::generate().public_key();
+        let (handler, _) = single_use_handler(ClientListing::Listed(HashSet::from([client])));
+        {
+            let mut pm = handler.permissions.lock().await;
+            pm.connect(client, "App".into());
+            pm.set_duration(&client, PermissionDuration::Seconds(0));
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(
+            connect(&handler, client, "secret").await.unwrap(),
+            ConnectAuthorization::SecretMatched
+        );
+        assert_ne!(handler.connect_secret().unwrap().as_str(), "secret");
+        handler.handle_get_public_key(client).await.unwrap();
+    }
+
+    /// Lists only `listed`, records every persisted grant snapshot, and keeps
+    /// no record of a new connect secret.
+    struct ListsOneKeepsNoSecret {
+        listed: PublicKey,
+        persisted: std::sync::atomic::AtomicUsize,
+    }
+    impl crate::types::ServerCallbacks for ListsOneKeepsNoSecret {
+        fn on_log(&self, _event: crate::types::LogEvent) {}
+        fn request_approval(&self, _request: ApprovalRequest) -> ApprovalResult {
+            ApprovalResult::rejected()
+        }
+        fn client_listing(&self) -> ClientListing {
+            ClientListing::Listed(HashSet::from([self.listed]))
+        }
+        fn persist_permissions(&self, _grants: Vec<keep_core::relay::StoredBunkerPermission>) {
+            self.persisted
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    // A listed newcomer refused because its new secret cannot be kept evicts
+    // nobody from a full table, and nothing is persisted.
+    #[tokio::test]
+    async fn a_refused_secret_write_evicts_nobody() {
+        let newcomer = Keys::generate().public_key();
+        let cb = Arc::new(ListsOneKeepsNoSecret {
+            listed: newcomer,
+            persisted: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let handler = SignerHandler::new(
+            setup_keyring(),
+            Arc::new(Mutex::new(PermissionManager::new())),
+            Arc::new(Mutex::new(AuditLog::new(100))),
+            Some(cb.clone()),
+        )
+        .with_expected_secret("secret".into());
+        let existing: Vec<PublicKey> = (0..PermissionManager::MAX_CONNECTED_APPS)
+            .map(|_| Keys::generate().public_key())
+            .collect();
+        {
+            let mut pm = handler.permissions.lock().await;
+            for app in &existing {
+                assert!(pm.connect(*app, "App".into()));
+            }
+        }
+        assert!(matches!(
+            connect(&handler, newcomer, "secret").await,
+            Err(KeepError::PermissionDenied(_))
+        ));
+        let pm = handler.permissions.lock().await;
+        assert!(existing.iter().all(|app| pm.get_app(app).is_some()));
+        assert!(pm.get_app(&newcomer).is_none());
+        assert_eq!(cb.persisted.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

@@ -177,12 +177,14 @@ pub trait ServerCallbacks: Send + Sync + 'static {
     /// grants survive a service restart.
     fn persist_permissions(&self, _grants: Vec<keep_core::relay::StoredBunkerPermission>) {}
     /// Called when the first app admitted on the connect secret has used it
-    /// up, with the fresh secret that replaces it, before that app is
-    /// admitted. Returning `false` refuses the connect and keeps the old
-    /// secret. Default `false`, so an embedder that keeps no record refuses
+    /// up, with that `used` secret and the `fresh` one that replaces it,
+    /// before that app is admitted. A record shared by more than one engine
+    /// is written only while it still holds `used`, so two engines cannot
+    /// each spend the same secret. Returning `false` refuses the connect and
+    /// keeps the old secret. Default `false`, so an embedder that keeps no record refuses
     /// rather than serving a used secret again after a restart. One that
     /// serves a fresh secret on every start can accept it in memory.
-    fn persist_connect_secret(&self, _secret: &str) -> bool {
+    fn persist_connect_secret(&self, _used: &str, _fresh: &str) -> bool {
         false
     }
     /// Whether `pubkey`, which the consumer recorded as admitted before,
