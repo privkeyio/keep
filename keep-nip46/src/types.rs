@@ -187,7 +187,9 @@ pub trait ServerCallbacks: Send + Sync + 'static {
     }
     /// Whether `pubkey`, which the consumer recorded as admitted before,
     /// connects again without the connect secret even when this engine holds
-    /// no grant for it, as after a restart. Default: none is.
+    /// no grant for it, as after a restart. Default: none is. The answer is
+    /// not checked again under the admission lock, so an embedder stops or
+    /// replaces the engine before it unlists a client.
     fn readmits(&self, _pubkey: &PublicKey) -> bool {
         false
     }

@@ -390,10 +390,11 @@ impl SignerHandler {
 
     /// Uses up the connect secret `provided`, putting a fresh one, persisted
     /// first, in its place. Refused when `provided` is no longer the secret,
-    /// because a connect that raced this one used it up first.
-    fn consume_secret(&self, provided: Option<&str>) -> Result<()> {
+    /// because a connect that raced this one used it up first. Returns the
+    /// fresh secret, for `announce_renewed` once the locks are let go.
+    fn consume_secret(&self, provided: Option<&str>) -> Result<Option<Zeroizing<String>>> {
         let Some(slot) = &self.expected_secret else {
-            return Ok(());
+            return Ok(None);
         };
         let mut current = slot.lock().unwrap_or_else(|e| e.into_inner());
         if !Self::secret_matches(&current, provided) {
@@ -407,11 +408,16 @@ impl SignerHandler {
                 ));
             }
         }
-        *current = next;
-        if let Some(renewed) = &self.secret_renewed {
-            renewed(&current);
+        *current = next.clone();
+        Ok(Some(next))
+    }
+
+    /// Tells the renewal hook the fresh secret. Called with no lock held, so
+    /// a hook may read `connect_secret`.
+    fn announce_renewed(&self, renewed: Option<Zeroizing<String>>) {
+        if let (Some(hook), Some(secret)) = (&self.secret_renewed, renewed) {
+            hook(&secret);
         }
-        Ok(())
     }
 
     async fn refuse_secret(&self, app_pubkey: PublicKey) -> KeepError {
@@ -788,18 +794,22 @@ impl SignerHandler {
         // Used up under the permissions lock, so of two connects racing with
         // the same secret only the first is admitted on it.
         let consumed = consumes && pm.would_connect(&app_pubkey);
+        let mut renewed = None;
         if consumed {
-            if let Err(e) = self.consume_secret(secret.as_deref()) {
-                drop(pm);
-                if dropped {
-                    self.persist_permissions().await;
+            match self.consume_secret(secret.as_deref()) {
+                Ok(fresh) => renewed = fresh,
+                Err(e) => {
+                    drop(pm);
+                    if dropped {
+                        self.persist_permissions().await;
+                    }
+                    self.audit.lock().await.log(
+                        AuditEntry::new(AuditAction::Connect, app_pubkey)
+                            .with_success(false)
+                            .with_reason(e.to_string()),
+                    );
+                    return Err(e);
                 }
-                self.audit.lock().await.log(
-                    AuditEntry::new(AuditAction::Connect, app_pubkey)
-                        .with_success(false)
-                        .with_reason(e.to_string()),
-                );
-                return Err(e);
             }
             // An expired grant left in the table would be kept as it is, so
             // the app that used the secret gets a fresh one instead.
@@ -807,6 +817,7 @@ impl SignerHandler {
         }
         if !pm.connect_with_permissions(app_pubkey, name.clone(), requested_perms, auto_kinds) {
             drop(pm);
+            self.announce_renewed(renewed);
             self.audit.lock().await.log(
                 AuditEntry::new(AuditAction::Connect, app_pubkey)
                     .with_success(false)
@@ -817,6 +828,7 @@ impl SignerHandler {
             ));
         }
         drop(pm);
+        self.announce_renewed(renewed);
         if dropped {
             self.persist_permissions().await;
         }

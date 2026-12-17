@@ -2875,9 +2875,6 @@ pub(crate) fn decode_transport_secret(hex_str: &str) -> Option<Zeroizing<[u8; 32
     Some(bytes)
 }
 
-/// The clients `authorized_clients` lists. Entries are parsed rather than
-/// compared as text, so one an older install stored in another case still
-/// matches, and one that does not parse names no client.
 /// The listed clients a connect readmits without the connect secret: those
 /// `authorized_clients` lists, less any whose revoke or `nostrconnect://`
 /// rollback is still pending, whose grants a start does not serve either.
@@ -2905,6 +2902,9 @@ fn readmittable_clients(
     })
 }
 
+/// The clients `authorized_clients` lists. Entries are parsed rather than
+/// compared as text, so one an older install stored in another case still
+/// matches, and one that does not parse names no client.
 fn listed_clients(mobile: &KeepMobile, group: &str) -> Result<HashSet<PublicKey>, KeepMobileError> {
     with_bunker_config(mobile, group, |stored| {
         Ok(stored
