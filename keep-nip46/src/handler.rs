@@ -24,7 +24,8 @@ use crate::permissions::{
 use crate::rate_limit::{RateLimitConfig, RateLimiter};
 use crate::types::{
     ApprovalRequest, ApprovalResult, ClientListing, ConnectAuthorization, HttpAuthDetails,
-    RememberDuration, ServerCallbacks, NIP98_HTTP_AUTH, NIP98_MAX_REMEMBER_SECS,
+    LogEvent, RememberDuration, ServerCallbacks, GRANT_NOT_SAVED, NIP98_HTTP_AUTH,
+    NIP98_MAX_REMEMBER_SECS,
 };
 
 /// Max displayed length of a NIP-98 `u`/`method` value. A kilobyte-scale tag
@@ -772,9 +773,12 @@ impl SignerHandler {
                             .with_success(false)
                             .with_reason("not admitted"),
                     );
-                    return Err(KeepError::CapacityExceeded(
-                        "too many connected apps".into(),
-                    ));
+                    return Err(match listing {
+                        ClientListing::Unavailable => KeepError::PermissionDenied(
+                            "the connected app list cannot be read".into(),
+                        ),
+                        _ => KeepError::CapacityExceeded("too many connected apps".into()),
+                    });
                 }
                 match self.consume_secret(secret.as_deref()) {
                     Ok(fresh) => renewed = fresh,
@@ -847,8 +851,12 @@ impl SignerHandler {
         }
         drop(pm);
         self.announce_renewed(renewed);
-        if dropped || consumed {
-            self.persist_permissions().await;
+        // The secret is spent, so a grant that cannot be saved does not fail
+        // the connect. It is reported instead, since a restart will not
+        // restore it.
+        let saved = !(dropped || consumed) || self.persist_permissions().await;
+        if consumed && !saved {
+            self.report_grant_not_saved(app_pubkey).await;
         }
 
         let mut audit = self.audit.lock().await;
@@ -1462,9 +1470,9 @@ impl SignerHandler {
     /// Called after every grant write or revoke so the durable store always
     /// mirrors the in-memory engine state, keeping the engine the single source
     /// of truth for NIP-46 remember-grants.
-    async fn persist_permissions(&self) {
+    async fn persist_permissions(&self) -> bool {
         let Some(ref callbacks) = self.callbacks else {
-            return;
+            return true;
         };
         // Hold the permissions lock across both the snapshot and the durable
         // write so concurrent grant/revoke persists commit in the same order
@@ -1473,7 +1481,24 @@ impl SignerHandler {
         // durably resurrect a revoked client on the next restart.
         let pm = self.permissions.lock().await;
         let snapshot = pm.stored_snapshot();
-        callbacks.persist_permissions(snapshot);
+        callbacks.persist_permissions(snapshot)
+    }
+
+    async fn report_grant_not_saved(&self, app_pubkey: PublicKey) {
+        const REASON: &str = "the grant could not be saved, so a restart will not restore it";
+        self.audit.lock().await.log(
+            AuditEntry::new(AuditAction::Connect, app_pubkey)
+                .with_success(false)
+                .with_reason(REASON),
+        );
+        if let Some(cb) = &self.callbacks {
+            cb.on_log(LogEvent {
+                app: app_pubkey.to_hex()[..8].to_string(),
+                action: GRANT_NOT_SAVED.into(),
+                success: false,
+                detail: Some(REASON.into()),
+            });
+        }
     }
 
     pub async fn revoke_session_apps(&self) {
@@ -3553,8 +3578,12 @@ mod tests {
             }
         }
         fn on_connect(&self, _pubkey: &str, _name: &str, _authorization: ConnectAuthorization) {}
-        fn persist_permissions(&self, grants: Vec<keep_core::relay::StoredBunkerPermission>) {
+        fn persist_permissions(
+            &self,
+            grants: Vec<keep_core::relay::StoredBunkerPermission>,
+        ) -> bool {
             self.snapshots.lock().unwrap().push(grants);
+            true
         }
     }
 
@@ -3625,8 +3654,12 @@ mod tests {
         fn client_listing(&self) -> ClientListing {
             self.listing.lock().unwrap().clone()
         }
-        fn persist_permissions(&self, grants: Vec<keep_core::relay::StoredBunkerPermission>) {
+        fn persist_permissions(
+            &self,
+            grants: Vec<keep_core::relay::StoredBunkerPermission>,
+        ) -> bool {
             self.snapshots.lock().unwrap().push(grants);
+            true
         }
         fn persist_connect_secret(&self, _used: &str, _fresh: &str) -> bool {
             true
@@ -3876,6 +3909,68 @@ mod tests {
             Err(KeepError::PermissionDenied(_))
         ));
         assert!(handler.permissions.lock().await.get_app(&app).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_connect_on_the_single_use_secret_is_refused_when_the_list_cannot_be_read() {
+        let (handler, _) = single_use_handler(ClientListing::Unavailable);
+        let app = Keys::generate().public_key();
+        assert!(matches!(
+            connect(&handler, app, "secret").await,
+            Err(KeepError::PermissionDenied(msg)) if msg == "the connected app list cannot be read"
+        ));
+        assert_eq!(handler.connect_secret().unwrap().as_str(), "secret");
+        assert!(handler.permissions.lock().await.get_app(&app).is_none());
+    }
+
+    /// Keeps a new connect secret but saves no grant, and records the
+    /// actions logged.
+    struct SavesNoGrant(std::sync::Mutex<Vec<(String, String)>>);
+    impl crate::types::ServerCallbacks for SavesNoGrant {
+        fn on_log(&self, event: crate::types::LogEvent) {
+            self.0.lock().unwrap().push((event.app, event.action));
+        }
+        fn request_approval(&self, _request: ApprovalRequest) -> ApprovalResult {
+            ApprovalResult::rejected()
+        }
+        fn persist_permissions(
+            &self,
+            _grants: Vec<keep_core::relay::StoredBunkerPermission>,
+        ) -> bool {
+            false
+        }
+        fn persist_connect_secret(&self, _used: &str, _fresh: &str) -> bool {
+            true
+        }
+    }
+
+    // A connect on the secret whose grant cannot be saved still connects,
+    // since the secret is spent, and is reported as a grant a restart will
+    // not restore.
+    #[tokio::test]
+    async fn a_grant_paired_on_the_secret_that_cannot_be_saved_is_reported() {
+        let cb = Arc::new(SavesNoGrant(std::sync::Mutex::new(Vec::new())));
+        let handler = SignerHandler::new(
+            setup_keyring(),
+            Arc::new(Mutex::new(PermissionManager::new())),
+            Arc::new(Mutex::new(AuditLog::new(100))),
+            Some(cb.clone()),
+        )
+        .with_expected_secret("secret".into());
+        let app = Keys::generate().public_key();
+        assert_eq!(
+            connect(&handler, app, "secret").await.unwrap(),
+            ConnectAuthorization::SecretMatched
+        );
+        assert!(handler.permissions.lock().await.is_live(&app));
+        assert_eq!(
+            *cb.0.lock().unwrap(),
+            vec![(app.to_hex()[..8].to_string(), GRANT_NOT_SAVED.to_string())]
+        );
+        assert!(handler.audit.lock().await.recent(3).any(|e| e
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("could not be saved"))));
     }
 
     fn single_use_handler(listing: ClientListing) -> (SignerHandler, Arc<ListingCallbacks>) {
@@ -4246,9 +4341,13 @@ mod tests {
         fn client_listing(&self) -> ClientListing {
             ClientListing::Listed(HashSet::from([self.listed]))
         }
-        fn persist_permissions(&self, _grants: Vec<keep_core::relay::StoredBunkerPermission>) {
+        fn persist_permissions(
+            &self,
+            _grants: Vec<keep_core::relay::StoredBunkerPermission>,
+        ) -> bool {
             self.persisted
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
         }
     }
 

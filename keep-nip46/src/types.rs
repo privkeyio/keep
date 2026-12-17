@@ -15,6 +15,11 @@ pub const NIP98_HTTP_AUTH: Kind = Kind::Custom(27235);
 /// clamp and the authoritative `grant_kind_for` write-path cap.
 pub const NIP98_MAX_REMEMBER_SECS: u64 = 600;
 
+/// The `on_log` action for a connect paired on the connect secret whose
+/// grant could not be saved: the app is connected, but a restart will not
+/// restore it, so it must pair again then.
+pub const GRANT_NOT_SAVED: &str = "grant_not_saved";
+
 #[derive(Debug, Clone)]
 pub struct LogEvent {
     pub app: String,
@@ -175,7 +180,13 @@ pub trait ServerCallbacks: Send + Sync + 'static {
     /// and the CLI manage persistence out-of-band; the mobile bunker overrides
     /// this to write the snapshot to its relay-config storage so remembered
     /// grants survive a service restart.
-    fn persist_permissions(&self, _grants: Vec<keep_core::relay::StoredBunkerPermission>) {}
+    ///
+    /// Returns whether the grants were saved, or need no saving. A connect
+    /// paired on the connect secret whose grant was not saved is reported
+    /// through `on_log` with the action [`GRANT_NOT_SAVED`].
+    fn persist_permissions(&self, _grants: Vec<keep_core::relay::StoredBunkerPermission>) -> bool {
+        true
+    }
     /// Called when the first app admitted on the connect secret has used it
     /// up, with that `used` secret and the `fresh` one that replaces it,
     /// before that app is admitted. A record shared by more than one engine

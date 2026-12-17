@@ -453,8 +453,9 @@ pub enum ConnectAuthorization {
     SecretMatched,
     UserApproved,
     AutoApproved,
-    /// A client admitted before connected again without the connect secret
-    /// it used up. Nothing new was consented to: do not persist or list on it.
+    /// A client still holding a live grant connected again without the
+    /// connect secret it used up, and keeps that grant. Nothing new was
+    /// consented to: do not persist or list on it.
     Readmitted,
 }
 
@@ -700,7 +701,7 @@ impl ServerCallbacks for CallbackBridge {
         }
     }
 
-    fn persist_permissions(&self, grants: Vec<keep_core::relay::StoredBunkerPermission>) {
+    fn persist_permissions(&self, grants: Vec<keep_core::relay::StoredBunkerPermission>) -> bool {
         let serving = || {
             self.serving.load(Ordering::Acquire)
                 && *self.mobile.live_generation.borrow() == self.generation
@@ -710,9 +711,12 @@ impl ServerCallbacks for CallbackBridge {
                 .persist_bunker_permissions(&self.group, grants, &self.grant_scope, serving)
         {
             tracing::warn!("failed to persist bunker permissions: {e}");
-        } else if let Err(e) = clear_pending_revokes(&self.mobile, &self.group, serving) {
+            return false;
+        }
+        if let Err(e) = clear_pending_revokes(&self.mobile, &self.group, serving) {
             tracing::warn!("failed to clear finished revokes: {e}");
         }
+        true
     }
 
     /// Stores the secret replacing the one an app used up, under the config
@@ -12888,6 +12892,36 @@ mod tests {
             grant_scope: String::new(),
             serving: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    // A connect on the secret whose grant cannot be stored still connects,
+    // and the platform is told through `on_log` that a restart will not
+    // restore it.
+    #[test]
+    fn a_grant_that_cannot_be_stored_is_reported_to_the_platform() {
+        let (mem, _storage, mobile) = mem_mobile();
+        let (_, secret) = load_or_create_bunker_keys(&mobile, &group()).unwrap();
+        let logs = Arc::new(RecordsLogs(Mutex::new(Vec::new())));
+        let bridge = CallbackBridge {
+            callbacks: Arc::clone(&logs) as Arc<dyn BunkerCallbacks>,
+            ..bridge(&mobile)
+        };
+        let engine = test_engine(Some(Arc::new(bridge) as Arc<dyn ServerCallbacks>))
+            .with_expected_secret(secret.to_string());
+        *mem.fail_writes_to.lock().unwrap() = Some(crate::relay_config_key(Some(&group())));
+        let client = nostr_sdk::Keys::generate().public_key();
+        assert_eq!(
+            mobile
+                .runtime
+                .block_on(engine.handle_connect(client, None, Some(secret.to_string()), None))
+                .unwrap(),
+            keep_nip46::types::ConnectAuthorization::SecretMatched
+        );
+        let logs = logs.0.lock().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].action, keep_nip46::types::GRANT_NOT_SAVED);
+        assert_eq!(logs[0].app, client.to_hex()[..8]);
+        assert!(!logs[0].success);
     }
 
     // Two engines serving one account hold the same secret. Once one has
