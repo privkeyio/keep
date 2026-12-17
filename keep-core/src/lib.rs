@@ -1673,6 +1673,13 @@ impl Keep {
     }
 
     /// Split an existing key into FROST shares.
+    ///
+    /// `wallet_chaincode` applies to a new group. When the vault already holds
+    /// shares of the key's group, the new shares keep the chaincode stored
+    /// with them, so a re-split never moves the group's wallet; asking for
+    /// [`frost::WalletChaincode::Legacy`] for a group stored with its own
+    /// chaincode is refused, as are stored shares that disagree. The shares
+    /// are written in one atomic batch.
     pub fn frost_split(
         &mut self,
         key_name: &str,
@@ -1693,15 +1700,32 @@ impl Keep {
 
         let config = ThresholdConfig::new(threshold, total_shares)?;
         let dealer = TrustedDealer::new(config).with_wallet_chaincode(wallet_chaincode);
-        let (shares, _) = dealer.split_existing(&secret, key_name)?;
-
-        let data_key = self.get_data_key()?;
-        for share in &shares {
-            let stored = StoredShare::encrypt(share, &data_key)?;
-            self.storage.store_share(&stored)?;
-        }
+        let (mut shares, _) = dealer.split_existing(&secret, key_name)?;
 
         let group_pubkey = *shares[0].group_pubkey();
+        if let Some(stored) = self.stored_wallet_chaincode(&group_pubkey)? {
+            let legacy = frost_bip32::legacy_chaincode(&group_pubkey);
+            if wallet_chaincode == frost::WalletChaincode::Legacy
+                && stored.is_some_and(|c| c != legacy)
+            {
+                return Err(KeepError::InvalidInput(
+                    "this key's group is stored with its own wallet chaincode, so it cannot be \
+                     split onto the legacy chaincode"
+                        .into(),
+                ));
+            }
+            for share in &mut shares {
+                share.metadata.wallet_chaincode = stored;
+            }
+        }
+
+        let data_key = self.get_data_key()?;
+        let encrypted: Vec<StoredShare> = shares
+            .iter()
+            .map(|share| StoredShare::encrypt(share, &data_key))
+            .collect::<Result<_>>()?;
+        self.storage.store_shares_atomic(&encrypted)?;
+
         let participants: Vec<u16> = (1..=total_shares).collect();
         self.audit_event(AuditEventType::FrostSplit, |e| {
             e.with_group(&group_pubkey)
@@ -4301,6 +4325,106 @@ mod tests {
         let message = b"sign with split key";
         let signature = keep.frost_sign(&frost_pubkey, message).unwrap();
         assert_eq!(signature.len(), 64);
+    }
+
+    type StoredGroupShare = (u16, Option<[u8; 32]>, Vec<u8>);
+
+    fn stored_group_shares(keep: &Keep, group: &[u8; 32]) -> Vec<StoredGroupShare> {
+        let data_key = keep.get_data_key().unwrap();
+        let mut shares: Vec<StoredGroupShare> = keep
+            .frost_list_shares()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.metadata.group_pubkey == *group)
+            .map(|s| {
+                let share = s.decrypt(&data_key).unwrap();
+                (
+                    s.metadata.identifier,
+                    s.metadata.wallet_chaincode,
+                    share.key_package_bytes().to_vec(),
+                )
+            })
+            .collect();
+        shares.sort();
+        shares
+    }
+
+    fn split_key(keep: &mut Keep, name: &str, chaincode: frost::WalletChaincode) -> [u8; 32] {
+        keep.generate_key(name).unwrap();
+        *keep.frost_split(name, 2, 3, chaincode).unwrap()[0].group_pubkey()
+    }
+
+    #[test]
+    fn a_re_split_keeps_the_groups_own_wallet_chaincode() {
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        let group = split_key(&mut keep, "random", frost::WalletChaincode::Random);
+        let own = keep.frost_wallet_chaincode(&group).unwrap().unwrap();
+
+        let again = keep
+            .frost_split("random", 2, 3, frost::WalletChaincode::Random)
+            .unwrap();
+        assert!(again
+            .iter()
+            .all(|s| s.metadata.wallet_chaincode == Some(own)));
+        assert!(stored_group_shares(&keep, &group)
+            .iter()
+            .all(|(_, chaincode, _)| *chaincode == Some(own)));
+        assert_eq!(keep.frost_wallet_chaincode(&group).unwrap(), Some(own));
+    }
+
+    #[test]
+    fn a_re_split_of_a_legacy_group_stays_legacy() {
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        let group = split_key(&mut keep, "legacy", frost::WalletChaincode::Legacy);
+
+        let again = keep
+            .frost_split("legacy", 2, 3, frost::WalletChaincode::Random)
+            .unwrap();
+        assert!(again.iter().all(|s| s.metadata.wallet_chaincode.is_none()));
+        assert_eq!(keep.frost_wallet_chaincode(&group).unwrap(), None);
+    }
+
+    #[test]
+    fn a_re_split_onto_the_legacy_chaincode_of_a_group_with_its_own_is_refused() {
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        let group = split_key(&mut keep, "random", frost::WalletChaincode::Random);
+        let before = stored_group_shares(&keep, &group);
+
+        let Err(e) = keep.frost_split("random", 2, 3, frost::WalletChaincode::Legacy) else {
+            panic!("a re-split onto the legacy chaincode must be refused")
+        };
+        assert!(e.to_string().contains("own wallet chaincode"), "{e}");
+        assert_eq!(stored_group_shares(&keep, &group), before);
+    }
+
+    #[test]
+    fn a_re_split_over_shares_that_disagree_on_the_chaincode_is_refused() {
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        let group = split_key(&mut keep, "mixed", frost::WalletChaincode::Legacy);
+        let data_key = keep.get_data_key().unwrap();
+        let mut odd = keep
+            .frost_list_shares()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.metadata.group_pubkey == group)
+            .unwrap()
+            .decrypt(&data_key)
+            .unwrap();
+        odd.metadata.wallet_chaincode = Some([9; 32]);
+        keep.storage
+            .store_share(&StoredShare::encrypt(&odd, &data_key).unwrap())
+            .unwrap();
+        let before = stored_group_shares(&keep, &group);
+
+        let Err(e) = keep.frost_split("mixed", 2, 3, frost::WalletChaincode::Random) else {
+            panic!("a re-split over disagreeing shares must be refused")
+        };
+        assert!(e.to_string().contains("disagree"), "{e}");
+        assert_eq!(stored_group_shares(&keep, &group), before);
     }
 
     #[cfg(feature = "ed25519")]

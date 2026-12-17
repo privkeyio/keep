@@ -112,8 +112,9 @@ fn group_fingerprint(group: &[u8; 32]) -> Result<Fingerprint> {
 }
 
 /// The chaincode of `descriptor` when it is a BIP-86 wallet of `group`: a ranged
-/// key-only `tr(<group xpub>/0/*)` under an origin a signer maps back to the
-/// group, whose first address is the group's under the xpub's chaincode.
+/// key-only `tr(<group xpub>/0/*)` or `tr(<group xpub>/<0;1>/*)` under an
+/// origin a signer maps back to the group, whose first address on each chain
+/// is the group's under the xpub's chaincode.
 /// `None` for any other descriptor.
 pub fn bip86_wallet_chaincode(
     group: &[u8; 32],
@@ -132,13 +133,22 @@ pub fn bip86_wallet_chaincode(
         return None;
     }
     let chaincode = descriptor_chaincode(group, body).ok()??;
-    let key = taproot::internal_key(group, &chaincode, &[0, 0]).ok()?;
-    let first = TaprootTweak::default().script_pubkey(&key).ok()?;
-    (descriptor_address_at_index(body, network, 0)
-        .ok()?
-        .script_pubkey()
-        == first)
-        .then_some(chaincode)
+    // A multipath `<0;1>` descriptor names the receive then the change chain,
+    // so each of its single-path descriptors must start on its own chain.
+    let chains: &[u32] = if parsed.is_multipath() { &[0, 1] } else { &[0] };
+    let singles = parsed.into_single_descriptors().ok()?;
+    if singles.len() != chains.len() {
+        return None;
+    }
+    for (single, chain) in singles.iter().zip(chains) {
+        let key = taproot::internal_key(group, &chaincode, &[*chain, 0]).ok()?;
+        let first = TaprootTweak::default().script_pubkey(&key).ok()?;
+        let address = single.at_derivation_index(0).ok()?.address(network).ok()?;
+        if address.script_pubkey() != first {
+            return None;
+        }
+    }
+    Some(chaincode)
 }
 
 /// The chaincodes of `group`'s wallet chains over its stored descriptor
@@ -1654,7 +1664,20 @@ mod tests {
             format!("tr([{fingerprint}/84'/1'/0']{xpub}/0/*)"),
             format!("tr([{fingerprint}/86h/1h/0h]{xpub}/0/*)"),
             format!("tr([{fingerprint}/86'/1']{xpub}/0/*)"),
+            format!("tr({xpub}/<0;1>/*)"),
+            format!("tr([{fingerprint}/86'/1'/0']{xpub}/<0;1>/*)"),
+            format!("tr([deadbeef/86'/1'/0']{xpub}/<0;1>/*)"),
+            format!("tr({xpub}/<1;0>/*)"),
+            format!("tr({xpub}/<0;2>/*)"),
+            format!("tr({xpub}/<0;1;2>/*)"),
+            format!("tr({xpub}/<0;1>/0)"),
         ];
+        let multipath = format!("tr([{fingerprint}/86'/1'/0']{xpub}/<0;1>/*)");
+        assert!(is_legacy_bip86_wallet(&group, &multipath, "regtest"));
+        assert_eq!(
+            bip86_wallet_chaincode(&group, &multipath, NET),
+            Some(legacy)
+        );
         for network in [NET, Network::Bitcoin] {
             let desc = DescriptorExport::from_frost_wallet(&group, &legacy, None, network).unwrap();
             cases.push(desc.external_descriptor().to_string());

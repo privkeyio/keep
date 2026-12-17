@@ -546,6 +546,7 @@ pub fn cmd_wallet_descriptor(
     group_hex: &str,
     network: &str,
     allow_address_reuse: bool,
+    legacy_chaincode: bool,
 ) -> Result<()> {
     let group_pubkey = parse_group_hex(group_hex)?;
     let net = crate::commands::bitcoin::parse_network(network)?;
@@ -557,9 +558,27 @@ pub fn cmd_wallet_descriptor(
     keep.unlock(password.expose_secret())?;
     spinner.finish();
 
-    let chaincode = keep
-        .frost_wallet_chaincode(&group_pubkey)?
-        .unwrap_or_else(|| keep_core::frost_bip32::legacy_chaincode(&group_pubkey));
+    let legacy = keep_core::frost_bip32::legacy_chaincode(&group_pubkey);
+    let chaincode = match keep.frost_wallet_chaincode(&group_pubkey) {
+        Ok(Some(own)) if legacy_chaincode && own != legacy => {
+            return Err(KeepError::InvalidInput(
+                "--legacy-chaincode was passed, but this group's stored shares carry their own \
+                 wallet chaincode"
+                    .into(),
+            ))
+        }
+        Ok(own) => own.unwrap_or(legacy),
+        Err(KeepError::KeyNotFound(_)) if legacy_chaincode => legacy,
+        Err(KeepError::KeyNotFound(_)) => {
+            return Err(KeepError::KeyNotFound(
+                "No share of this group is stored, so its wallet chaincode is unknown. For a \
+                 group created with --legacy-chaincode, pass --legacy-chaincode to derive its \
+                 wallet from the group's public key."
+                    .into(),
+            ))
+        }
+        Err(e) => return Err(e),
+    };
     let export =
         keep_bitcoin::DescriptorExport::from_frost_wallet(&group_pubkey, &chaincode, None, net)
             .map_err(|e| KeepError::Runtime(e.to_string()))?;

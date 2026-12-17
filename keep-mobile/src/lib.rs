@@ -3602,9 +3602,12 @@ impl KeepMobile {
         // The running node resolves the same snapshot, without a read of its
         // own or a change to the chains it last read. The Arc is cloned out
         // so the node lock is not held while it resolves.
-        let share_chain_id_hex = self
-            .runtime
-            .block_on(async { self.node.read().await.clone() })
+        let share_chain_id_hex = chains
+            .as_ref()
+            .and_then(|_| {
+                self.runtime
+                    .block_on(async { self.node.read().await.clone() })
+            })
             .filter(|node| node.group_pubkey() == &group)
             .and_then(|node| node.wallet_chain_ids_for(&versions).ok())
             .and_then(|ids| ids.share_chain_id)
@@ -10253,6 +10256,25 @@ mod import_teardown_tests {
         assert!(listed.chains_unavailable);
         assert_eq!(listed.legacy_chain_id_hex, None);
         assert_eq!(listed.share_chain_id_hex, None);
+
+        let group = run_node_with_chaincode(&mobile, |_| Some([9u8; 32]));
+        assert_eq!(
+            listed_as_the_node_resolves(&mobile, &group).share_chain_id_hex,
+            chain_hex(&[9u8; 32])
+        );
+        storage
+            .store_share_by_key(
+                hex::encode(group),
+                b"not a share".to_vec(),
+                persistence::storage_metadata("garbage"),
+            )
+            .unwrap();
+        let unreadable = mobile
+            .wallet_descriptor_versions(hex::encode(group))
+            .unwrap();
+        assert!(unreadable.chains_unavailable);
+        assert_eq!(unreadable.legacy_chain_id_hex, None);
+        assert_eq!(unreadable.share_chain_id_hex, None);
     }
 
     // The listing resolves the share chain over the versions it read itself,

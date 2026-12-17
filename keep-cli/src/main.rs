@@ -854,12 +854,14 @@ fn dispatch_wallet(
             group,
             network,
             allow_address_reuse,
+            legacy_chaincode,
         } => commands::wallet::cmd_wallet_descriptor(
             out,
             path,
             &group,
             &network,
             allow_address_reuse,
+            legacy_chaincode,
         ),
         WalletCommands::Delete { group } => commands::wallet::cmd_wallet_delete(out, path, &group),
         WalletCommands::AnnounceKeys {

@@ -819,6 +819,11 @@ pub(crate) enum WalletCommands {
             help = "Allow a descriptor whose external (receive) and internal (change) outputs are the same address. keep's FROST descriptors derive distinct receive (/0/*) and change (/1/*) addresses, so they do not need this."
         )]
         allow_address_reuse: bool,
+        #[arg(
+            long,
+            help = "Derive the wallet of a group created with --legacy-chaincode from its public key, for a vault that holds none of the group's shares. Refused for a group whose stored shares carry their own chaincode."
+        )]
+        legacy_chaincode: bool,
     },
     /// Delete a stored wallet descriptor
     Delete {

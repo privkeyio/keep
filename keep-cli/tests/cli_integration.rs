@@ -2871,6 +2871,75 @@ fn test_frost_generate_legacy_chaincode() {
     assert_failure(&out);
 }
 
+/// `wallet descriptor` derives a legacy group's wallet from its public key
+/// alone only when `--legacy-chaincode` asks for it, names that flag when no
+/// share is stored, and refuses it for a group with its own chaincode.
+#[test]
+fn test_wallet_descriptor_legacy_chaincode_without_a_share() {
+    let bin = require_binary!();
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("with-shares");
+    assert_success(&KeepCmd::new(&bin).path(&vault).args(["init"]).run());
+    let generate = |extra: &[&str]| {
+        let out = KeepCmd::new(&bin)
+            .path(&vault)
+            .args(["frost", "generate", "--name", "g"])
+            .args(extra)
+            .run();
+        assert_success(&out);
+        npub_in(&out)
+    };
+    let random = generate(&[]);
+    let legacy = generate(&["--legacy-chaincode"]);
+    let descriptor = |vault: &std::path::Path, npub: &str, extra: &[&str]| {
+        KeepCmd::new(&bin)
+            .path(vault)
+            .args([
+                "wallet",
+                "descriptor",
+                "--group",
+                npub,
+                "--network",
+                "regtest",
+            ])
+            .args(extra)
+            .run()
+    };
+    let stored_chaincode = |vault: &std::path::Path, npub: &str| {
+        let group = keep_core::keys::npub_to_bytes(npub).unwrap();
+        let mut keep = keep_core::Keep::open(vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        let stored = keep.get_wallet_descriptor(&group).unwrap();
+        keep.lock();
+        stored.map(|d| {
+            keep_bitcoin::frost_psbt::descriptor_chaincode(&group, &d.external_descriptor)
+                .unwrap()
+                .unwrap()
+        })
+    };
+
+    let out = descriptor(&vault, &random, &["--legacy-chaincode"]);
+    assert_failure(&out);
+    assert!(output_contains(&out, "own"), "{out:?}");
+    assert_eq!(stored_chaincode(&vault, &random), None);
+    let out = descriptor(&vault, &legacy, &["--legacy-chaincode"]);
+    assert_success(&out);
+
+    let watch = dir.path().join("watch-only");
+    assert_success(&KeepCmd::new(&bin).path(&watch).args(["init"]).run());
+    let out = descriptor(&watch, &legacy, &[]);
+    assert_failure(&out);
+    assert!(output_contains(&out, "--legacy-chaincode"), "{out:?}");
+    assert_eq!(stored_chaincode(&watch, &legacy), None);
+    let out = descriptor(&watch, &legacy, &["--legacy-chaincode"]);
+    assert_success(&out);
+    let group = keep_core::keys::npub_to_bytes(&legacy).unwrap();
+    assert_eq!(
+        stored_chaincode(&watch, &legacy),
+        Some(keep_core::frost_bip32::legacy_chaincode(&group))
+    );
+}
+
 /// A group generated with its own random wallet chaincode: the stored
 /// descriptor is on that chaincode, its first address is the group's under it
 /// and not under the legacy one, and `keep wallet sign` spends those addresses
