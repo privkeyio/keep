@@ -450,6 +450,13 @@ impl PermissionManager {
         self.apps.contains_key(pubkey)
     }
 
+    /// Whether `pubkey` holds a grant that has not expired.
+    pub fn is_live(&self, pubkey: &PublicKey) -> bool {
+        self.apps
+            .get(pubkey)
+            .is_some_and(|app| !app.duration.is_expired(app.connected_at))
+    }
+
     /// Decide a request without prompting, or say that prompting is needed.
     ///
     /// A live refusal wins over a live grant. The two should not coexist, since

@@ -30,6 +30,10 @@ pub struct ServerConfig {
     pub rate_limit: Option<RateLimitConfig>,
     pub auto_approve: bool,
     pub expected_secret: Option<String>,
+    /// Lets the connect secret admit any number of apps. Off by default: the
+    /// first app admitted on it uses it up, as NIP-46 asks, and `bunker_url`
+    /// carries the fresh one from then on.
+    pub reusable_secret: bool,
     pub kill_switch: Option<Arc<AtomicBool>>,
     /// Permissions granted when a client connects without requesting any.
     /// Defaults to least-privilege `Permission::DEFAULT`; an always-on bunker
@@ -151,6 +155,7 @@ impl Default for ServerConfig {
             rate_limit: None,
             auto_approve: false,
             expected_secret: None,
+            reusable_secret: false,
             kill_switch: None,
             connect_grant: Permission::DEFAULT,
             pre_grants: Vec::new(),
@@ -174,7 +179,6 @@ pub struct Server {
     running: bool,
     callbacks: Option<Arc<dyn ServerCallbacks>>,
     config: ServerConfig,
-    bunker_secret: Option<Zeroizing<String>>,
     /// When the last `start` began serving, less `REQUEST_CLOCK_SKEW_SECS`.
     /// Requests created before it are not handled: a relay that keeps NIP-46
     /// events replays them to every new subscription, and nothing here
@@ -265,7 +269,9 @@ fn finalize_handler(
     config: &ServerConfig,
     relay_urls: &[String],
 ) -> Result<(SignerHandler, Option<Zeroizing<String>>)> {
-    handler = handler.with_relay_urls(relay_urls.to_vec());
+    handler = handler
+        .with_relay_urls(relay_urls.to_vec())
+        .with_reusable_secret(config.reusable_secret);
     if let Some(ref rl_config) = config.rate_limit {
         handler = handler.with_rate_limit(rl_config.clone());
     }
@@ -346,7 +352,6 @@ impl Server {
         handler: SignerHandler,
         callbacks: Option<Arc<dyn ServerCallbacks>>,
         config: ServerConfig,
-        bunker_secret: Option<Zeroizing<String>>,
     ) -> Self {
         Self {
             keys,
@@ -363,7 +368,6 @@ impl Server {
             running: false,
             callbacks,
             config,
-            bunker_secret,
             serving_since: Timestamp::now(),
         }
     }
@@ -478,16 +482,10 @@ impl Server {
         if let Some(frost) = frost_signer {
             handler = handler.with_frost_signer(frost);
         }
-        let (handler, bunker_secret) = finalize_handler(handler, &config, relay_urls)?;
+        let (handler, _) = finalize_handler(handler, &config, relay_urls)?;
 
         Ok(Self::build(
-            keys,
-            relay_urls,
-            client,
-            handler,
-            callbacks,
-            config,
-            bunker_secret,
+            keys, relay_urls, client, handler, callbacks, config,
         ))
     }
 
@@ -595,24 +593,21 @@ impl Server {
             .with_connect_grant(config.connect_grant)
             .with_connect_auto_approve_kinds(config.connect_auto_approve_kinds.clone())
             .with_transport_pubkey(keys.public_key());
-        let (handler, bunker_secret) = finalize_handler(handler, &config, relay_urls)?;
+        let (handler, _) = finalize_handler(handler, &config, relay_urls)?;
 
         Ok(Self::build(
-            keys,
-            relay_urls,
-            client,
-            handler,
-            callbacks,
-            config,
-            bunker_secret,
+            keys, relay_urls, client, handler, callbacks, config,
         ))
     }
 
+    /// The URL a new app pairs with, carrying the connect secret the handler
+    /// expects now.
     pub fn bunker_url(&self) -> String {
+        let secret = self.handler.connect_secret();
         generate_bunker_url(
             &self.keys.public_key(),
             &self.relay_urls,
-            self.bunker_secret.as_ref().map(|s| s.as_str()),
+            secret.as_ref().map(|s| s.as_str()),
         )
     }
 

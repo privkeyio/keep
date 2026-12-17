@@ -709,6 +709,33 @@ impl ServerCallbacks for CallbackBridge {
             tracing::warn!("failed to clear finished revokes: {e}");
         }
     }
+
+    /// Stores the secret replacing the one an app used up, under the config
+    /// lock a rotate and a revoke write under, so a restart and the next
+    /// bunker URL carry it. Refused once this server no longer serves the
+    /// active account, which leaves the record to whatever stopped it.
+    fn persist_connect_secret(&self, secret: &str) -> bool {
+        let written = with_bunker_config(&self.mobile, &self.group, |stored| {
+            let serving = self.serving.load(Ordering::Acquire)
+                && *self.mobile.live_generation.borrow() == self.generation;
+            if !serving || self.mobile.active_bunker_group()?.as_deref() != Some(&self.group) {
+                return Err(KeepMobileError::BunkerConfigChanged);
+            }
+            if let Some(old) = stored.connect_secret.as_mut() {
+                old.zeroize();
+            }
+            stored.connect_secret = Some(secret.to_owned());
+            crate::persistence::persist_bunker_config(
+                &self.mobile.storage,
+                &crate::bunker_config_key(&self.group),
+                stored,
+            )
+        });
+        if let Err(e) = &written {
+            tracing::warn!(error = %e, "refusing connect: the used connect secret could not be replaced");
+        }
+        written.is_ok()
+    }
 }
 
 /// How `stop_bunker` and a start meet, kept under one lock: a stop either
@@ -726,6 +753,9 @@ struct Lifecycle {
 #[derive(Clone)]
 struct PublishedUrl {
     url: String,
+    /// The engine serving `url`, whose connect secret replaces the one `url`
+    /// was made with once an app uses that up.
+    handler: std::sync::Weak<SignerHandler>,
     group: String,
     generation: u64,
     serving: Arc<AtomicBool>,
@@ -1123,6 +1153,7 @@ impl BunkerHandler {
         }
         *self.bunker_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(PublishedUrl {
             url,
+            handler: Arc::downgrade(handler),
             group: group.to_owned(),
             generation,
             serving: Arc::clone(&serving),
@@ -2597,7 +2628,13 @@ impl BunkerHandler {
             return None;
         }
         let active = self.mobile.active_bunker_group().ok().flatten()?;
-        (active == published.group).then_some(published.url)
+        if active != published.group {
+            return None;
+        }
+        match published.handler.upgrade().and_then(|h| h.connect_secret()) {
+            Some(secret) => Some(keep_nip46::replace_bunker_secret(&published.url, &secret)),
+            None => Some(published.url),
+        }
     }
 
     pub fn get_bunker_status(&self) -> BunkerStatus {
@@ -12499,6 +12536,104 @@ mod tests {
         assert!(mobile.nostrconnect_listings.lock().unwrap().is_empty());
         assert!(!engine_lists(&starter, &client));
         starter.stop_bunker();
+    }
+
+    // NIP-46: the first app to connect on the bunker URL's secret uses it
+    // up. The stored secret and the URL given out change, another app is
+    // refused the old secret, the app that used it keeps working, and a
+    // restart serves the new secret, not the old one.
+    #[test]
+    fn a_secret_matched_connect_replaces_the_stored_secret_and_the_url() {
+        let (_mem, storage, mobile) = mem_mobile();
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (_bunker_relay, url) = mock_relay(&mobile);
+        let (_, old_secret) = load_or_create_bunker_keys(&mobile, &group()).unwrap();
+        let serve = |starter: &BunkerHandler| {
+            let serving = Arc::new(AtomicBool::new(true));
+            let generation = *mobile.live_generation.borrow();
+            let invalidated = mobile.live_generation.subscribe();
+            let server = nostrconnect_server(&mobile, starter, &url, &prompts, &serving);
+            let bunker = server.pubkey();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            starter
+                .publish_server(
+                    server.bunker_url(),
+                    &server.handler(),
+                    Arc::clone(&serving),
+                    generation,
+                    &group(),
+                    tx,
+                    None,
+                )
+                .unwrap();
+            starter.serve(server, rx, invalidated, serving);
+            std::thread::sleep(Duration::from_millis(500));
+            bunker
+        };
+        let url_secret = |starter: &BunkerHandler| {
+            keep_nip46::parse_bunker_url(&starter.get_bunker_url().unwrap())
+                .unwrap()
+                .2
+                .unwrap()
+        };
+        let connect = |bunker: PublicKey, keys: &nostr_sdk::Keys, id: &str, secret: &str| {
+            let client = listening(&mobile, &url, keys, bunker);
+            let params = serde_json::json!([bunker.to_hex(), secret]);
+            let answer = mobile
+                .runtime
+                .block_on(ask_over_relay(&client, keys, bunker, id, "connect", params));
+            mobile.runtime.block_on(client.shutdown());
+            error_of(answer)
+        };
+
+        let starter = BunkerHandler::new(Arc::clone(&mobile));
+        let bunker = serve(&starter);
+        assert_eq!(url_secret(&starter), old_secret.as_str());
+
+        let first = nostr_sdk::Keys::generate();
+        assert_eq!(connect(bunker, &first, "first", &old_secret), None);
+        let (_, new_secret) = load_or_create_bunker_keys(&mobile, &group()).unwrap();
+        assert_ne!(new_secret.as_str(), old_secret.as_str());
+        assert_eq!(url_secret(&starter), new_secret.as_str());
+
+        let second = nostr_sdk::Keys::generate();
+        assert_eq!(
+            connect(bunker, &second, "second-old", &old_secret).as_deref(),
+            Some("Permission denied"),
+            "another app is refused the used secret"
+        );
+        assert_eq!(
+            connect(bunker, &first, "first-again", &old_secret),
+            None,
+            "the app that used it reconnects"
+        );
+        assert_eq!(prompts.load(Ordering::Acquire), 0, "nothing asked the user");
+
+        // The platform lists the app on its secret-matched connect.
+        set_listed(&mobile, vec![first.public_key().to_hex()]);
+        starter.stop_serving();
+        let reloaded = load_bunker_config(&storage, &bunker_key())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reloaded.connect_secret.as_deref(),
+            Some(new_secret.as_str())
+        );
+        let restarter = BunkerHandler::new(Arc::clone(&mobile));
+        let bunker = serve(&restarter);
+        assert_eq!(url_secret(&restarter), new_secret.as_str());
+        assert_eq!(
+            connect(bunker, &second, "second-restarted", &old_secret).as_deref(),
+            Some("Permission denied"),
+            "a restart does not bring the used secret back"
+        );
+        assert_eq!(
+            connect(bunker, &first, "first-restarted", &old_secret),
+            None,
+            "the listed app reconnects after a restart"
+        );
+        assert_eq!(connect(bunker, &second, "second-new", &new_secret), None);
+        restarter.stop_bunker();
     }
 
     // The URL of a server torn down since it was published is not given

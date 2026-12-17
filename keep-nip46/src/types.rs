@@ -172,6 +172,14 @@ pub trait ServerCallbacks: Send + Sync + 'static {
     /// this to write the snapshot to its relay-config storage so remembered
     /// grants survive a service restart.
     fn persist_permissions(&self, _grants: Vec<keep_core::relay::StoredBunkerPermission>) {}
+    /// Called when the first app admitted on the connect secret has used it
+    /// up, with the fresh secret that replaces it, before that app is
+    /// admitted. Returning `false` refuses the connect and keeps the old
+    /// secret. Default: nothing is persisted, so a restart serves whatever
+    /// secret the caller configures again.
+    fn persist_connect_secret(&self, _secret: &str) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]

@@ -32,6 +32,18 @@ pub fn generate_bunker_url(
     url
 }
 
+/// `url`, made by [`generate_bunker_url`], carrying `secret` in place of the
+/// secret it had. That function writes the secret last, so all from it on is
+/// the old one. A URL made without a secret is returned as it is.
+pub fn replace_bunker_secret(url: &str, secret: &str) -> String {
+    match url.rfind("secret=") {
+        Some(at) if at > 0 && matches!(url.as_bytes()[at - 1], b'?' | b'&') => {
+            format!("{}secret={}", &url[..at], urlencoding::encode(secret))
+        }
+        _ => url.to_owned(),
+    }
+}
+
 #[derive(Clone)]
 pub struct NostrConnectRequest {
     pub client_pubkey: PublicKey,
@@ -243,6 +255,19 @@ pub fn parse_bunker_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_the_secret_keeps_the_rest_of_the_url() {
+        let pubkey = Keys::generate().public_key();
+        let relays = vec!["wss://a.example/".to_string(), "wss://b.example/".into()];
+        let url = generate_bunker_url(&pubkey, &relays, Some("old secret"));
+        assert_eq!(
+            replace_bunker_secret(&url, "new&secret"),
+            generate_bunker_url(&pubkey, &relays, Some("new&secret"))
+        );
+        let bare = generate_bunker_url(&pubkey, &relays, None);
+        assert_eq!(replace_bunker_secret(&bare, "s"), bare);
+    }
 
     #[test]
     fn test_bunker_url_roundtrip() {

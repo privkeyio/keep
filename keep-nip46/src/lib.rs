@@ -19,7 +19,8 @@ pub mod types;
 
 pub use audit::{AuditAction, AuditEntry, AuditLog};
 pub use bunker::{
-    generate_bunker_url, parse_bunker_url, parse_nostrconnect_uri, NostrConnectRequest,
+    generate_bunker_url, parse_bunker_url, parse_nostrconnect_uri, replace_bunker_secret,
+    NostrConnectRequest,
 };
 pub use client::{
     contains_control_chars, validate_metadata_field, DeviceInfo, DeviceKind, Nip46Client,
