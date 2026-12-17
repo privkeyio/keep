@@ -751,8 +751,10 @@ impl SignerHandler {
         if let Some((valid, _)) = secret_check {
             // Read again under the lock, so a revoke or an unlisting that
             // lands after the check above leaves this connect needing the
-            // secret. An expired row with the current secret is admitted
-            // afresh, so the app gets a grant it can use.
+            // secret. An expired row is never readmitted: with the current
+            // secret it is admitted afresh, so the app gets a grant it can
+            // use, and without it the connect is refused, since the row
+            // would deny the app's next request.
             let live = pm.is_live(&app_pubkey);
             let expired = !live && pm.get_app(&app_pubkey).is_some();
             let readmits = !self.reusable_secret
@@ -760,7 +762,7 @@ impl SignerHandler {
                     .callbacks
                     .as_ref()
                     .is_some_and(|cb| cb.readmits(&app_pubkey));
-            let readmitted = !self.reusable_secret && (live || (readmits && !(valid && expired)));
+            let readmitted = !self.reusable_secret && (live || (readmits && !expired));
             if !valid && !readmitted {
                 drop(pm);
                 return Err(self.refuse_secret(app_pubkey).await);
@@ -4152,6 +4154,25 @@ mod tests {
         );
         assert_ne!(handler.connect_secret().unwrap().as_str(), "secret");
         handler.handle_get_public_key(client).await.unwrap();
+    }
+
+    // A readmittable client whose row expired is refused without the
+    // current secret, rather than acked onto a row that denies its next
+    // request, and the row is not refreshed.
+    #[tokio::test]
+    async fn a_listed_client_with_an_expired_grant_needs_the_secret() {
+        let client = Keys::generate().public_key();
+        let (handler, _) = single_use_handler(ClientListing::Listed(HashSet::from([client])));
+        {
+            let mut pm = handler.permissions.lock().await;
+            pm.connect(client, "App".into());
+            pm.set_duration(&client, PermissionDuration::Seconds(0));
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(connect(&handler, client, "stale").await.is_err());
+        assert!(connect(&handler, client, "").await.is_err());
+        assert_eq!(handler.connect_secret().unwrap().as_str(), "secret");
+        assert!(!handler.permissions.lock().await.is_live(&client));
     }
 
     /// Lists only `listed`, records every persisted grant snapshot, and keeps

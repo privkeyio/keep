@@ -2607,8 +2607,9 @@ impl BunkerHandler {
     /// bunker pubkey) and connect secret (new URL) and persist them, so any
     /// previously distributed `bunker://` URL can no longer pair or sign — the
     /// remedy for a leaked URL. Signals any running bunker to stop (dropping its
-    /// in-memory grants); the caller restarts it to obtain and publish the new
-    /// URL, and existing clients must re-pair.
+    /// in-memory grants) and clears the client list and the stored grants, as
+    /// revoking every client does; the caller restarts it to obtain and
+    /// publish the new URL, and existing clients must re-pair.
     ///
     /// A start in flight on this handler is cancelled and fails with
     /// `BunkerStoppedWhileStarting`; the caller starts it again.
@@ -2636,12 +2637,18 @@ impl BunkerHandler {
         // Every client pairs again, so none is readmitted without the new
         // secret.
         self.rewrite_bunker_config(&group, true, clear_all_clients)?;
-        if let Err(e) = self.finish_pending_revokes(&group) {
+        self.finish_clearing_clients(&group);
+        Ok(())
+    }
+
+    /// Drops the stored grants and the nostrconnect listings of `group`'s
+    /// clients once a write cleared them with `clear_all_clients`.
+    fn finish_clearing_clients(&self, group: &str) {
+        if let Err(e) = self.finish_pending_revokes(group) {
             tracing::warn!(error = %e, "revoked grants are still stored; a start will not restore them");
         }
         self.nostrconnect_listings()
-            .retain(|(listed_under, _), _| listed_under != &group);
-        Ok(())
+            .retain(|(listed_under, _), _| listed_under != group);
     }
 
     /// The URL of the bunker started here, while it still serves, not torn
@@ -3603,13 +3610,16 @@ impl BunkerHandler {
                 }
             }
         }
+        let clears = plan.rotate || plan.revoke_all;
         let mut accounts = Vec::new();
         let mut failed = Vec::new();
         for group in plan.groups.clone() {
             let written = match self.mobile.legacy_mark_writes_to(&group) {
                 Ok(true) => self.with_bunker_config(&group, |stored| {
-                    renew_bunker_secrets(stored, plan.rotate || plan.revoke_all)?;
-                    if plan.revoke_all {
+                    renew_bunker_secrets(stored, clears)?;
+                    // An owed rotation clears the clients as a rotation here
+                    // does.
+                    if clears {
                         clear_all_clients(stored);
                     }
                     crate::persistence::persist_bunker_config(
@@ -3631,12 +3641,8 @@ impl BunkerHandler {
                 failed.push(group);
                 continue;
             }
-            if plan.revoke_all {
-                if let Err(e) = self.finish_pending_revokes(&group) {
-                    tracing::warn!(error = %e, "revoked grants are still stored; a start will not restore them");
-                }
-                self.nostrconnect_listings()
-                    .retain(|(listed_under, _), _| *listed_under != group);
+            if clears {
+                self.finish_clearing_clients(&group);
             }
             plan.groups.retain(|g| *g != group);
             self.mobile.persist_legacy_marks_plan(&plan)?;
@@ -14070,25 +14076,20 @@ mod tests {
             .is_some());
     }
 
-    // A rotation alone gives new keys and keeps the clients listed, and a
-    // revoke alone gives new keys too, so the old URL stays dead.
+    // A rotation alone clears the clients as a rotation does, so none is
+    // readmitted without the new secret, and a revoke alone gives new keys
+    // too, so the old URL stays dead.
     #[test]
-    fn adopting_one_mark_applies_only_that_mark() {
-        for (marks, revoked) in [
-            (
-                LegacyBunkerMarks {
-                    revoke_all: false,
-                    rotate: true,
-                },
-                false,
-            ),
-            (
-                LegacyBunkerMarks {
-                    revoke_all: true,
-                    rotate: false,
-                },
-                true,
-            ),
+    fn adopting_either_mark_renews_the_keys_and_readmits_no_client() {
+        for marks in [
+            LegacyBunkerMarks {
+                revoke_all: false,
+                rotate: true,
+            },
+            LegacyBunkerMarks {
+                revoke_all: true,
+                rotate: false,
+            },
         ] {
             let (mem, storage, mobile) = mem_mobile();
             mem.hold(&[&group()]);
@@ -14104,7 +14105,12 @@ mod tests {
             let after = config_of(&storage, &group()).unwrap();
             assert_ne!(after.transport_secret, before.transport_secret);
             assert_ne!(after.connect_secret, before.connect_secret);
-            assert_eq!(after.authorized_clients.is_empty(), revoked);
+            assert!(after.authorized_clients.is_empty(), "{marks:?}");
+            assert!(grants_of(&storage, Some(&group())).is_empty(), "{marks:?}");
+            assert!(
+                readmittable_clients(&mobile, &group()).unwrap().is_empty(),
+                "{marks:?}"
+            );
         }
     }
 
