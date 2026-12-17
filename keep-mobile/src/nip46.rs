@@ -1003,7 +1003,11 @@ impl BunkerHandler {
                         .block_on(self.revoke_now(group, &targets));
                     if let Err(e) = &revoked {
                         tracing::warn!(error = %e, "a revoke failed, so the bunker credentials are rotated");
-                        if let Err(e) = self.rewrite_bunker_config(group, true, |_| {}) {
+                        // Unlisted in the same write, so no revoked client
+                        // is readmitted without the new secret.
+                        if let Err(e) = self.rewrite_bunker_config(group, true, |stored| {
+                            unlist_targets(stored, &targets)
+                        }) {
                             tracing::warn!(error = %e, "the bunker credentials could not be rotated after a failed revoke");
                         }
                     }
@@ -2364,13 +2368,14 @@ impl BunkerHandler {
     ///
     /// The client is recorded as owed a revoke before any of this, and stays
     /// recorded until that write lands. On `Err` the write failed, so the
-    /// transport key and connect secret are rotated where they can be, and
-    /// every later start of the account revokes the client again before it
-    /// serves, as `start_bunker` describes. A record that could not be
-    /// written is held for this process instead. Should the process die then,
-    /// the rotation still holds the revoke, since grants are scoped to the
-    /// old transport key, the connect secret is new, and a start rejoins only
-    /// clients whose grants it restored. Only a rotation that failed too,
+    /// transport key and connect secret are rotated where they can be, with
+    /// the client unlisted in that same write, and every later start of the
+    /// account revokes the client again before it serves, as `start_bunker`
+    /// describes. A record that could not be written is held for this
+    /// process instead. Should the process die then, the rotation still holds
+    /// the revoke, since grants are scoped to the old transport key, the
+    /// connect secret is new, and an unlisted client is not readmitted
+    /// without it. Only a rotation that failed too,
     /// followed by the process dying, loses the revoke. Callers must not
     /// report success on `Err`.
     ///
@@ -3092,6 +3097,18 @@ fn unlist_client(stored: &mut crate::persistence::StoredBunkerConfig, client: &P
     let hex = client.to_hex();
     if !stored.pending_revokes.contains(&hex) {
         stored.pending_revokes.push(hex);
+    }
+}
+
+/// Unlists `targets` as revoking them does.
+fn unlist_targets(stored: &mut crate::persistence::StoredBunkerConfig, targets: &RevokeTargets) {
+    match targets {
+        RevokeTargets::All => clear_all_clients(stored),
+        RevokeTargets::Clients(clients) => {
+            for client in clients.iter().filter_map(|c| PublicKey::from_hex(c).ok()) {
+                unlist_client(stored, &client);
+            }
+        }
     }
 }
 
@@ -12858,6 +12875,34 @@ mod tests {
             .unwrap();
         assert!(readmittable_clients(&mobile, &group()).unwrap().is_empty());
         assert!(!ServerCallbacks::readmits(&bridge(&mobile), &client));
+    }
+
+    // A revoke that cannot be recorded, whose fallback rotation lands,
+    // unlists the revoked client in that write and leaves the others listed.
+    #[test]
+    fn a_fallback_rotation_unlists_the_revoked_client() {
+        let (mem, storage, mobile) = mem_mobile();
+        let [a, b] = [(); 2].map(|()| nostr_sdk::Keys::generate().public_key());
+        load_or_create_bunker_keys(&mobile, &group()).unwrap();
+        set_listed(&mobile, vec![a.to_hex(), b.to_hex()]);
+        let transport = load_bunker_config(&storage, &bunker_key())
+            .unwrap()
+            .unwrap()
+            .transport_secret;
+        *mem.fail_writes_to.lock().unwrap() = Some(crate::BUNKER_REVOKE_PENDING_KEY.into());
+        *mem.fail_next_writes_to.lock().unwrap() = Some((bunker_key(), 1));
+        assert!(BunkerHandler::new(Arc::clone(&mobile))
+            .revoke_client(a.to_hex(), None)
+            .is_err());
+        let stored = load_bunker_config(&storage, &bunker_key())
+            .unwrap()
+            .unwrap();
+        assert_ne!(stored.transport_secret, transport, "rotated");
+        assert_eq!(stored.authorized_clients, vec![b.to_hex()]);
+        assert_eq!(
+            readmittable_clients(&mobile, &group()).unwrap(),
+            HashSet::from([b])
+        );
     }
 
     // A published URL whose engine is gone is not given out.

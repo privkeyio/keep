@@ -4175,6 +4175,33 @@ mod tests {
         assert!(!handler.permissions.lock().await.is_live(&client));
     }
 
+    // An unlisted connect refused at a full table does not evict a listed
+    // client's expired row, so that client still needs the secret.
+    #[tokio::test]
+    async fn an_unlisted_connect_at_the_cap_keeps_a_listed_clients_expiry() {
+        let client = Keys::generate().public_key();
+        let (handler, _) = single_use_handler(ClientListing::Listed(HashSet::from([client])));
+        {
+            let mut pm = handler.permissions.lock().await;
+            pm.connect(client, "App".into());
+            pm.set_duration(&client, PermissionDuration::Seconds(0));
+            for _ in 1..PermissionManager::MAX_CONNECTED_APPS {
+                assert!(pm.connect(Keys::generate().public_key(), "Other".into()));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(matches!(
+            connect(&handler, Keys::generate().public_key(), "secret").await,
+            Err(KeepError::CapacityExceeded(_))
+        ));
+        assert!(connect(&handler, client, "stale").await.is_err());
+        assert_eq!(
+            connect(&handler, client, "secret").await.unwrap(),
+            ConnectAuthorization::SecretMatched
+        );
+        assert!(handler.permissions.lock().await.is_live(&client));
+    }
+
     /// Lists only `listed`, records every persisted grant snapshot, and keeps
     /// no record of a new connect secret.
     struct ListsOneKeepsNoSecret {

@@ -309,7 +309,9 @@ impl PermissionManager {
     /// Counting the listed clients that are not connected yet keeps their
     /// slots free, and a listed client finding the table full displaces the
     /// least recently used app that is not listed. An app already connected
-    /// takes no new slot, so it is admitted again.
+    /// takes no new slot, so it is admitted again. A listed client's expired
+    /// row is what makes that client present the connect secret again, so
+    /// it is evicted only when nothing else makes room.
     pub fn admit_listed(
         &mut self,
         pubkey: &PublicKey,
@@ -319,22 +321,36 @@ impl PermissionManager {
         let admitted = if self.apps.contains_key(pubkey) {
             true
         } else if listed.contains(pubkey) {
-            self.ensure_capacity(pubkey) || {
-                let unlisted = self
-                    .apps
-                    .values()
-                    .filter(|app| !listed.contains(&app.pubkey))
-                    .min_by_key(|app| app.last_used)
-                    .map(|app| app.pubkey);
-                unlisted.is_some_and(|k| self.apps.remove(&k).is_some())
-            }
+            self.apps.len() < Self::MAX_CONNECTED_APPS
+                || {
+                    self.evict_expired_unlisted(listed);
+                    self.apps.len() < Self::MAX_CONNECTED_APPS
+                }
+                || {
+                    let unlisted = self
+                        .apps
+                        .values()
+                        .filter(|app| !listed.contains(&app.pubkey))
+                        .min_by_key(|app| app.last_used)
+                        .map(|app| app.pubkey);
+                    unlisted.is_some_and(|k| self.apps.remove(&k).is_some())
+                }
+                // Only a listing longer than the table fills it with listed
+                // rows alone.
+                || self.ensure_capacity(pubkey)
         } else {
             self.unlisted_fits(listed) || {
-                self.evict_expired();
+                self.evict_expired_unlisted(listed);
                 self.unlisted_fits(listed)
             }
         };
         (admitted, self.apps.len() < before)
+    }
+
+    fn evict_expired_unlisted(&mut self, listed: &HashSet<PublicKey>) {
+        self.apps.retain(|pubkey, app| {
+            listed.contains(pubkey) || !app.duration.is_expired(app.connected_at)
+        });
     }
 
     /// Whether [`Self::ensure_capacity`] would make room for `pubkey`,
