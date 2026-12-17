@@ -568,7 +568,18 @@ pub fn cmd_wallet_descriptor(
             ))
         }
         Ok(own) => own.unwrap_or(legacy),
-        Err(KeepError::KeyNotFound(_)) if legacy_chaincode => legacy,
+        Err(KeepError::KeyNotFound(_)) if legacy_chaincode => {
+            let versions = keep.list_wallet_descriptor_versions(&group_pubkey)?;
+            if keep_core::frost_bip32::versions_wallet_chaincode(&group_pubkey, &versions)?
+                .is_some_and(|chain| chain.is_some())
+            {
+                return Err(KeepError::InvalidInput(
+                    "--legacy-chaincode was passed, but this group's stored wallet descriptor is                      on its own wallet chaincode. Delete it with `keep wallet delete --group                      <group>` before deriving the legacy wallet."
+                        .into(),
+                ));
+            }
+            legacy
+        }
         Err(KeepError::KeyNotFound(_)) => {
             return Err(KeepError::KeyNotFound(
                 "No share of this group is stored, so its wallet chaincode is unknown. For a \

@@ -330,6 +330,7 @@ pub fn create_backup_from_data(
     audit_entries: Vec<AuditEntry>,
     passphrase: &str,
 ) -> Result<Vec<u8>> {
+    check_share_chaincodes(&shares, &wallet_descriptors)?;
     // External callers (e.g. keep-mobile) that do not hold a secret store back up
     // no secrets. The full-vault `create_backup` path threads them in explicitly.
     let backup = VaultBackup {
@@ -537,6 +538,7 @@ pub fn create_backup(keep: &Keep, passphrase: &str) -> Result<Vec<u8>> {
         audit_entries,
         secrets: backup_secrets,
     };
+    check_share_chaincodes(&backup.shares, &backup.wallet_descriptors)?;
     encode_backup(&backup, passphrase)
 }
 
@@ -926,10 +928,41 @@ mod tests {
     }
 
     fn backup_of(shares: Vec<BackupShare>) -> Vec<u8> {
+        sealed_unchecked(shares, vec![])
+    }
+
+    /// A backup of `shares` and `wallet_descriptors` sealed without the
+    /// creation-time wallet chain check, as an older or foreign writer could.
+    fn sealed_unchecked(
+        shares: Vec<BackupShare>,
+        wallet_descriptors: Vec<WalletDescriptor>,
+    ) -> Vec<u8> {
+        let backup = VaultBackup {
+            version: backup_version(&shares),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            keys: vec![],
+            shares,
+            wallet_descriptors,
+            relay_configs: vec![],
+            health_statuses: vec![],
+            config: BackupConfig {
+                kill_switch: false,
+                proxy: None,
+            },
+            audit_entries: vec![],
+            secrets: vec![],
+        };
+        encode_backup(&backup, "backup-passphrase-ok").unwrap()
+    }
+
+    fn create_of(
+        shares: Vec<BackupShare>,
+        wallet_descriptors: Vec<WalletDescriptor>,
+    ) -> Result<Vec<u8>> {
         create_backup_from_data(
             vec![],
             shares,
-            vec![],
+            wallet_descriptors,
             vec![],
             vec![],
             BackupConfig {
@@ -939,7 +972,6 @@ mod tests {
             vec![],
             "backup-passphrase-ok",
         )
-        .unwrap()
     }
 
     #[test]
@@ -981,26 +1013,13 @@ mod tests {
             share.group_pubkey = hex::encode(group);
             share
         };
-        let backup = |share: BackupShare, descriptor: WalletDescriptor| {
-            create_backup_from_data(
-                vec![],
-                vec![share],
-                vec![descriptor],
-                vec![],
-                vec![],
-                BackupConfig {
-                    kill_switch: false,
-                    proxy: None,
-                },
-                vec![],
-                "backup-passphrase-ok",
-            )
-            .unwrap()
-        };
-
         for (chaincode, on) in [(Some([0x42u8; 32]), legacy), (None, [0x42u8; 32])] {
+            let Err(e) = create_of(vec![share(chaincode)], vec![version(on)]) else {
+                panic!("a backup with a wallet off its group's share chain must not be created")
+            };
+            assert!(e.to_string().contains("another wallet chain"), "{e}");
             let Err(e) = decrypt_backup(
-                &backup(share(chaincode), version(on)),
+                &sealed_unchecked(vec![share(chaincode)], vec![version(on)]),
                 "backup-passphrase-ok",
             ) else {
                 panic!("a wallet off its group's share chain must be refused")
@@ -1009,7 +1028,7 @@ mod tests {
         }
         for (chaincode, on) in [(Some([0x42u8; 32]), [0x42u8; 32]), (None, legacy)] {
             decrypt_backup(
-                &backup(share(chaincode), version(on)),
+                &create_of(vec![share(chaincode)], vec![version(on)]).unwrap(),
                 "backup-passphrase-ok",
             )
             .unwrap();
@@ -1064,6 +1083,19 @@ mod tests {
                 chaincode_share(7, 2, second),
                 chaincode_share(8, 1, None),
             ]);
+            let Err(err) = create_of(
+                vec![
+                    chaincode_share(7, 1, Some([0x42u8; 32])),
+                    chaincode_share(7, 2, second),
+                ],
+                vec![],
+            ) else {
+                panic!("a backup of a group on two chaincodes must not be created")
+            };
+            assert!(
+                err.to_string().contains("different wallet chaincodes"),
+                "{err}"
+            );
             let Err(err) = decrypt_backup(&data, "backup-passphrase-ok") else {
                 panic!("a group on two chaincodes must be refused")
             };

@@ -1887,27 +1887,10 @@ impl Keep {
         &self,
         group_pubkey: &[u8; 32],
     ) -> Result<Option<Option<[u8; 32]>>> {
-        let legacy = frost_bip32::legacy_chaincode(group_pubkey);
-        let mut found: Option<Option<[u8; 32]>> = None;
-        for d in self.list_wallet_descriptor_versions(group_pubkey)? {
-            let Some(chaincode) = frost_bip32::bip86_wallet_chaincode(
-                group_pubkey,
-                &d.external_descriptor,
-                &d.network,
-            ) else {
-                continue;
-            };
-            let chaincode = (chaincode != legacy).then_some(chaincode);
-            if found.is_some_and(|f| f != chaincode) {
-                return Err(KeepError::Frost(
-                    "This group's stored wallet descriptor versions are on different wallet \
-                     chains"
-                        .into(),
-                ));
-            }
-            found = Some(chaincode);
-        }
-        Ok(found)
+        frost_bip32::versions_wallet_chaincode(
+            group_pubkey,
+            &self.list_wallet_descriptor_versions(group_pubkey)?,
+        )
     }
 
     /// Hold an imported share's wallet chaincode to the one stored for its
@@ -1922,17 +1905,12 @@ impl Keep {
     ) -> Result<Option<frost::ShareImportWarning>> {
         let group = self.stored_wallet_chaincode(&metadata.group_pubkey)?;
         if group.is_none() {
-            let legacy = frost_bip32::legacy_chaincode(&metadata.group_pubkey);
-            let share = metadata.wallet_chaincode.filter(|c| *c != legacy);
-            return match self.stored_version_wallet_chaincode(&metadata.group_pubkey)? {
-                Some(version) if version != share => Err(KeepError::Frost(
-                    "This group's stored wallet descriptor is on a different wallet chain than \
-                     the share. Delete it with `keep wallet delete --group <group>` before \
-                     importing the share."
-                        .into(),
-                )),
-                _ => Ok(None),
-            };
+            frost_bip32::check_share_on_versions_chain(
+                &metadata.group_pubkey,
+                &self.list_wallet_descriptor_versions(&metadata.group_pubkey)?,
+                metadata.wallet_chaincode,
+            )?;
+            return Ok(None);
         }
         match (metadata.wallet_chaincode, group) {
             (_, None) => Ok(None),

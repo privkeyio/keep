@@ -145,6 +145,56 @@ pub fn bip86_wallet_chaincode(
     (xpub.depth == 0 && xpub.public_key.serialize() == lifted).then(|| xpub.chain_code.to_bytes())
 }
 
+/// The wallet chaincode the BIP-86 wallet versions of `group_pubkey` among
+/// `versions` are on, `Some(None)` for the legacy chain, or `None` when none
+/// of them is a BIP-86 wallet of the group. Refused when they are on
+/// different chains.
+pub fn versions_wallet_chaincode(
+    group_pubkey: &[u8; 32],
+    versions: &[crate::wallet::WalletDescriptor],
+) -> Result<Option<Option<[u8; 32]>>> {
+    let legacy = legacy_chaincode(group_pubkey);
+    let mut found: Option<Option<[u8; 32]>> = None;
+    for d in versions.iter().filter(|d| d.group_pubkey == *group_pubkey) {
+        let Some(chaincode) =
+            bip86_wallet_chaincode(group_pubkey, &d.external_descriptor, &d.network)
+        else {
+            continue;
+        };
+        let chaincode = (chaincode != legacy).then_some(chaincode);
+        if found.is_some_and(|f| f != chaincode) {
+            return Err(KeepError::Frost(
+                "This group's stored wallet descriptor versions are on different wallet chains"
+                    .into(),
+            ));
+        }
+        found = Some(chaincode);
+    }
+    Ok(found)
+}
+
+/// Refuse a share of `group_pubkey` carrying `share_chaincode` when no share
+/// of the group is stored and the group's stored BIP-86 wallet `versions` are
+/// on another chain, so a watch-only legacy descriptor never puts the legacy
+/// chain in front of a share with its own.
+pub fn check_share_on_versions_chain(
+    group_pubkey: &[u8; 32],
+    versions: &[crate::wallet::WalletDescriptor],
+    share_chaincode: Option<[u8; 32]>,
+) -> Result<()> {
+    let legacy = legacy_chaincode(group_pubkey);
+    let share = share_chaincode.filter(|c| *c != legacy);
+    match versions_wallet_chaincode(group_pubkey, versions)? {
+        Some(version) if version != share => Err(KeepError::Frost(
+            "This group's stored wallet descriptor is on a different wallet chain than the \
+             share. Delete it with `keep wallet delete --group <group>` before importing the \
+             share."
+                .into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Result of one BIP-32 unhardened public derivation step.
 ///
 /// `tweak` is the scalar that must be added to the parent point (and, in the

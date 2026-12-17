@@ -2938,6 +2938,44 @@ fn test_wallet_descriptor_legacy_chaincode_without_a_share() {
         stored_chaincode(&watch, &legacy),
         Some(keep_core::frost_bip32::legacy_chaincode(&group))
     );
+
+    let group = keep_core::keys::npub_to_bytes(&random).unwrap();
+    let own = {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        keep.frost_wallet_chaincode(&group).unwrap().unwrap()
+    };
+    {
+        let export = keep_bitcoin::DescriptorExport::from_frost_wallet(
+            &group,
+            &own,
+            None,
+            bitcoin::Network::Regtest,
+        )
+        .unwrap();
+        let mut keep = keep_core::Keep::open(&watch).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        keep.store_wallet_descriptor(&keep_core::WalletDescriptor {
+            group_pubkey: group,
+            external_descriptor: export.descriptor.clone(),
+            internal_descriptor: export.internal_descriptor().unwrap(),
+            network: "regtest".into(),
+            created_at: 0,
+            device_registrations: Vec::new(),
+            policy_hash: [0; 32],
+            version: 1,
+            previous_descriptor_hash: None,
+            policy: None,
+        })
+        .unwrap();
+    }
+    let out = descriptor(&watch, &random, &["--legacy-chaincode"]);
+    assert_failure(&out);
+    assert!(
+        output_contains(&out, "keep wallet delete --group"),
+        "{out:?}"
+    );
+    assert_eq!(stored_chaincode(&watch, &random), Some(own));
 }
 
 /// A group generated with its own random wallet chaincode: the stored
