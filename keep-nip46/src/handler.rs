@@ -1415,6 +1415,15 @@ impl SignerHandler {
         );
     }
 
+    /// Replaces every client's grants with `apps`, restored as a start
+    /// restores its persisted grants. For an engine that has not served yet,
+    /// whose table holds only what its start restored.
+    pub async fn replace_restored_grants(&self, apps: &[crate::server::PreGrantedApp]) {
+        let mut pm = self.permissions.lock().await;
+        pm.revoke_all();
+        crate::server::restore_pre_grants(&mut pm, apps);
+    }
+
     /// Marks a registered `nostrconnect://` client paired, so its grant is
     /// persisted and restored as a remembered client's is, and persists the
     /// grants. Returns whether the client is registered.

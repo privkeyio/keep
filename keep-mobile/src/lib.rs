@@ -7167,20 +7167,8 @@ impl KeepMobile {
         group: &str,
         scope: &str,
     ) -> Vec<keep_core::relay::StoredBunkerPermission> {
-        let key = relay_config_key(Some(group));
-        match persistence::load_relay_config(&self.storage, &key) {
-            Ok(Some(c)) if c.bunker_permissions_scope.as_deref() == Some(scope) => {
-                c.bunker_permissions
-            }
-            Ok(Some(c)) => {
-                if !c.bunker_permissions.is_empty() {
-                    tracing::info!(
-                        "not restoring bunker grants made under other bunker credentials or another share"
-                    );
-                }
-                Vec::new()
-            }
-            Ok(None) => Vec::new(),
+        match self.try_load_bunker_permissions(group, scope) {
+            Ok(grants) => grants,
             // A real load error (decrypt/deserialize failure, corruption, or
             // tampering) is NOT the same as "no config yet". Seeding empty
             // grants is fail-safe (more prompting), but the next grant's persist
@@ -7195,6 +7183,27 @@ impl KeepMobile {
                 Vec::new()
             }
         }
+    }
+
+    /// [`Self::load_bunker_permissions`], with a load error returned.
+    pub(crate) fn try_load_bunker_permissions(
+        &self,
+        group: &str,
+        scope: &str,
+    ) -> Result<Vec<keep_core::relay::StoredBunkerPermission>, KeepMobileError> {
+        let key = relay_config_key(Some(group));
+        Ok(match persistence::load_relay_config(&self.storage, &key)? {
+            Some(c) if c.bunker_permissions_scope.as_deref() == Some(scope) => c.bunker_permissions,
+            Some(c) => {
+                if !c.bunker_permissions.is_empty() {
+                    tracing::info!(
+                        "not restoring bunker grants made under other bunker credentials or another share"
+                    );
+                }
+                Vec::new()
+            }
+            None => Vec::new(),
+        })
     }
 
     /// Replace the persisted NIP-46 bunker permission grants with `grants`, made

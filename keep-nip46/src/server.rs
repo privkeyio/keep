@@ -255,7 +255,10 @@ async fn apply_pre_grants(
     if pre_grants.is_empty() {
         return;
     }
-    let mut pm = permissions.lock().await;
+    restore_pre_grants(&mut *permissions.lock().await, pre_grants);
+}
+
+pub(crate) fn restore_pre_grants(pm: &mut PermissionManager, pre_grants: &[PreGrantedApp]) {
     for app in pre_grants {
         pm.restore_persisted(
             app.pubkey,
