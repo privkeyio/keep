@@ -788,13 +788,16 @@ impl SigningRateLimiter {
             & self.storage.remove(key(DAILY_KEY_PREFIX, &package_name))
     }
 
-    pub fn clear_all(&self) {
+    /// Returns whether the clear reached the durable store. On `false` the
+    /// persisted counters and cooling-off state may remain.
+    pub fn clear_all(&self) -> bool {
         let _guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-        self.storage.clear();
+        let cleared = self.storage.clear();
         self.recent
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        cleared
     }
 
     pub fn get_usage_stats(
@@ -1632,6 +1635,23 @@ mod tests {
 
         let failing = SigningRateLimiter::new(Arc::new(CorruptUnwritableStorage));
         assert!(!failing.clear_cooling_off("com.test".into()));
+    }
+
+    #[test]
+    fn clear_all_reports_whether_storage_was_cleared() {
+        let storage = MockStorage::new();
+        let limiter = SigningRateLimiter::new(storage.clone());
+        limiter.check_and_record("com.test".into(), 1000, 1000);
+        assert!(!storage.map.lock().unwrap().is_empty());
+        assert!(limiter.clear_all());
+        assert!(storage.map.lock().unwrap().is_empty());
+        assert!(limiter.recent.lock().unwrap().is_empty());
+
+        let failing = SigningRateLimiter::new(Arc::new(UnwritableStorage));
+        failing.check_and_record("com.test".into(), 1000, 1000);
+        assert!(!failing.recent.lock().unwrap().is_empty());
+        assert!(!failing.clear_all());
+        assert!(failing.recent.lock().unwrap().is_empty());
     }
 
     #[test]
