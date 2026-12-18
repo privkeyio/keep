@@ -316,10 +316,11 @@ fn two_chain_psbt(group: &[u8; 32], chaincode: &[u8; 32]) -> bitcoin::Psbt {
     psbt
 }
 
-/// A group whose latest stored version is on another chaincode signs a PSBT
-/// spending both that chain and the legacy one over the network. A co-signer
-/// without the other chain stored refuses it and says why, and once it stores
-/// the version it co-signs both inputs.
+/// A group moving off the legacy chain, its shares on their own chaincode and
+/// its stored versions on the legacy chain then on its own, signs a PSBT
+/// spending both chains over the network. A co-signer without the legacy
+/// version stored refuses it and says why, and once it stores the versions it
+/// co-signs both inputs.
 #[tokio::test(flavor = "multi_thread")]
 async fn wallet_sign_spends_every_stored_chain_over_the_network() {
     rustls::crypto::ring::default_provider()
@@ -333,30 +334,30 @@ async fn wallet_sign_spends_every_stored_chain_over_the_network() {
         cosigner,
         npub,
         group,
-        ..
-    } = Group::new(dir.path(), true);
+        chaincode,
+    } = Group::new(dir.path(), false);
 
-    let chaincode = [7u8; 32];
     let (v1, v2) = {
         let mut keep = keep_core::Keep::open(&requester).unwrap();
         keep.unlock(PASSWORD).unwrap();
-        let v1 = keep.get_wallet_descriptor(&group).unwrap().unwrap();
+        let own = keep.get_wallet_descriptor(&group).unwrap().unwrap();
         keep.lock();
         let export = keep_bitcoin::DescriptorExport::from_frost_wallet(
             &group,
-            &chaincode,
+            &keep_core::frost_bip32::legacy_chaincode(&group),
             None,
             keep_bitcoin::Network::Regtest,
         )
         .unwrap();
-        let mut v2 = v1.clone();
-        v2.external_descriptor = export.descriptor.clone();
-        v2.internal_descriptor = export.internal_descriptor().unwrap();
+        let mut v1 = own.clone();
+        v1.external_descriptor = export.descriptor.clone();
+        v1.internal_descriptor = export.internal_descriptor().unwrap();
+        let mut v2 = own;
         v2.version = v1.version + 1;
         (v1, v2)
     };
+    store_version(&requester, &v1);
     store_version(&requester, &v2);
-    store_version(&cosigner, &v1);
 
     let psbt_file = dir.path().join("two-chains.psbt");
     let spend = two_chain_psbt(&group, &chaincode);
@@ -400,6 +401,7 @@ async fn wallet_sign_spends_every_stored_chain_over_the_network() {
         assert!(!refused.exists());
     }
 
+    store_version(&cosigner, &v1);
     store_version(&cosigner, &v2);
     let _co_signer = CoSigner::start(&cosigner, &npub, &relay_url, policy);
     let signed = dir.path().join("signed.psbt");
