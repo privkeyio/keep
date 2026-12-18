@@ -1710,7 +1710,6 @@ impl Keep {
         let versions = self.list_wallet_descriptor_versions(&group_pubkey)?;
         let known = match self.stored_wallet_chaincode(&group_pubkey)? {
             Some(stored) => {
-                let stored = stored.filter(|c| *c != legacy);
                 frost_bip32::check_held_share_versions(&group_pubkey, &versions, stored)?;
                 Some(stored)
             }
@@ -2210,24 +2209,37 @@ impl Keep {
     }
 
     /// Store a finalized wallet descriptor, associated with a FROST group.
-    /// Refused when its change half is on another chain than its receive
-    /// half, or when the group's shares are stored and it or a stored version
-    /// is on a chain that is neither theirs nor the group's legacy chain.
+    /// Refused when it or a version it leaves stored names another chain for
+    /// change than for receive, when it replaces a stored version of the
+    /// group's BIP-86 wallet with one on another chain, or when the group's
+    /// shares are stored and it or a stored version is on a chain that is
+    /// neither theirs nor the group's legacy chain.
     pub fn store_wallet_descriptor(&self, descriptor: &WalletDescriptor) -> Result<()> {
         if !self.is_unlocked() {
             return Err(KeepError::Locked);
         }
-        frost_bip32::check_wallet_descriptor_pair(
-            &descriptor.group_pubkey,
-            &descriptor.external_descriptor,
-            &descriptor.internal_descriptor,
-            &descriptor.network,
-        )?;
-        if let Some(held) = self.stored_wallet_chaincode(&descriptor.group_pubkey)? {
-            let mut versions = self.list_wallet_descriptor_versions(&descriptor.group_pubkey)?;
-            versions.retain(|d| d.version != descriptor.version);
-            versions.push(descriptor.clone());
-            frost_bip32::check_held_share_versions(&descriptor.group_pubkey, &versions, held)?;
+        let group = &descriptor.group_pubkey;
+        let mut versions = self.list_wallet_descriptor_versions(group)?;
+        let chain = |d: &WalletDescriptor| {
+            frost_bip32::bip86_wallet_chaincode(group, &d.external_descriptor, &d.network)
+        };
+        if let Some(replaced) = versions.iter().find(|d| d.version == descriptor.version) {
+            if let (Some(old), Some(new)) = (chain(replaced), chain(descriptor)) {
+                if old != new {
+                    return Err(KeepError::InvalidInput(format!(
+                        "version {} of this group's wallet descriptor is on another wallet \
+                         chain, so replacing it would strand that chain's funds. Store the new \
+                         wallet as a new version.",
+                        descriptor.version
+                    )));
+                }
+            }
+        }
+        versions.retain(|d| d.version != descriptor.version);
+        versions.push(descriptor.clone());
+        match self.stored_wallet_chaincode(group)? {
+            Some(held) => frost_bip32::check_held_share_versions(group, &versions, held)?,
+            None => frost_bip32::check_version_pairs(group, &versions)?,
         }
         self.storage.store_descriptor(descriptor)
     }
@@ -2540,12 +2552,12 @@ impl Keep {
                 .iter()
                 .find(|s| !s.path.is_empty() && s.chaincode == legacy)
                 .unwrap_or(first);
-            self.audit_event(AuditEventType::FrostSignFailed, |ev| {
+            self.audit_event_required(AuditEventType::FrostSignFailed, |ev| {
                 ev.with_group(group_pubkey)
                     .with_message_hash(&refused.sighash)
                     .with_success(false)
                     .with_reason(&refused.context)
-            });
+            })?;
             return Err(e);
         }
         let (threshold, decrypted) = self.local_threshold_shares(group_pubkey, &first.sighash)?;
@@ -4680,6 +4692,149 @@ mod tests {
             panic!("legacy shares with a version on another chain must not re-split")
         };
         assert!(e.to_string().contains("different wallet chain"), "{e}");
+    }
+
+    #[test]
+    fn a_stored_version_is_not_replaced_by_one_on_another_chain() {
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        let group = split_key(&mut keep, "migrating", frost::WalletChaincode::Random);
+        let own = keep.frost_wallet_chaincode(&group).unwrap().unwrap();
+        let legacy = crate::frost_bip32::legacy_chaincode(&group);
+        keep.store_wallet_descriptor(&bip86_version(&group, legacy, 1))
+            .unwrap();
+        keep.store_wallet_descriptor(&bip86_version(&group, own, 2))
+            .unwrap();
+
+        let Err(e) = keep.store_wallet_descriptor(&bip86_version(&group, own, 1)) else {
+            panic!("the legacy version must not be replaced by one on the group's own chain")
+        };
+        assert!(e.to_string().contains("new version"), "{e}");
+        let versions = keep.list_wallet_descriptor_versions(&group).unwrap();
+        assert_eq!(
+            versions[0].external_descriptor,
+            bip86_version(&group, legacy, 1).external_descriptor
+        );
+
+        let mut updated = bip86_version(&group, own, 2);
+        updated.created_at = 7;
+        keep.store_wallet_descriptor(&updated).unwrap();
+        keep.store_wallet_descriptor(&bip86_version(&group, own, 3))
+            .unwrap();
+        let versions = keep.list_wallet_descriptor_versions(&group).unwrap();
+        assert_eq!(versions.len(), 3);
+        assert_eq!(
+            versions[0].external_descriptor,
+            bip86_version(&group, legacy, 1).external_descriptor
+        );
+        assert_eq!(versions[1].created_at, 7);
+    }
+
+    #[test]
+    fn a_retained_version_whose_halves_disagree_blocks_writes_until_replaced() {
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        let group = split_key(&mut keep, "split", frost::WalletChaincode::Random);
+        let own = keep.frost_wallet_chaincode(&group).unwrap().unwrap();
+        let mut bad = bip86_version(&group, own, 1);
+        bad.internal_descriptor = bip86_version(&group, [8; 32], 1).internal_descriptor;
+        keep.storage.store_descriptor(&bad).unwrap();
+
+        let Err(e) = keep.store_wallet_descriptor(&bip86_version(&group, own, 2)) else {
+            panic!("a new version must not be stored beside one whose halves disagree")
+        };
+        assert!(e.to_string().contains("change descriptor"), "{e}");
+        let named = format!(
+            "version 1 of the wallet descriptor of group {0} has its change descriptor on \
+             another wallet chain than its receive descriptor. A stored version like this is \
+             deleted with `keep wallet delete --group {0}`.",
+            hex::encode(group)
+        );
+        assert_eq!(e.to_string(), format!("Invalid input: {named}"));
+        let before = stored_group_shares(&keep, &group);
+        let Err(e) = keep.frost_split("split", 2, 3, frost::WalletChaincode::Random) else {
+            panic!("a re-split must not run beside a version whose halves disagree")
+        };
+        assert!(e.to_string().contains("change descriptor"), "{e}");
+        assert_eq!(stored_group_shares(&keep, &group), before);
+        let export = keep.frost_export_share(&group, 1, "pass").unwrap();
+        keep.frost_delete_share(&group, 1).unwrap();
+        let Err(e) = keep.frost_import_share(&export, "pass", "imported") else {
+            panic!("an import must not run beside a version whose halves disagree")
+        };
+        assert!(e.to_string().contains("change descriptor"), "{e}");
+
+        keep.store_wallet_descriptor(&bip86_version(&group, own, 1))
+            .unwrap();
+        keep.frost_import_share(&export, "pass", "imported")
+            .unwrap();
+        keep.store_wallet_descriptor(&bip86_version(&group, own, 2))
+            .unwrap();
+
+        let watch_only = keep.generate_key("watch").unwrap();
+        let mut bad = bip86_version(&watch_only, [7; 32], 1);
+        bad.internal_descriptor = bip86_version(&watch_only, [8; 32], 1).internal_descriptor;
+        keep.storage.store_descriptor(&bad).unwrap();
+        let Err(e) = keep.store_wallet_descriptor(&bip86_version(&watch_only, [7; 32], 2)) else {
+            panic!("a watch-only version beside one whose halves disagree must be refused")
+        };
+        assert!(e.to_string().contains("change descriptor"), "{e}");
+        keep.store_wallet_descriptor(&bip86_version(&watch_only, [7; 32], 1))
+            .unwrap();
+        keep.store_wallet_descriptor(&bip86_version(&watch_only, [7; 32], 2))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_narrower_re_split_keeps_a_stored_legacy_chaincode_as_it_is() {
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        let group = split_key(&mut keep, "legacy", frost::WalletChaincode::Legacy);
+        let legacy = crate::frost_bip32::legacy_chaincode(&group);
+        let data_key = keep.get_data_key().unwrap();
+        for stored in keep.frost_list_shares().unwrap() {
+            let mut share = stored.decrypt(&data_key).unwrap();
+            share.metadata.wallet_chaincode = Some(legacy);
+            keep.storage
+                .store_share(&StoredShare::encrypt(&share, &data_key).unwrap())
+                .unwrap();
+        }
+
+        keep.frost_split("legacy", 2, 2, frost::WalletChaincode::Random)
+            .unwrap();
+        assert_eq!(keep.frost_wallet_chaincode(&group).unwrap(), Some(legacy));
+        assert!(stored_group_shares(&keep, &group)
+            .iter()
+            .all(|(_, chaincode, _)| *chaincode == Some(legacy)));
+    }
+
+    #[test]
+    fn a_legacy_chain_refusal_that_cannot_be_audited_reports_the_audit_failure() {
+        use crate::frost::taproot::{self, KeyPathSpendRequest, TaprootTweak};
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("keep");
+        let mut keep = test_keep(&path);
+        let random = keep
+            .frost_generate(2, 3, "random", frost::WalletChaincode::Random)
+            .unwrap();
+        let group = *random[0].group_pubkey();
+        let legacy = crate::frost_bip32::legacy_chaincode(&group);
+        let internal = taproot::internal_key(&group, &legacy, &[0, 1]).unwrap();
+        let request = KeyPathSpendRequest {
+            sighash: [1; 32],
+            path: vec![0, 1],
+            chaincode: legacy,
+            tweak: TaprootTweak::default(),
+            script_pubkey: TaprootTweak::default().script_pubkey(&internal).unwrap(),
+            context: "spend".into(),
+        };
+        let audit = path.join("audit.log");
+        std::fs::remove_file(&audit).unwrap();
+        std::fs::create_dir(&audit).unwrap();
+        let e = keep
+            .frost_sign_key_path_spends(&group, &[request])
+            .unwrap_err();
+        assert!(matches!(e, KeepError::AuditWriteFailed(_)), "{e}");
     }
 
     #[test]

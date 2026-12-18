@@ -1069,7 +1069,7 @@ pub(crate) enum FrostCommands {
         keep_original: bool,
         #[arg(
             long,
-            help = "Derive the wallet of a new group from the group's public key instead of a random chaincode. Anyone who knows the group's Nostr public key can see every address and transaction of this wallet. Needed only for a group that will include a keep-esp32 hardware signer until its firmware stores a chaincode. It picks the chain of a new group only: a group this vault already holds shares or a wallet of stays on its chain, and a group with its own chaincode cannot be converted to the legacy one."
+            help = "Derive the wallet of a new group from the group's public key instead of a random chaincode. Anyone who knows the group's Nostr public key can see every address and transaction of this wallet. Needed only for a group that will include a keep-esp32 hardware signer until its firmware stores a chaincode. It picks the chain of a new group only: a group this vault already holds shares or a wallet of stays on its chain, and a group with its own chaincode cannot be converted to the legacy one. Pass it as well to restore a legacy wallet this vault knows nothing of, such as splitting the original key of a legacy group with no share or wallet descriptor of it stored here, or the new shares get a random chaincode and a different wallet."
         )]
         legacy_chaincode: bool,
     },
@@ -1730,6 +1730,7 @@ mod tests {
             .to_string();
         assert!(help.contains("new group only"), "{help}");
         assert!(help.contains("cannot be converted"), "{help}");
+        assert!(help.contains("knows nothing of"), "{help}");
     }
 
     /// The admin commands and the bridge expect the gateway's own user, the

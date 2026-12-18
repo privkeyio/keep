@@ -341,6 +341,7 @@ async fn wallet_sign_spends_every_stored_chain_over_the_network() {
         let mut keep = keep_core::Keep::open(&requester).unwrap();
         keep.unlock(PASSWORD).unwrap();
         let own = keep.get_wallet_descriptor(&group).unwrap().unwrap();
+        keep.delete_wallet_descriptor(&group).unwrap();
         keep.lock();
         let export = keep_bitcoin::DescriptorExport::from_frost_wallet(
             &group,

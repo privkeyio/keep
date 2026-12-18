@@ -136,6 +136,9 @@ pub fn bip86_wallet_chaincode(
     // A multipath `<0;1>` descriptor names the receive then the change chain,
     // so each of its single-path descriptors must start on its own chain.
     let chains: &[u32] = if parsed.is_multipath() { &[0, 1] } else { &[0] };
+    if !crate::descriptor::multipath_has_two_branches(&parsed) {
+        return None;
+    }
     let singles = parsed.into_single_descriptors().ok()?;
     if singles.len() != chains.len() {
         return None;
@@ -1108,6 +1111,28 @@ mod tests {
         assert!(FrostWallet::new(group, chaincode, &multipath(&other), NET).is_err());
         assert!(wallet.add_older(&multipath(&other)).is_err());
         assert!(FrostWallet::new(group, chaincode, &ours.replace("<0;1>", "<1;0>"), NET).is_err());
+    }
+
+    /// A multipath key names exactly the receive and change chains, so one
+    /// with more branches is refused before it is expanded into a descriptor
+    /// per branch, which grows with the square of the branch count.
+    #[test]
+    fn a_multipath_key_with_more_than_two_branches_is_refused_unexpanded() {
+        let (_, group) = new_group();
+        let chaincode = [7u8; 32];
+        let single = DescriptorExport::from_frost_wallet(&group, &chaincode, None, NET).unwrap();
+        let body = single.external_descriptor().split('#').next().unwrap();
+        let branches = (0..20_000).map(|i| i.to_string()).collect::<Vec<_>>();
+        let wide = body.replace("/0/*", &format!("/<{}>/*", branches.join(";")));
+        let started = std::time::Instant::now();
+        assert_eq!(bip86_wallet_chaincode(&group, &wide, NET), None);
+        assert!(FrostWallet::new(group, chaincode, &wide, NET).is_err());
+        assert!(crate::descriptor::change_script_at_index(&wide, NET, 0).is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

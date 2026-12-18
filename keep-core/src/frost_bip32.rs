@@ -226,15 +226,48 @@ pub fn check_wallet_descriptor_pair(
     Ok(())
 }
 
+/// [`check_wallet_descriptor_pair`] for the wallet version `descriptor`,
+/// refused with the group and version named so the row can be found.
+pub fn check_version_pair(descriptor: &crate::wallet::WalletDescriptor) -> Result<()> {
+    check_wallet_descriptor_pair(
+        &descriptor.group_pubkey,
+        &descriptor.external_descriptor,
+        &descriptor.internal_descriptor,
+        &descriptor.network,
+    )
+    .map_err(|_| {
+        let group = hex::encode(descriptor.group_pubkey);
+        KeepError::InvalidInput(format!(
+            "version {} of the wallet descriptor of group {group} has its change descriptor on \
+             another wallet chain than its receive descriptor. A stored version like this is \
+             deleted with `keep wallet delete --group {group}`.",
+            descriptor.version
+        ))
+    })
+}
+
+/// [`check_version_pair`] over every version of `group_pubkey` among
+/// `versions`.
+pub fn check_version_pairs(
+    group_pubkey: &[u8; 32],
+    versions: &[crate::wallet::WalletDescriptor],
+) -> Result<()> {
+    versions
+        .iter()
+        .filter(|d| d.group_pubkey == *group_pubkey)
+        .try_for_each(check_version_pair)
+}
+
 /// Refuse a share of `group_pubkey` carrying `share_chaincode` when the
 /// group's stored BIP-86 wallet `versions` are on another chain or on several,
-/// so a watch-only legacy descriptor never puts the legacy chain in front of a
-/// share with its own.
+/// or name another chain for change than for receive, so a watch-only legacy
+/// descriptor never puts the legacy chain in front of a share with its own.
 pub fn check_share_on_versions_chain(
     group_pubkey: &[u8; 32],
     versions: &[crate::wallet::WalletDescriptor],
     share_chaincode: Option<[u8; 32]>,
 ) -> Result<()> {
+    check_version_pairs(group_pubkey, versions)?;
     let legacy = legacy_chaincode(group_pubkey);
     let share = share_chaincode.filter(|c| *c != legacy);
     match versions_wallet_chaincode(group_pubkey, versions)? {
@@ -250,13 +283,15 @@ pub fn check_share_on_versions_chain(
 
 /// Refuse a stored share of `group_pubkey` on `share_chaincode` when one of
 /// the group's stored BIP-86 wallet `versions` is on a chain that is neither
-/// the share's nor the group's legacy chain. A group migrating off the legacy
-/// chain holds versions on both, which signing supports.
+/// the share's nor the group's legacy chain, or names another chain for
+/// change than for receive. A group migrating off the legacy chain holds
+/// versions on both, which signing supports.
 pub fn check_held_share_versions(
     group_pubkey: &[u8; 32],
     versions: &[crate::wallet::WalletDescriptor],
     share_chaincode: Option<[u8; 32]>,
 ) -> Result<()> {
+    check_version_pairs(group_pubkey, versions)?;
     let legacy = legacy_chaincode(group_pubkey);
     let share = share_chaincode.unwrap_or(legacy);
     let off_chain = versions

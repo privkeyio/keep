@@ -3125,6 +3125,184 @@ fn test_wallet_sign_local_spends_the_groups_addresses() {
     assert_eq!(signed_key_path_inputs(&read_psbt(&signed)), vec![0, 1]);
 }
 
+/// Re-running `keep wallet descriptor` for a group moving off the legacy
+/// chain rewrites the version on its own chain, or adds one, and never
+/// replaces the legacy version.
+#[test]
+fn test_wallet_descriptor_keeps_a_stored_legacy_version() {
+    let bin = require_binary!();
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("frost-regenerate");
+    assert_success(&KeepCmd::new(&bin).path(&vault).args(["init"]).run());
+    let generated = KeepCmd::new(&bin)
+        .path(&vault)
+        .args([
+            "frost",
+            "generate",
+            "--threshold",
+            "2",
+            "--shares",
+            "3",
+            "--name",
+            "g",
+        ])
+        .run();
+    assert_success(&generated);
+    let npub = npub_in(&generated);
+    let group = keep_core::keys::npub_to_bytes(&npub).unwrap();
+    let legacy = keep_core::frost_bip32::legacy_chaincode(&group);
+    let legacy_external = keep_bitcoin::DescriptorExport::from_frost_wallet(
+        &group,
+        &legacy,
+        None,
+        keep_bitcoin::Network::Regtest,
+    )
+    .unwrap();
+    let legacy_v1 = keep_core::WalletDescriptor {
+        group_pubkey: group,
+        external_descriptor: legacy_external.descriptor.clone(),
+        internal_descriptor: legacy_external.internal_descriptor().unwrap(),
+        network: "regtest".into(),
+        created_at: 0,
+        device_registrations: Vec::new(),
+        policy_hash: [0; 32],
+        version: 1,
+        previous_descriptor_hash: None,
+        policy: None,
+    };
+    let stored = || {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        let own = keep.frost_wallet_chaincode(&group).unwrap().unwrap();
+        keep.list_wallet_descriptor_versions(&group)
+            .unwrap()
+            .into_iter()
+            .map(|d| {
+                let chain = keep_core::frost_bip32::bip86_wallet_chaincode(
+                    &group,
+                    &d.external_descriptor,
+                    &d.network,
+                );
+                (d.version, chain == Some(own))
+            })
+            .collect::<Vec<_>>()
+    };
+    {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        keep.store_wallet_descriptor(&legacy_v1).unwrap();
+    }
+    let regenerate = || {
+        KeepCmd::new(&bin)
+            .path(&vault)
+            .args([
+                "wallet",
+                "descriptor",
+                "--group",
+                &npub,
+                "--network",
+                "regtest",
+            ])
+            .run()
+    };
+    assert_success(&regenerate());
+    assert_eq!(stored(), vec![(1, false), (2, true)]);
+    assert_success(&regenerate());
+    assert_eq!(stored(), vec![(1, false), (2, true)]);
+    let mut keep = keep_core::Keep::open(&vault).unwrap();
+    keep.unlock(TEST_PASSWORD).unwrap();
+    assert_eq!(
+        keep.list_wallet_descriptor_versions(&group).unwrap()[0].external_descriptor,
+        legacy_v1.external_descriptor
+    );
+}
+
+/// `keep wallet descriptor` keeps a stored policy wallet, which cannot be
+/// derived again, and a version on another network, writing its wallet as a
+/// new version, and rewrites only its own version on the same network.
+#[test]
+fn test_wallet_descriptor_keeps_a_policy_wallet_and_other_networks() {
+    let bin = require_binary!();
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("frost-policy");
+    assert_success(&KeepCmd::new(&bin).path(&vault).args(["init"]).run());
+    let generated = KeepCmd::new(&bin)
+        .path(&vault)
+        .args([
+            "frost",
+            "generate",
+            "--threshold",
+            "2",
+            "--shares",
+            "3",
+            "--name",
+            "g",
+        ])
+        .run();
+    assert_success(&generated);
+    let npub = npub_in(&generated);
+    let group = keep_core::keys::npub_to_bytes(&npub).unwrap();
+    let policy = keep_core::WalletDescriptor {
+        group_pubkey: group,
+        external_descriptor: "wsh(policy/0/*)".into(),
+        internal_descriptor: "wsh(policy/1/*)".into(),
+        network: "regtest".into(),
+        created_at: 0,
+        device_registrations: Vec::new(),
+        policy_hash: [9; 32],
+        version: 1,
+        previous_descriptor_hash: None,
+        policy: None,
+    };
+    {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        keep.store_wallet_descriptor(&policy).unwrap();
+    }
+    let stored = || {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        let mut versions: Vec<_> = keep
+            .list_wallet_descriptor_versions(&group)
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.version, d.network, d.external_descriptor))
+            .collect();
+        versions.sort();
+        versions
+    };
+    let regenerate = |network: &str| {
+        let out = KeepCmd::new(&bin)
+            .path(&vault)
+            .args([
+                "wallet",
+                "descriptor",
+                "--group",
+                &npub,
+                "--network",
+                network,
+            ])
+            .run();
+        assert_success(&out);
+    };
+
+    regenerate("regtest");
+    let after_regtest = stored();
+    assert_eq!(after_regtest.len(), 2, "{after_regtest:?}");
+    assert_eq!(after_regtest[0].2, policy.external_descriptor);
+    assert_eq!(after_regtest[1].0, 2);
+
+    regenerate("testnet");
+    let after_testnet = stored();
+    assert_eq!(after_testnet.len(), 3, "{after_testnet:?}");
+    assert_eq!(after_testnet[..2], after_regtest[..]);
+    assert_eq!(after_testnet[2].0, 3);
+    assert_ne!(after_testnet[2].1, "regtest");
+
+    regenerate("regtest");
+    assert_eq!(stored(), after_testnet);
+}
+
 /// A group whose stored versions are on two chaincodes: `keep wallet sign`
 /// signs an input of each chain at the same path under its own chaincode, takes
 /// change only on the latest version's chain, and `keep signer getdescriptors`

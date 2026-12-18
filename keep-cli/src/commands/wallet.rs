@@ -574,7 +574,9 @@ pub fn cmd_wallet_descriptor(
                 .is_some_and(|chain| chain.is_some())
             {
                 return Err(KeepError::InvalidInput(
-                    "--legacy-chaincode was passed, but this group's stored wallet descriptor is                      on its own wallet chaincode. Delete it with `keep wallet delete --group                      <group>` before deriving the legacy wallet."
+                    "--legacy-chaincode was passed, but this group's stored wallet descriptor is \
+                     on its own wallet chaincode. Delete it with `keep wallet delete --group \
+                     <group>` before deriving the legacy wallet."
                         .into(),
                 ));
             }
@@ -611,6 +613,33 @@ pub fn cmd_wallet_descriptor(
 
     let canonical_network = net.to_string();
 
+    // The version of this chain on this network is rewritten in place. Any
+    // other stored version is kept and this one written after it, as a policy
+    // wallet cannot be derived again and an older chain still holds funds.
+    let versions = keep.list_wallet_descriptor_versions(&group_pubkey)?;
+    let same_chain = versions
+        .iter()
+        .filter(|d| {
+            d.network == canonical_network
+                && keep_core::frost_bip32::bip86_wallet_chaincode(
+                    &group_pubkey,
+                    &d.external_descriptor,
+                    &d.network,
+                ) == Some(chaincode)
+        })
+        .max_by_key(|d| d.version);
+    let latest = versions.iter().max_by_key(|d| d.version);
+    let (version, previous_descriptor_hash) = match (same_chain, latest) {
+        (Some(same), _) => (same.version, same.previous_descriptor_hash),
+        (None, Some(latest)) => (
+            latest.version.checked_add(1).ok_or_else(|| {
+                KeepError::InvalidInput("the wallet descriptor version is at its maximum".into())
+            })?,
+            Some(latest.canonical_hash()),
+        ),
+        (None, None) => (INITIAL_DESCRIPTOR_VERSION, None),
+    };
+
     let descriptor = WalletDescriptor {
         group_pubkey,
         external_descriptor: export.descriptor.clone(),
@@ -619,8 +648,8 @@ pub fn cmd_wallet_descriptor(
         created_at: now,
         device_registrations: Vec::new(),
         policy_hash: [0u8; 32],
-        version: INITIAL_DESCRIPTOR_VERSION,
-        previous_descriptor_hash: None,
+        version,
+        previous_descriptor_hash,
         policy: None,
     };
 
