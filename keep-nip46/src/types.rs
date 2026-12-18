@@ -182,11 +182,21 @@ pub trait ServerCallbacks: Send + Sync + 'static {
     /// this to write the snapshot to its relay-config storage so remembered
     /// grants survive a service restart.
     ///
-    /// Returns whether the grants were saved, or need no saving. A connect
-    /// paired on the connect secret whose grant was not saved is reported
-    /// through `on_log` with the action [`GRANT_NOT_SAVED`].
+    /// Returns whether the grants were saved, or need no saving.
     fn persist_permissions(&self, _grants: Vec<keep_core::relay::StoredBunkerPermission>) -> bool {
         true
+    }
+    /// [`Self::persist_permissions`] once `client` was paired on the connect
+    /// secret. An embedder that keeps a client list lists `client` in the
+    /// same write. Returns whether `client`'s grant was saved, so that a
+    /// restart restores it. One that was not is reported through `on_log`
+    /// with the action [`GRANT_NOT_SAVED`]. Default: `persist_permissions`.
+    fn persist_paired(
+        &self,
+        _client: &PublicKey,
+        grants: Vec<keep_core::relay::StoredBunkerPermission>,
+    ) -> bool {
+        self.persist_permissions(grants)
     }
     /// Called when the first app admitted on the connect secret has used it
     /// up, with that `used` secret and the `fresh` one that replaces it,

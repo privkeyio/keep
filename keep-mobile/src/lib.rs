@@ -7220,7 +7220,6 @@ impl KeepMobile {
         scope: &str,
         serving: impl FnOnce() -> bool,
     ) -> Result<(), KeepMobileError> {
-        let key = relay_config_key(Some(group));
         let _guard = self
             .relay_config_lock
             .lock()
@@ -7229,6 +7228,18 @@ impl KeepMobile {
             tracing::debug!("not persisting bunker grants from a stopped server");
             return Ok(());
         }
+        self.persist_bunker_permissions_locked(group, grants, scope)
+    }
+
+    /// [`Self::persist_bunker_permissions`] for a caller holding
+    /// `relay_config_lock` that checked the server still serves.
+    pub(crate) fn persist_bunker_permissions_locked(
+        &self,
+        group: &str,
+        grants: Vec<keep_core::relay::StoredBunkerPermission>,
+        scope: &str,
+    ) -> Result<(), KeepMobileError> {
+        let key = relay_config_key(Some(group));
         let mut stored = match persistence::load_relay_config(&self.storage, &key) {
             Ok(Some(c)) => c,
             Ok(None) => unsaved_relay_config(),
@@ -7260,11 +7271,21 @@ impl KeepMobile {
         group: &str,
         keep: impl Fn(Option<&nostr_sdk::PublicKey>) -> bool,
     ) -> Result<(), KeepMobileError> {
-        let key = relay_config_key(Some(group));
         let _guard = self
             .relay_config_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.retain_bunker_permissions_locked(group, keep)
+    }
+
+    /// [`Self::retain_bunker_permissions`] for a caller holding
+    /// `relay_config_lock`.
+    pub(crate) fn retain_bunker_permissions_locked(
+        &self,
+        group: &str,
+        keep: impl Fn(Option<&nostr_sdk::PublicKey>) -> bool,
+    ) -> Result<(), KeepMobileError> {
+        let key = relay_config_key(Some(group));
         let mut stored = match persistence::load_relay_config(&self.storage, &key) {
             Ok(Some(c)) => c,
             Ok(None) => return Ok(()),
