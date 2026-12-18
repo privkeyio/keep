@@ -146,9 +146,10 @@ pub enum ConnectAuthorization {
     /// Consumers that require explicit consent should NOT persist authorization
     /// for this case.
     AutoApproved,
-    /// An app still holding a live grant connected again without the connect
-    /// secret it used up, and keeps that grant. Nothing new was consented
-    /// to, so consumers should not persist or list on it.
+    /// An app still holding a live grant connected again and keeps that
+    /// grant. Reconnecting on a live grant neither requires nor consumes the
+    /// connect secret, whether or not one is presented. Nothing new was
+    /// consented to, so consumers should not persist or list the app on it.
     Readmitted,
 }
 

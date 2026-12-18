@@ -246,6 +246,9 @@ pub struct SignerHandler {
     /// the first app it admits uses it up and a fresh one takes its place.
     expected_secret: Option<std::sync::Mutex<Zeroizing<String>>>,
     reusable_secret: bool,
+    /// The secret was generated for this run and is given out only by it, so
+    /// spending it in memory is enough.
+    ephemeral_secret: bool,
     /// Told each fresh secret once it replaced a used one.
     secret_renewed: Option<SecretRenewed>,
     auto_approve: bool,
@@ -341,6 +344,7 @@ impl SignerHandler {
             new_conn_timestamps: Mutex::new(VecDeque::new()),
             expected_secret: None,
             reusable_secret: false,
+            ephemeral_secret: false,
             secret_renewed: None,
             auto_approve: false,
             connect_grant: Permission::DEFAULT,
@@ -362,6 +366,16 @@ impl SignerHandler {
 
     pub fn with_expected_secret(mut self, secret: String) -> Self {
         self.expected_secret = Some(std::sync::Mutex::new(Zeroizing::new(secret)));
+        self.ephemeral_secret = false;
+        self
+    }
+
+    /// [`Self::with_expected_secret`] for a secret generated for this run,
+    /// which no restart serves again, so with no callbacks to persist it a
+    /// connect may still spend it.
+    pub fn with_ephemeral_secret(mut self, secret: String) -> Self {
+        self = self.with_expected_secret(secret);
+        self.ephemeral_secret = true;
         self
     }
 
@@ -411,12 +425,17 @@ impl SignerHandler {
             return Err(KeepError::PermissionDenied("invalid secret".into()));
         }
         let next = Zeroizing::new(hex::encode(keep_core::crypto::try_random_bytes::<16>()?));
-        if let Some(cb) = &self.callbacks {
-            if !cb.persist_connect_secret(&current, &next) {
-                return Err(KeepError::PermissionDenied(
-                    "the connect secret could not be renewed".into(),
-                ));
-            }
+        // With no callbacks a configured secret is spent in memory only, and
+        // a restart would serve it again, so it is refused as the default
+        // `persist_connect_secret` refuses it.
+        let renewed = match &self.callbacks {
+            Some(cb) => cb.persist_connect_secret(&current, &next),
+            None => self.ephemeral_secret,
+        };
+        if !renewed {
+            return Err(KeepError::PermissionDenied(
+                "the connect secret could not be renewed".into(),
+            ));
         }
         *current = next.clone();
         Ok(Some(next))
@@ -2083,7 +2102,7 @@ mod tests {
         let permissions = Arc::new(Mutex::new(PermissionManager::new()));
         let audit = Arc::new(Mutex::new(AuditLog::new(100)));
         let handler = SignerHandler::new(keyring, Arc::clone(&permissions), audit, None)
-            .with_expected_secret("connect-secret".into())
+            .with_ephemeral_secret("connect-secret".into())
             .with_connect_grant(Permission::GET_PUBLIC_KEY | Permission::SIGN_EVENT)
             .with_connect_auto_approve_kinds(HashSet::from([NIP98_HTTP_AUTH]));
 
@@ -2159,7 +2178,7 @@ mod tests {
         let permissions = Arc::new(Mutex::new(PermissionManager::new()));
         let audit = Arc::new(Mutex::new(AuditLog::new(100)));
         let handler = SignerHandler::new(keyring, Arc::clone(&permissions), audit, None)
-            .with_expected_secret("s3cret".into());
+            .with_ephemeral_secret("s3cret".into());
         let app = Keys::generate().public_key();
         handler
             .handle_connect(
@@ -2183,7 +2202,7 @@ mod tests {
         let permissions = Arc::new(Mutex::new(PermissionManager::new()));
         let audit = Arc::new(Mutex::new(AuditLog::new(100)));
         let handler = SignerHandler::new(keyring, Arc::clone(&permissions), audit, None)
-            .with_expected_secret("s3cret".into())
+            .with_ephemeral_secret("s3cret".into())
             .with_connect_grant(Permission::GET_PUBLIC_KEY | Permission::SIGN_EVENT)
             .with_connect_auto_approve_kinds(HashSet::from([Kind::TextNote]));
         let connected = Keys::generate().public_key();
@@ -2435,7 +2454,7 @@ mod tests {
         let permissions = Arc::new(Mutex::new(PermissionManager::new()));
         let audit = Arc::new(Mutex::new(AuditLog::new(100)));
         let handler = SignerHandler::new(keyring, permissions, audit, None)
-            .with_expected_secret("correct_secret_value".into());
+            .with_ephemeral_secret("correct_secret_value".into());
         let app = Keys::generate().public_key();
         assert_eq!(
             handler
@@ -2885,13 +2904,53 @@ mod tests {
         let permissions = Arc::new(Mutex::new(PermissionManager::new()));
         let audit = Arc::new(Mutex::new(AuditLog::new(100)));
         let handler = SignerHandler::new(keyring, permissions, audit, None)
-            .with_expected_secret("correct_secret_value".into());
+            .with_ephemeral_secret("correct_secret_value".into());
 
         let app_pubkey = Keys::generate().public_key();
         let result = handler
             .handle_connect(app_pubkey, None, Some("correct_secret_value".into()), None)
             .await;
         assert!(result.is_ok());
+    }
+
+    // With no callbacks to persist a renewal, a configured secret would be
+    // served again after a restart, so a connect on it is refused and the
+    // secret stays.
+    #[tokio::test]
+    async fn a_configured_secret_with_no_callbacks_admits_nothing() {
+        let handler = SignerHandler::new(
+            setup_keyring(),
+            Arc::new(Mutex::new(PermissionManager::new())),
+            Arc::new(Mutex::new(AuditLog::new(100))),
+            None,
+        )
+        .with_expected_secret("configured".into());
+        let app_pubkey = Keys::generate().public_key();
+        assert!(handler
+            .handle_connect(app_pubkey, None, Some("configured".into()), None)
+            .await
+            .is_err());
+        assert!(!handler.permissions.lock().await.is_connected(&app_pubkey));
+        assert_eq!(handler.connect_secret().unwrap().as_str(), "configured");
+    }
+
+    // A secret generated for this run is given out by no other, so with no
+    // callbacks it is still spent in memory and admits its app.
+    #[tokio::test]
+    async fn an_ephemeral_secret_with_no_callbacks_is_spent_in_memory() {
+        let handler = SignerHandler::new(
+            setup_keyring(),
+            Arc::new(Mutex::new(PermissionManager::new())),
+            Arc::new(Mutex::new(AuditLog::new(100))),
+            None,
+        )
+        .with_ephemeral_secret("generated".into());
+        let app_pubkey = Keys::generate().public_key();
+        assert!(handler
+            .handle_connect(app_pubkey, None, Some("generated".into()), None)
+            .await
+            .is_ok());
+        assert_ne!(handler.connect_secret().unwrap().as_str(), "generated");
     }
 
     #[tokio::test]

@@ -291,7 +291,7 @@ fn finalize_handler(
     if config.auto_approve && config.expected_secret.is_none() {
         let secret = hex::encode(keep_core::crypto::try_random_bytes::<16>()?);
         warn!("headless mode: bunker secret required for authentication");
-        handler = handler.with_expected_secret(secret);
+        handler = handler.with_ephemeral_secret(secret);
     } else if let Some(ref secret) = config.expected_secret {
         // Surfaced in the bunker URL so clients, which require it in the
         // connect handshake, can authenticate.
