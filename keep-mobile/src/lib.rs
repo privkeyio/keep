@@ -2362,6 +2362,8 @@ impl KeepMobile {
         let config = CoreThresholdConfig::new(threshold, total_shares)?;
         let dealer = TrustedDealer::new(config);
         let (mut shares, _) = dealer.split_existing(&secret, &name)?;
+        // With no share or wallet of the group stored here, the split gets a
+        // fresh random chain, so a repeat split elsewhere names another wallet.
         if let Some(first) = shares.first() {
             if let Some(known) = self.known_wallet_chaincode(&first.metadata.group_pubkey)? {
                 for share in &mut shares {
@@ -4890,6 +4892,7 @@ impl KeepMobile {
         let mut prepared_descriptors: Vec<WalletDescriptorInfo> = Vec::new();
         let mut prepared_relays: Vec<(String, persistence::StoredRelayConfig)> = Vec::new();
         let mut prepared_health: Vec<KeyHealthStatusInfo> = Vec::new();
+        let mut prepared_chains: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
 
         for bs in &decrypted.shares {
             if bs.ciphersuite != keep_core::frost::Ciphersuite::Secp256k1Tr {
@@ -4968,6 +4971,7 @@ impl KeepMobile {
             let serialized = serde_json::to_vec(&stored)
                 .map_err(|e| KeepMobileError::StorageError { msg: e.to_string() })?;
 
+            prepared_chains.push((group_pubkey_32, share_meta.wallet_chaincode));
             prepared_shares.push((group_hex, serialized, metadata));
         }
 
@@ -5007,6 +5011,10 @@ impl KeepMobile {
             let serialized = serde_json::to_vec(&stored)
                 .map_err(|e| KeepMobileError::StorageError { msg: e.to_string() })?;
 
+            prepared_chains.push((
+                bytes_to_32(&metadata_info.group_pubkey, "group pubkey")?,
+                None,
+            ));
             prepared_keys.push((group_hex, serialized, metadata_info));
         }
 
@@ -5125,6 +5133,12 @@ impl KeepMobile {
                     msg: format!("key/share already exists for group {group_hex}"),
                 });
             }
+        }
+        // Against the wallet versions stored here before this restore writes
+        // any, so a share never joins a group whose stored wallet is on
+        // another chain.
+        for (group, chaincode) in &prepared_chains {
+            self.check_share_on_stored_chain(group, *chaincode)?;
         }
 
         // The proxy and kill switch govern every account on the device, so a
@@ -7821,6 +7835,8 @@ impl KeepMobile {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.refuse_listed_share(&group_pubkey_hex, &metadata_info, false)?;
+            let group = bytes_to_32(&metadata_info.group_pubkey, "group pubkey")?;
+            self.check_share_on_stored_chain(&group, None)?;
             self.ensure_share_capacity()?;
             self.erase_pending_before_import(&group_pubkey_hex)?;
             self.storage.store_share_by_key(
@@ -8605,6 +8621,21 @@ impl KeepMobile {
         })
     }
 
+    /// Refuse a share of `group` on `chaincode` when the group's stored BIP-86
+    /// wallet versions are on another chain or on several, as keep-core's
+    /// import does, so no share write puts the group on two wallet chains.
+    fn check_share_on_stored_chain(
+        &self,
+        group: &[u8; 32],
+        chaincode: Option<[u8; 32]>,
+    ) -> Result<(), KeepMobileError> {
+        Ok(keep_core::frost_bip32::check_share_on_versions_chain(
+            group,
+            &self.stored_wallet_versions(group)?,
+            chaincode,
+        )?)
+    }
+
     /// The wallet chain a split of `group` stays on: the stored share's,
     /// otherwise the one the stored BIP-86 wallet versions are on, `Some(None)`
     /// for the legacy chain, or `None` for a group this device knows nothing of.
@@ -8617,9 +8648,13 @@ impl KeepMobile {
             Ok(data) => {
                 let share = Self::share_package_from_record(&key, &Zeroizing::new(data))?;
                 let legacy = keep_core::frost_bip32::legacy_chaincode(group);
-                Ok(Some(
-                    share.metadata.wallet_chaincode.filter(|c| *c != legacy),
-                ))
+                let own = share.metadata.wallet_chaincode.filter(|c| *c != legacy);
+                keep_core::frost_bip32::check_held_share_versions(
+                    group,
+                    &self.stored_wallet_versions(group)?,
+                    own,
+                )?;
+                Ok(Some(own))
             }
             Err(KeepMobileError::StorageNotFound) => {
                 Ok(keep_core::frost_bip32::versions_wallet_chaincode(
@@ -8688,9 +8723,8 @@ impl KeepMobile {
         if self.refuse_listed_share(&group_pubkey_hex, &metadata, own)? {
             return self.landed_share(&group_pubkey_hex, &key_package_bytes, &pubkey_package_bytes);
         }
-        keep_core::frost_bip32::check_share_on_versions_chain(
+        self.check_share_on_stored_chain(
             &share.metadata.group_pubkey,
-            &self.stored_wallet_versions(&share.metadata.group_pubkey)?,
             share.metadata.wallet_chaincode,
         )?;
         // Writing a stored share again is refused above, so only a new group
@@ -11095,14 +11129,140 @@ mod import_teardown_tests {
             vec![Some([0x42u8; 32]); 3]
         );
         persistence::persist_descriptor(&storage, &bip86_on(&group, &legacy, 2)).unwrap();
-        let Err(e) = mobile.frost_split(secret_hex, 2, 3, "split".into(), SPLIT_PASSPHRASE.into())
-        else {
+        let Err(e) = mobile.frost_split(
+            secret_hex.clone(),
+            2,
+            3,
+            "split".into(),
+            SPLIT_PASSPHRASE.into(),
+        ) else {
             panic!("versions on two chains must be refused")
         };
         assert!(
             format!("{e:?}").contains("different wallet chains"),
             "{e:?}"
         );
+
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        mobile
+            .store_share_package(&legacy_shares[0], false)
+            .unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &[0x42u8; 32], 1)).unwrap();
+        let Err(e) = mobile.frost_split(
+            secret_hex.clone(),
+            2,
+            3,
+            "split".into(),
+            SPLIT_PASSPHRASE.into(),
+        ) else {
+            panic!("a stored version off the stored share's chain must be refused")
+        };
+        assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &legacy, 2)).unwrap();
+        let Err(e) = mobile.frost_split(
+            secret_hex.clone(),
+            2,
+            3,
+            "split".into(),
+            SPLIT_PASSPHRASE.into(),
+        ) else {
+            panic!("a version on a third chain must be refused with a share stored")
+        };
+        assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
+
+        let migrating = dealt(&secret, keep_core::frost::WalletChaincode::Random);
+        let own = migrating[0].metadata.wallet_chaincode.unwrap();
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        mobile.store_share_package(&migrating[0], false).unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &legacy, 1)).unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &own, 2)).unwrap();
+        assert_eq!(split_chaincodes(&mobile, &secret_hex), vec![Some(own); 3]);
+    }
+
+    fn backup_of_share(share: &SharePackage) -> Vec<u8> {
+        let backup_share = keep_core::backup::BackupShare {
+            identifier: share.metadata.identifier,
+            threshold: share.metadata.threshold,
+            total_shares: share.metadata.total_shares,
+            group_pubkey: hex::encode(share.metadata.group_pubkey),
+            name: "restored".into(),
+            created_at: 0,
+            last_used: None,
+            sign_count: 0,
+            did_backup: true,
+            key_package: hex::encode(share.key_package().unwrap().serialize().unwrap()),
+            pubkey_package: hex::encode(share.pubkey_package().unwrap().serialize().unwrap()),
+            ciphersuite: Default::default(),
+            group_subkey_secret: None,
+            wallet_chaincode: share.metadata.wallet_chaincode.map(hex::encode),
+        };
+        keep_core::backup::create_backup_from_data(
+            vec![],
+            vec![backup_share],
+            vec![],
+            vec![],
+            vec![],
+            keep_core::backup::BackupConfig {
+                kill_switch: false,
+                proxy: None,
+            },
+            vec![],
+            SPLIT_PASSPHRASE,
+        )
+        .unwrap()
+    }
+
+    // A restore and a direct key import hold the share they write to the
+    // group's stored wallet chain, as a share import does: a mismatch is
+    // refused before anything is written, and a match goes through.
+    #[test]
+    fn a_restore_or_key_import_off_a_stored_wallets_chain_is_refused() {
+        let shares = dealt(&[0x44u8; 32], keep_core::frost::WalletChaincode::Random);
+        let group = *shares[0].group_pubkey();
+        let own = shares[0].metadata.wallet_chaincode.unwrap();
+        let legacy = keep_core::frost_bip32::legacy_chaincode(&group);
+        let backup = backup_of_share(&shares[0]);
+
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &legacy, 1)).unwrap();
+        let Err(e) = mobile.restore_backup(backup.clone(), SPLIT_PASSPHRASE.into()) else {
+            panic!("a restored share off the stored wallet's chain must be refused")
+        };
+        assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
+        assert!(matches!(
+            storage.load_share_by_key(hex::encode(group)),
+            Err(KeepMobileError::StorageNotFound)
+        ));
+        mobile.wallet_descriptor_delete(hex::encode(group)).unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &own, 1)).unwrap();
+        mobile
+            .restore_backup(backup, SPLIT_PASSPHRASE.into())
+            .unwrap();
+        assert!(storage.load_share_by_key(hex::encode(group)).is_ok());
+
+        let secret = [0x55u8; 32];
+        let (_, _, vk) = KeepMobile::build_nsec_packages(&secret).unwrap();
+        let key_group: [u8; 32] = vk[1..33].try_into().unwrap();
+        let key_legacy = keep_core::frost_bip32::legacy_chaincode(&key_group);
+        persistence::persist_descriptor(&storage, &bip86_on(&key_group, &[0x42u8; 32], 1)).unwrap();
+        let Err(e) = mobile.do_import_nsec(&hex::encode(secret), "key".into(), None) else {
+            panic!("a key off the stored wallet's chain must be refused")
+        };
+        assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
+        assert!(matches!(
+            storage.load_share_by_key(hex::encode(key_group)),
+            Err(KeepMobileError::StorageNotFound)
+        ));
+        mobile
+            .wallet_descriptor_delete(hex::encode(key_group))
+            .unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&key_group, &key_legacy, 1)).unwrap();
+        mobile
+            .do_import_nsec(&hex::encode(secret), "key".into(), None)
+            .unwrap();
     }
 }
 

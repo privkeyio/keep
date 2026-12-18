@@ -1069,7 +1069,7 @@ pub(crate) enum FrostCommands {
         keep_original: bool,
         #[arg(
             long,
-            help = "Derive the wallet from the group's public key instead of a random chaincode. Anyone who knows the group's Nostr public key can see every address and transaction of this wallet. Needed only for a group that will include a keep-esp32 hardware signer until its firmware stores a chaincode."
+            help = "Derive the wallet of a new group from the group's public key instead of a random chaincode. Anyone who knows the group's Nostr public key can see every address and transaction of this wallet. Needed only for a group that will include a keep-esp32 hardware signer until its firmware stores a chaincode. It picks the chain of a new group only: a group this vault already holds shares or a wallet of stays on its chain, and a group with its own chaincode cannot be converted to the legacy one."
         )]
         legacy_chaincode: bool,
     },
@@ -1713,6 +1713,24 @@ pub(crate) enum BitcoinCommands {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn split_legacy_chaincode_help_names_its_reach() {
+        let mut cli = Cli::command();
+        let split = cli
+            .find_subcommand_mut("frost")
+            .unwrap()
+            .find_subcommand_mut("split")
+            .unwrap();
+        let help = split
+            .get_arguments()
+            .find(|a| a.get_id() == "legacy_chaincode")
+            .and_then(|a| a.get_help())
+            .unwrap()
+            .to_string();
+        assert!(help.contains("new group only"), "{help}");
+        assert!(help.contains("cannot be converted"), "{help}");
+    }
 
     /// The admin commands and the bridge expect the gateway's own user, the
     /// one its systemd unit runs it as.

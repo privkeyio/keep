@@ -319,9 +319,15 @@ impl FrostWallet {
                     "the descriptor's chaincode is not the wallet's".into(),
                 ));
             }
-            if descriptor_address_at_index(external_descriptor, self.network, 0)?.script_pubkey()
-                != self.bip86_script(&chaincode, &[0, 0])?
-            {
+            // A multipath `<0;1>` descriptor has no single address, so each of
+            // its branches is checked against its own chain.
+            let ours = if parsed.is_multipath() {
+                bip86_wallet_chaincode(&self.group, body, self.network) == Some(chaincode)
+            } else {
+                descriptor_address_at_index(external_descriptor, self.network, 0)?.script_pubkey()
+                    == self.bip86_script(&chaincode, &[0, 0])?
+            };
+            if !ours {
                 return Err(BitcoinError::Descriptor(
                     "the descriptor is not this group's wallet".into(),
                 ));
@@ -1078,6 +1084,33 @@ mod tests {
     }
 
     #[test]
+    fn a_multipath_version_is_the_groups_wallet() {
+        let (_, group) = new_group();
+        let (_, other) = new_group();
+        let chaincode = [7u8; 32];
+        let multipath = |group: &[u8; 32]| {
+            DescriptorExport::from_frost_wallet(group, &chaincode, None, NET)
+                .unwrap()
+                .external_descriptor()
+                .split('#')
+                .next()
+                .unwrap()
+                .replace("/0/*", "/<0;1>/*")
+        };
+        let ours = multipath(&group);
+        assert!(ours.contains("/<0;1>/*"), "{ours}");
+        let mut wallet = FrostWallet::new(group, chaincode, &ours, NET).unwrap();
+        assert_eq!(wallet.change_chain, Some(chaincode));
+        wallet.add_older(&ours).unwrap();
+        let single = DescriptorExport::from_frost_wallet(&group, &chaincode, None, NET).unwrap();
+        FrostWallet::new(group, chaincode, single.external_descriptor(), NET).unwrap();
+
+        assert!(FrostWallet::new(group, chaincode, &multipath(&other), NET).is_err());
+        assert!(wallet.add_older(&multipath(&other)).is_err());
+        assert!(FrostWallet::new(group, chaincode, &ours.replace("<0;1>", "<1;0>"), NET).is_err());
+    }
+
+    #[test]
     fn the_wallet_derives_its_outputs_under_its_own_chaincode() {
         let (shares, group) = new_group();
         let chaincode = [7u8; 32];
@@ -1671,7 +1704,25 @@ mod tests {
             format!("tr({xpub}/<0;2>/*)"),
             format!("tr({xpub}/<0;1;2>/*)"),
             format!("tr({xpub}/<0;1>/0)"),
+            format!("tr({xpub}/00/*)"),
+            format!("tr([{fingerprint}]{xpub}/<00;01>/*)"),
+            format!("tr({xpub}/<01;00>/*)"),
+            format!("tr({xpub}/0h/*)"),
+            format!("tr({xpub}/0/*h)"),
+            format!("tr({xpub}/5/0/*)"),
+            format!("tr([{fingerprint}/]{xpub}/0/*)"),
+            format!(" tr({xpub}/0/*)"),
+            format!("tr({xpub}/0/*) "),
         ];
+        for equivalent in [
+            format!("tr({xpub}/00/*)"),
+            format!("tr([{fingerprint}]{xpub}/<00;01>/*)"),
+        ] {
+            assert!(
+                is_legacy_bip86_wallet(&group, &equivalent, "regtest"),
+                "{equivalent}"
+            );
+        }
         let multipath = format!("tr([{fingerprint}/86'/1'/0']{xpub}/<0;1>/*)");
         assert!(is_legacy_bip86_wallet(&group, &multipath, "regtest"));
         assert_eq!(

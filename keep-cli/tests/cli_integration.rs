@@ -3150,45 +3150,45 @@ fn test_wallet_sign_local_spends_every_stored_chain() {
             "3",
             "--name",
             "g",
-            "--legacy-chaincode",
         ])
         .run();
     assert_success(&generated);
     let npub = npub_in(&generated);
     let group = keep_core::keys::npub_to_bytes(&npub).unwrap();
-    assert_success(
-        &KeepCmd::new(&bin)
-            .path(&vault)
-            .args([
-                "wallet",
-                "descriptor",
-                "--group",
-                &npub,
-                "--network",
-                "regtest",
-            ])
-            .run(),
-    );
 
-    let chaincode = [7u8; 32];
-    let (v1, v2) = {
+    // A group migrating off the legacy chain: its shares carry their own
+    // chaincode, v1 is the legacy wallet and v2 the wallet on its own chain.
+    let (chaincode, v1, v2) = {
         let mut keep = keep_core::Keep::open(&vault).unwrap();
         keep.unlock(TEST_PASSWORD).unwrap();
-        let v1 = keep.get_wallet_descriptor(&group).unwrap().unwrap();
-        let export = keep_bitcoin::DescriptorExport::from_frost_wallet(
-            &group,
-            &chaincode,
-            None,
-            keep_bitcoin::Network::Regtest,
-        )
-        .unwrap();
-        let mut v2 = v1.clone();
-        v2.external_descriptor = export.descriptor.clone();
-        v2.internal_descriptor = export.internal_descriptor().unwrap();
-        v2.version = v1.version + 1;
+        let chaincode = keep.frost_wallet_chaincode(&group).unwrap().unwrap();
+        let version = |chaincode: &[u8; 32], version: u32| {
+            let export = keep_bitcoin::DescriptorExport::from_frost_wallet(
+                &group,
+                chaincode,
+                None,
+                keep_bitcoin::Network::Regtest,
+            )
+            .unwrap();
+            keep_core::WalletDescriptor {
+                group_pubkey: group,
+                external_descriptor: export.descriptor.clone(),
+                internal_descriptor: export.internal_descriptor().unwrap(),
+                network: "regtest".into(),
+                created_at: 0,
+                device_registrations: Vec::new(),
+                policy_hash: [0; 32],
+                version,
+                previous_descriptor_hash: None,
+                policy: None,
+            }
+        };
+        let v1 = version(&keep_core::frost_bip32::legacy_chaincode(&group), 1);
+        let v2 = version(&chaincode, 2);
+        keep.store_wallet_descriptor(&v1).unwrap();
         keep.store_wallet_descriptor(&v2).unwrap();
         keep.lock();
-        (v1, v2)
+        (chaincode, v1, v2)
     };
     assert!(v2.external_descriptor.starts_with("tr(["));
     assert!(!v2.external_descriptor.contains("86'"));
