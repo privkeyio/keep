@@ -15,6 +15,11 @@ pub const NIP98_HTTP_AUTH: Kind = Kind::Custom(27235);
 /// clamp and the authoritative `grant_kind_for` write-path cap.
 pub const NIP98_MAX_REMEMBER_SECS: u64 = 600;
 
+/// The `on_log` action for a connect paired on the connect secret whose
+/// grant could not be saved: the app is connected, but a restart will not
+/// restore it, so it must pair again then.
+pub const GRANT_NOT_SAVED: &str = "grant_not_saved";
+
 #[derive(Debug, Clone)]
 pub struct LogEvent {
     pub app: String,
@@ -141,6 +146,11 @@ pub enum ConnectAuthorization {
     /// Consumers that require explicit consent should NOT persist authorization
     /// for this case.
     AutoApproved,
+    /// An app still holding a live grant connected again and keeps that
+    /// grant. Reconnecting on a live grant neither requires nor consumes the
+    /// connect secret, whether or not one is presented. Nothing new was
+    /// consented to, so consumers should not persist or list the app on it.
+    Readmitted,
 }
 
 /// The clients the consumer lists as connected, which decides who a connect
@@ -171,7 +181,34 @@ pub trait ServerCallbacks: Send + Sync + 'static {
     /// and the CLI manage persistence out-of-band; the mobile bunker overrides
     /// this to write the snapshot to its relay-config storage so remembered
     /// grants survive a service restart.
-    fn persist_permissions(&self, _grants: Vec<keep_core::relay::StoredBunkerPermission>) {}
+    ///
+    /// Returns whether the grants were saved, or need no saving.
+    fn persist_permissions(&self, _grants: Vec<keep_core::relay::StoredBunkerPermission>) -> bool {
+        true
+    }
+    /// [`Self::persist_permissions`] once `client` was paired on the connect
+    /// secret. An embedder that keeps a client list lists `client` in the
+    /// same write. Returns whether `client`'s grant was saved, so that a
+    /// restart restores it. One that was not is reported through `on_log`
+    /// with the action [`GRANT_NOT_SAVED`]. Default: `persist_permissions`.
+    fn persist_paired(
+        &self,
+        _client: &PublicKey,
+        grants: Vec<keep_core::relay::StoredBunkerPermission>,
+    ) -> bool {
+        self.persist_permissions(grants)
+    }
+    /// Called when the first app admitted on the connect secret has used it
+    /// up, with that `used` secret and the `fresh` one that replaces it,
+    /// before that app is admitted. A record shared by more than one engine
+    /// is written only while it still holds `used`, so two engines cannot
+    /// each spend the same secret. Returning `false` refuses the connect and
+    /// keeps the old secret. Default `false`, so an embedder that keeps no record refuses
+    /// rather than serving a used secret again after a restart. One that
+    /// serves a fresh secret on every start can accept it in memory.
+    fn persist_connect_secret(&self, _used: &str, _fresh: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]

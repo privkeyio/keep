@@ -173,9 +173,9 @@ pub struct AppPermission {
     #[serde(default)]
     pub explicitly_remembered: bool,
     /// Set once the user paired this app by approving its `nostrconnect://`
-    /// request. It never held the connect secret, so it could not connect
-    /// again after a restart: it is persisted and restored on that approval
-    /// alone.
+    /// request, or once it was admitted on a single-use connect secret.
+    /// Neither app holds a secret it can connect with again after a restart,
+    /// so it is persisted and restored on that pairing alone.
     #[serde(default)]
     pub paired: bool,
 }
@@ -448,6 +448,13 @@ impl PermissionManager {
     #[allow(dead_code)]
     pub fn is_connected(&self, pubkey: &PublicKey) -> bool {
         self.apps.contains_key(pubkey)
+    }
+
+    /// Whether `pubkey` holds a grant that has not expired.
+    pub fn is_live(&self, pubkey: &PublicKey) -> bool {
+        self.apps
+            .get(pubkey)
+            .is_some_and(|app| !app.duration.is_expired(app.connected_at))
     }
 
     /// Decide a request without prompting, or say that prompting is needed.
