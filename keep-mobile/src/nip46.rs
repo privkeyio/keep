@@ -548,6 +548,24 @@ impl CallbackBridge {
             remember: RememberDuration::JustThisTime,
         }
     }
+
+    /// Whether this server may still write for its account: serving, not
+    /// torn down, and still the engine the last start published. A later
+    /// start on any handler supersedes it. A secret spend reads this under
+    /// `bunker_config_lock` and a grant write under `relay_config_lock`, and
+    /// a publish holds both while it swaps the live engine, so each write
+    /// either lands before that swap or is refused.
+    fn is_live_engine(&self) -> bool {
+        self.serving.load(Ordering::Acquire)
+            && *self.mobile.live_generation.borrow() == self.generation
+            && self
+                .mobile
+                .live_bunker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|live| Arc::ptr_eq(&live.serving, &self.serving))
+    }
 }
 
 impl ServerCallbacks for CallbackBridge {
@@ -655,7 +673,7 @@ impl ServerCallbacks for CallbackBridge {
         };
 
         match answered {
-            Ok(_) if *self.mobile.live_generation.borrow() != self.generation => {
+            Ok(_) if !self.is_live_engine() => {
                 tracing::warn!(
                     "Refusing {asked_for} from {asked_by}: the share changed while it was asked"
                 );
@@ -701,19 +719,27 @@ impl ServerCallbacks for CallbackBridge {
         }
     }
 
+    /// Writes nothing once this server is stopped or superseded, and then
+    /// reports the grants as not saved, so a stale snapshot never replaces
+    /// the live engine's and no revoked grant comes back.
     fn persist_permissions(&self, grants: Vec<keep_core::relay::StoredBunkerPermission>) -> bool {
-        let serving = || {
-            self.serving.load(Ordering::Acquire)
-                && *self.mobile.live_generation.borrow() == self.generation
+        let skipped = std::cell::Cell::new(false);
+        let live = || {
+            let live = self.is_live_engine();
+            skipped.set(!live);
+            live
         };
         if let Err(e) =
             self.mobile
-                .persist_bunker_permissions(&self.group, grants, &self.grant_scope, serving)
+                .persist_bunker_permissions(&self.group, grants, &self.grant_scope, live)
         {
             tracing::warn!("failed to persist bunker permissions: {e}");
             return false;
         }
-        if let Err(e) = clear_pending_revokes(&self.mobile, &self.group, serving) {
+        if skipped.get() {
+            return false;
+        }
+        if let Err(e) = clear_pending_revokes(&self.mobile, &self.group, live) {
             tracing::warn!("failed to clear finished revokes: {e}");
         }
         true
@@ -722,14 +748,12 @@ impl ServerCallbacks for CallbackBridge {
     /// Stores the secret replacing the one an app used up, under the config
     /// lock a rotate and a revoke write under, so a restart and the next
     /// bunker URL carry it. Refused once this server no longer serves the
-    /// active account, which leaves the record to whatever stopped it, and
-    /// once the record no longer holds `used`, as when another engine on the
-    /// account spent it first.
+    /// active account or a later start superseded it, which leaves the
+    /// record to whatever stopped it, and once the record no longer holds
+    /// `used`, as when another engine on the account spent it first.
     fn persist_connect_secret(&self, used: &str, fresh: &str) -> bool {
         let written = with_bunker_config(&self.mobile, &self.group, |stored| {
-            let serving = self.serving.load(Ordering::Acquire)
-                && *self.mobile.live_generation.borrow() == self.generation;
-            if !serving
+            if !self.is_live_engine()
                 || self.mobile.active_bunker_group()?.as_deref() != Some(&self.group)
                 || stored.connect_secret.as_deref() != Some(used)
             {
@@ -1114,7 +1138,10 @@ impl BunkerHandler {
 
     /// Publish a started server, making its engine the one revokes reach and
     /// its `serving` flag the one `stop_bunker` clears, unless a stop came while
-    /// it was starting. `account`, the group a start serves, is refused with
+    /// it was starting. The engine it replaces, through any handler, stops
+    /// serving and may no longer spend the secret or save grants, and this
+    /// one takes the stored connect secret should that engine have spent the
+    /// one this was built with. `account`, the group a start serves, is refused with
     /// `BunkerConfigChanged` once it is no longer the active one, and with
     /// `BunkerTurnedOff` once its bunker is turned off. When it is not
     /// published, the caller stops the server.
@@ -1138,56 +1165,77 @@ impl BunkerHandler {
             if self.mobile.active_bunker_group()?.as_deref() != Some(account) {
                 return Err(KeepMobileError::BunkerConfigChanged);
             }
-            // Read again here, so a turn-off saved while this started is not
-            // published past. Direct, since the start's check already ran
-            // the move, so nothing is written under the lifecycle lock. Lock
-            // order lifecycle -> bunker_config_lock: nothing takes the
-            // lifecycle lock while holding the config lock.
-            let enabled = {
-                let _bunker = self
-                    .mobile
-                    .bunker_config_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                crate::persistence::load_bunker_config(
-                    &self.mobile.storage,
-                    &crate::bunker_config_key(account),
-                )?
-                .map(|mut stored| {
-                    for secret in [
-                        stored.transport_secret.as_mut(),
-                        stored.connect_secret.as_mut(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        secret.zeroize();
-                    }
-                    stored.enabled
-                })
-                .unwrap_or(false)
-            };
-            if !enabled {
-                return Err(KeepMobileError::BunkerTurnedOff);
+        }
+        // Read directly, since the start's check already ran the move, so
+        // nothing is written under the lifecycle lock. Lock order lifecycle
+        // -> bunker_config_lock: nothing takes the lifecycle lock while
+        // holding the config lock.
+        let bunker = self
+            .mobile
+            .bunker_config_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stored = crate::persistence::load_bunker_config(
+            &self.mobile.storage,
+            &crate::bunker_config_key(account.unwrap_or(group)),
+        )?;
+        let (enabled, stored_secret) = stored.map_or((false, None), |mut stored| {
+            if let Some(secret) = stored.transport_secret.as_mut() {
+                secret.zeroize();
+            }
+            (
+                stored.enabled,
+                stored.connect_secret.take().map(Zeroizing::new),
+            )
+        });
+        // Read again here, so a turn-off saved while this started is not
+        // published past.
+        if account.is_some() && !enabled {
+            return Err(KeepMobileError::BunkerTurnedOff);
+        }
+        // Swapped holding both locks the writes check it under, the config
+        // lock a secret spend takes and the relay config lock a grant write
+        // takes, so a write of the engine this replaces lands before the
+        // swap or is refused after it. Lock order bunker_config_lock ->
+        // relay_config_lock, as everywhere: nothing takes the config lock
+        // while holding the relay config lock.
+        let relays = self
+            .mobile
+            .relay_config_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let superseded = self
+            .mobile
+            .live_bunker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(LiveBunker {
+                handler: Arc::downgrade(handler),
+                serving: Arc::clone(&serving),
+                generation,
+                group: group.to_owned(),
+            });
+        drop(relays);
+        drop(bunker);
+        if let Some(superseded) = superseded.filter(|old| !Arc::ptr_eq(&old.serving, &serving)) {
+            superseded.serving.store(false, Ordering::Release);
+        }
+        let built_with = handler.connect_secret();
+        // An engine still serving before this one was published may have
+        // spent the secret this one was built with, so the stored one is
+        // taken, and the URL gives that out.
+        if let (Some(stored), Some(built)) = (&stored_secret, &built_with) {
+            if stored.as_str() != built.as_str() {
+                handler.adopt_connect_secret(stored);
             }
         }
         *self.bunker_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(PublishedUrl {
             url,
             handler: Arc::downgrade(handler),
-            secret: handler.connect_secret(),
+            secret: built_with,
             group: group.to_owned(),
             generation,
             serving: Arc::clone(&serving),
-        });
-        *self
-            .mobile
-            .live_bunker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(LiveBunker {
-            handler: Arc::downgrade(handler),
-            serving: Arc::clone(&serving),
-            generation,
-            group: group.to_owned(),
         });
         *self.serving.lock().unwrap_or_else(|e| e.into_inner()) = serving;
         lifecycle.shutdown_tx = Some(tx);
@@ -4711,6 +4759,7 @@ mod tests {
 
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = bridge(rx);
+        make_live(&worker);
         let result = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -4741,6 +4790,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(()).unwrap();
         let single = bridge(rx);
+        make_live(&single);
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -5183,6 +5233,7 @@ mod tests {
             grant_scope: grant_scope(&transport, &GROUP).unwrap(),
             serving: Arc::new(AtomicBool::new(true)),
         };
+        make_live(&bridge);
         let client = nostr_sdk::Keys::generate().public_key();
         bridge.serving.store(false, Ordering::Release);
         bridge.persist_permissions(vec![remembered(&client)]);
@@ -5531,6 +5582,7 @@ mod tests {
             grant_scope: scope,
             serving: Arc::new(AtomicBool::new(true)),
         };
+        make_live(&bridge);
         let config = bunker_server_config(&mobile, secret.as_str(), Vec::new()).unwrap();
         let mut server = mobile
             .runtime
@@ -6175,6 +6227,7 @@ mod tests {
             grant_scope: grant_scope(&transport, &GROUP).unwrap(),
             serving: Arc::new(AtomicBool::new(true)),
         };
+        make_live(&bridge);
         *mem.fail_writes_to.lock().unwrap() = None;
         set_listed(&mobile, vec![a.to_hex(), b.to_hex()]);
         ServerCallbacks::persist_permissions(&bridge, vec![remembered(&a), remembered(&b)]);
@@ -12881,6 +12934,17 @@ mod tests {
         )
     }
 
+    /// Makes `bridge` the account's published engine, as a start does, so
+    /// its writes are not refused as a superseded engine's.
+    fn make_live(bridge: &CallbackBridge) {
+        *bridge.mobile.live_bunker.lock().unwrap() = Some(LiveBunker {
+            handler: std::sync::Weak::new(),
+            serving: Arc::clone(&bridge.serving),
+            generation: bridge.generation,
+            group: bridge.group.clone(),
+        });
+    }
+
     fn bridge(mobile: &Arc<KeepMobile>) -> CallbackBridge {
         CallbackBridge {
             group: group(),
@@ -12906,6 +12970,7 @@ mod tests {
             callbacks: Arc::clone(&logs) as Arc<dyn BunkerCallbacks>,
             ..bridge(&mobile)
         };
+        make_live(&bridge);
         let engine = test_engine(Some(Arc::new(bridge) as Arc<dyn ServerCallbacks>))
             .with_expected_secret(secret.to_string());
         *mem.fail_writes_to.lock().unwrap() = Some(crate::relay_config_key(Some(&group())));
@@ -12924,6 +12989,300 @@ mod tests {
         assert!(!logs[0].success);
     }
 
+    /// A server built for `starter` on the account's stored keys, with its
+    /// `serving` flag, not yet published.
+    fn built_server(
+        mobile: &Arc<KeepMobile>,
+        starter: &BunkerHandler,
+        url: &str,
+        prompts: &Arc<AtomicUsize>,
+    ) -> (Server, Arc<AtomicBool>) {
+        let serving = Arc::new(AtomicBool::new(true));
+        let server = nostrconnect_server(mobile, starter, url, prompts, &serving);
+        (server, serving)
+    }
+
+    /// Publishes `server` with its bunker URL, as a start does, and runs it.
+    fn publish_and_serve(
+        mobile: &Arc<KeepMobile>,
+        starter: &BunkerHandler,
+        (server, serving): (Server, Arc<AtomicBool>),
+    ) -> (Arc<SignerHandler>, tokio::task::JoinHandle<()>) {
+        let generation = *mobile.live_generation.borrow();
+        let invalidated = mobile.live_generation.subscribe();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let engine = server.handler();
+        starter
+            .publish_server(
+                server.bunker_url(),
+                &engine,
+                Arc::clone(&serving),
+                generation,
+                &group(),
+                tx,
+                None,
+            )
+            .unwrap();
+        let running = starter.serve(server, rx, invalidated, serving);
+        std::thread::sleep(Duration::from_millis(300));
+        (engine, running)
+    }
+
+    fn connect_on(
+        mobile: &KeepMobile,
+        engine: &SignerHandler,
+        client: PublicKey,
+        secret: &str,
+    ) -> keep_nip46::error::Result<keep_nip46::types::ConnectAuthorization> {
+        mobile
+            .runtime
+            .block_on(engine.handle_connect(client, None, Some(secret.into()), None))
+    }
+
+    // Once a later start publishes its engine on the account, the engine it
+    // replaced writes no grants: its snapshot does not replace the paired
+    // grant the new engine saved, which a restart then restores.
+    #[test]
+    fn a_superseded_engine_does_not_overwrite_the_live_engines_grants() {
+        let (_mem, storage, mobile) = mem_mobile();
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (_relay, url) = mock_relay(&mobile);
+        let [x, y] = [(); 2].map(|()| nostr_sdk::Keys::generate().public_key());
+        let (a, b) = (
+            BunkerHandler::new(Arc::clone(&mobile)),
+            BunkerHandler::new(Arc::clone(&mobile)),
+        );
+        let (a_engine, a_running) =
+            publish_and_serve(&mobile, &a, built_server(&mobile, &a, &url, &prompts));
+        let secret = a_engine.connect_secret().unwrap();
+        connect_on(&mobile, &a_engine, x, &secret).unwrap();
+        save_listed(&mobile, &[x, y]);
+
+        let (b_engine, b_running) =
+            publish_and_serve(&mobile, &b, built_server(&mobile, &b, &url, &prompts));
+        let secret = b_engine.connect_secret().unwrap();
+        assert_eq!(
+            connect_on(&mobile, &b_engine, y, &secret).unwrap(),
+            keep_nip46::types::ConnectAuthorization::SecretMatched
+        );
+        assert!(stored_grant(&storage, &y).is_some());
+        mobile
+            .runtime
+            .block_on(a_engine.update_client_permissions(&x, Permission::GET_PUBLIC_KEY));
+        assert!(
+            stored_grant(&storage, &y).is_some(),
+            "the superseded engine's snapshot replaced the live one's"
+        );
+        stop_and_wait(&a, &a_running);
+        stop_and_wait(&b, &b_running);
+
+        let restarter = BunkerHandler::new(Arc::clone(&mobile));
+        let (_, running) = serve_for_nostrconnect(&mobile, &restarter, &url, None, &prompts);
+        let engine = restarter.live_handler(&group()).unwrap();
+        assert!(mobile
+            .runtime
+            .block_on(engine.list_clients())
+            .iter()
+            .any(|app| app.pubkey == y));
+        stop_and_wait(&restarter, &running);
+    }
+
+    // The engine a later start replaced cannot spend the stored secret, so
+    // the URL the live engine gives out still admits.
+    #[test]
+    fn a_superseded_engine_cannot_spend_the_secret() {
+        let (_mem, _storage, mobile) = mem_mobile();
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (_relay, url) = mock_relay(&mobile);
+        let (a, b) = (
+            BunkerHandler::new(Arc::clone(&mobile)),
+            BunkerHandler::new(Arc::clone(&mobile)),
+        );
+        let (a_engine, a_running) =
+            publish_and_serve(&mobile, &a, built_server(&mobile, &a, &url, &prompts));
+        let (b_engine, b_running) =
+            publish_and_serve(&mobile, &b, built_server(&mobile, &b, &url, &prompts));
+        let stored = a_engine.connect_secret().unwrap();
+        assert!(connect_on(
+            &mobile,
+            &a_engine,
+            nostr_sdk::Keys::generate().public_key(),
+            &stored
+        )
+        .is_err());
+        let advertised = keep_nip46::parse_bunker_url(&b.get_bunker_url().unwrap())
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!(
+            connect_on(
+                &mobile,
+                &b_engine,
+                nostr_sdk::Keys::generate().public_key(),
+                &advertised
+            )
+            .unwrap(),
+            keep_nip46::types::ConnectAuthorization::SecretMatched
+        );
+        stop_and_wait(&a, &a_running);
+        stop_and_wait(&b, &b_running);
+    }
+
+    // An engine built before another spent the stored secret takes the
+    // secret that replaced it when it is published, so its URL admits.
+    #[test]
+    fn an_engine_published_after_the_secret_was_spent_gives_out_the_current_one() {
+        let (_mem, storage, mobile) = mem_mobile();
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (_relay, url) = mock_relay(&mobile);
+        let (a, b) = (
+            BunkerHandler::new(Arc::clone(&mobile)),
+            BunkerHandler::new(Arc::clone(&mobile)),
+        );
+        let (a_engine, a_running) =
+            publish_and_serve(&mobile, &a, built_server(&mobile, &a, &url, &prompts));
+        let b_server = built_server(&mobile, &b, &url, &prompts);
+        let spent = a_engine.connect_secret().unwrap();
+        connect_on(
+            &mobile,
+            &a_engine,
+            nostr_sdk::Keys::generate().public_key(),
+            &spent,
+        )
+        .unwrap();
+        let (b_engine, b_running) = publish_and_serve(&mobile, &b, b_server);
+        let current = load_bunker_config(&storage, &bunker_key())
+            .unwrap()
+            .unwrap()
+            .connect_secret
+            .unwrap();
+        assert_ne!(current, *spent);
+        let advertised = keep_nip46::parse_bunker_url(&b.get_bunker_url().unwrap())
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!(advertised, current);
+        assert_eq!(
+            connect_on(
+                &mobile,
+                &b_engine,
+                nostr_sdk::Keys::generate().public_key(),
+                &advertised
+            )
+            .unwrap(),
+            keep_nip46::types::ConnectAuthorization::SecretMatched
+        );
+        stop_and_wait(&a, &a_running);
+        stop_and_wait(&b, &b_running);
+    }
+
+    // A start that publishes while the engine it replaces is writing its
+    // grants waits for that write, so no write of the replaced engine lands
+    // once the new one is published. The new engine is published from
+    // another thread while the old one's write holds the relay config lock.
+    #[test]
+    fn a_publish_waits_for_the_replaced_engines_grant_write() {
+        let (mem, _storage, mobile) = mem_mobile();
+        let (transport, _) = load_or_create_bunker_keys(&mobile, &group()).unwrap();
+        let old = CallbackBridge {
+            grant_scope: grant_scope(&transport, &GROUP).unwrap(),
+            ..bridge(&mobile)
+        };
+        make_live(&old);
+        let starter = Arc::new(BunkerHandler::new(Arc::clone(&mobile)));
+        let engine = Arc::new(test_engine(None));
+        let published = Arc::new(AtomicBool::new(false));
+        let publisher = Arc::new(Mutex::new(None));
+        let fired = Arc::new(AtomicBool::new(false));
+        let published_during_the_write = Arc::new(AtomicBool::new(false));
+        let hook = {
+            let (mobile, starter, engine, published, publisher, fired, during) = (
+                Arc::clone(&mobile),
+                Arc::clone(&starter),
+                Arc::clone(&engine),
+                Arc::clone(&published),
+                Arc::clone(&publisher),
+                Arc::clone(&fired),
+                Arc::clone(&published_during_the_write),
+            );
+            move || {
+                if fired.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let (mobile, starter, engine, done) = (
+                    Arc::clone(&mobile),
+                    Arc::clone(&starter),
+                    Arc::clone(&engine),
+                    Arc::clone(&published),
+                );
+                let thread = std::thread::spawn(move || {
+                    starter
+                        .publish_server(
+                            String::new(),
+                            &engine,
+                            Arc::new(AtomicBool::new(true)),
+                            *mobile.live_generation.borrow(),
+                            &group(),
+                            tokio::sync::oneshot::channel().0,
+                            None,
+                        )
+                        .unwrap();
+                    done.store(true, Ordering::Release);
+                });
+                std::thread::sleep(Duration::from_millis(300));
+                during.store(published.load(Ordering::Acquire), Ordering::Release);
+                *publisher.lock().unwrap() = Some(thread);
+            }
+        };
+        // The only write from here is the old engine's grant write, made
+        // with the relay config lock held.
+        *mem.on_write.lock().unwrap() = Some(Box::new(hook));
+        let client = nostr_sdk::Keys::generate().public_key();
+        assert!(ServerCallbacks::persist_permissions(
+            &old,
+            vec![remembered(&client)]
+        ));
+        publisher.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(
+            !published_during_the_write.load(Ordering::Acquire),
+            "the new engine was published while the replaced one's grant write was landing"
+        );
+        assert!(published.load(Ordering::Acquire));
+        assert!(Arc::ptr_eq(
+            &starter.live_handler(&group()).unwrap(),
+            &engine
+        ));
+    }
+
+    // An engine that stops between spending the secret and saving the grant
+    // writes no grant, and that is reported as a grant not saved.
+    #[test]
+    fn a_grant_a_stopped_engine_skips_is_reported_as_not_saved() {
+        let (mem, _storage, mobile) = mem_mobile();
+        let (_, secret) = load_or_create_bunker_keys(&mobile, &group()).unwrap();
+        let logs = Arc::new(RecordsLogs(Mutex::new(Vec::new())));
+        let bridge = CallbackBridge {
+            callbacks: Arc::clone(&logs) as Arc<dyn BunkerCallbacks>,
+            ..bridge(&mobile)
+        };
+        make_live(&bridge);
+        let serving = Arc::clone(&bridge.serving);
+        let engine = test_engine(Some(Arc::new(bridge) as Arc<dyn ServerCallbacks>))
+            .with_expected_secret(secret.to_string());
+        *mem.on_write.lock().unwrap() = Some(Box::new(move || {
+            serving.store(false, Ordering::Release);
+        }));
+        let client = nostr_sdk::Keys::generate().public_key();
+        assert_eq!(
+            connect_on(&mobile, &engine, client, &secret).unwrap(),
+            keep_nip46::types::ConnectAuthorization::SecretMatched
+        );
+        let logs = logs.0.lock().unwrap();
+        assert!(logs.iter().any(
+            |e| e.action == keep_nip46::types::GRANT_NOT_SAVED && e.app == client.to_hex()[..8]
+        ));
+    }
+
     // Two engines serving one account hold the same secret. Once one has
     // spent it, the other cannot write its own replacement over the first.
     #[test]
@@ -12931,6 +13290,7 @@ mod tests {
         let (_mem, storage, mobile) = mem_mobile();
         let (_, secret) = load_or_create_bunker_keys(&mobile, &group()).unwrap();
         let (first, second) = (bridge(&mobile), bridge(&mobile));
+        make_live(&first);
         assert!(ServerCallbacks::persist_connect_secret(
             &first, &secret, "fresh-1"
         ));
@@ -13987,6 +14347,7 @@ mod tests {
             grant_scope: grant_scope(&transport, &GROUP).unwrap(),
             serving: Arc::new(AtomicBool::new(true)),
         };
+        make_live(&bridge);
         let config = bunker_server_config(&mobile, secret.as_str(), Vec::new()).unwrap();
         let mut server = mobile
             .runtime

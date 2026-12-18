@@ -384,6 +384,15 @@ impl SignerHandler {
             .map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
+    /// Replaces the connect secret with `secret`, as when another engine on
+    /// the same record spent the one this engine was built with. Does
+    /// nothing on an engine built without one.
+    pub fn adopt_connect_secret(&self, secret: &str) {
+        if let Some(slot) = &self.expected_secret {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Zeroizing::new(secret.to_owned());
+        }
+    }
+
     fn secret_matches(current: &str, provided: Option<&str>) -> bool {
         let expected_hash = Sha256::digest(current.as_bytes());
         provided.is_some_and(|s| Sha256::digest(s.as_bytes()).ct_eq(&expected_hash).into())
