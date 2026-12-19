@@ -258,7 +258,8 @@ mod tests {
     fn test_refresh_keeps_the_wallet_chaincode() {
         use crate::frost::share::SharePackage;
 
-        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three());
+        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .with_wallet_chaincode(crate::frost::WalletChaincode::Legacy);
         let (shares, _) = dealer.generate("chaincode").unwrap();
         let with_chaincode: Vec<SharePackage> = shares
             .iter()

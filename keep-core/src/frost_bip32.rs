@@ -83,6 +83,232 @@ pub fn legacy_chaincode(group_pubkey: &[u8; 32]) -> [u8; 32] {
     sha256::Hash::from_engine(engine).to_byte_array()
 }
 
+/// Whether `descriptor`, stored for `network`, is a BIP-86 wallet of
+/// `group_pubkey` on the legacy chaincode ([`bip86_wallet_chaincode`]).
+pub fn is_legacy_bip86_wallet(group_pubkey: &[u8; 32], descriptor: &str, network: &str) -> bool {
+    bip86_wallet_chaincode(group_pubkey, descriptor, network)
+        .is_some_and(|chaincode| chaincode == legacy_chaincode(group_pubkey))
+}
+
+/// The chaincode of `descriptor`, stored for `network`, when it is a ranged
+/// key-only BIP-86 wallet, `tr(<xpub>/0/*)` or `tr(<xpub>/<0;1>/*)`, whose
+/// xpub is `group_pubkey` at depth 0, under no key origin or one a signer
+/// maps back to the group: the group's fingerprint with an empty path or
+/// `86'/coin'/0'` for `network`. `network` is named as keep-bitcoin's
+/// `parse_network` takes it, and any other name is not a wallet. keep-bitcoin's
+/// own `bip86_wallet_chaincode` gives the same answer.
+pub fn bip86_wallet_chaincode(
+    group_pubkey: &[u8; 32],
+    descriptor: &str,
+    network: &str,
+) -> Option<[u8; 32]> {
+    bip86_chain_chaincode(group_pubkey, descriptor, network, 0)
+}
+
+/// [`bip86_wallet_chaincode`] for a descriptor on the single chain `chain`
+/// (`0` receive, `1` change) or on both, `<0;1>`.
+fn bip86_chain_chaincode(
+    group_pubkey: &[u8; 32],
+    descriptor: &str,
+    network: &str,
+    single: u32,
+) -> Option<[u8; 32]> {
+    use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint};
+    use std::str::FromStr;
+
+    let coin = match network.to_lowercase().as_str() {
+        "mainnet" | "bitcoin" => 0,
+        "testnet" | "signet" | "regtest" => 1,
+        _ => return None,
+    };
+    let body = descriptor.split('#').next().unwrap_or(descriptor);
+    let key = body.strip_prefix("tr(").and_then(|b| b.strip_suffix(')'))?;
+    if key.contains(',') {
+        return None;
+    }
+    let mut lifted = [0x02u8; 33];
+    lifted[1..].copy_from_slice(group_pubkey);
+    let key = match key.strip_prefix('[') {
+        Some(rest) => {
+            let (origin, key) = rest.split_once(']')?;
+            let (fingerprint, path) = match origin.split_once('/') {
+                Some((_, "")) => return None,
+                Some(split) => split,
+                None => (origin, ""),
+            };
+            let h = bitcoin::hashes::hash160::Hash::hash(&lifted).to_byte_array();
+            if Fingerprint::from_str(fingerprint).ok()
+                != Some(Fingerprint::from([h[0], h[1], h[2], h[3]]))
+            {
+                return None;
+            }
+            if !path.is_empty() {
+                let path = DerivationPath::from_str(&format!("m/{path}")).ok()?;
+                let bip86 = [86, coin, 0].map(|index| ChildNumber::Hardened { index });
+                if path.as_ref() != bip86 {
+                    return None;
+                }
+            }
+            key
+        }
+        None => key,
+    };
+    let normal = |index: &str, want: u32| {
+        ChildNumber::from_str(index).ok() == Some(ChildNumber::Normal { index: want })
+    };
+    let (rest, wildcard) = key.rsplit_once('/')?;
+    let (xpub, chain) = rest.rsplit_once('/')?;
+    let on_chains = match chain.strip_prefix('<').and_then(|c| c.strip_suffix('>')) {
+        Some(branches) => branches
+            .split_once(';')
+            .is_some_and(|(receive, change)| normal(receive, 0) && normal(change, 1)),
+        None => normal(chain, single),
+    };
+    if wildcard != "*" || !on_chains {
+        return None;
+    }
+    let xpub = xpub.parse::<bitcoin::bip32::Xpub>().ok()?;
+    (xpub.depth == 0 && xpub.public_key.serialize() == lifted).then(|| xpub.chain_code.to_bytes())
+}
+
+/// The wallet chaincode the BIP-86 wallet versions of `group_pubkey` among
+/// `versions` are on, `Some(None)` for the legacy chain, or `None` when none
+/// of them is a BIP-86 wallet of the group. Refused when they are on
+/// different chains.
+pub fn versions_wallet_chaincode(
+    group_pubkey: &[u8; 32],
+    versions: &[crate::wallet::WalletDescriptor],
+) -> Result<Option<Option<[u8; 32]>>> {
+    let legacy = legacy_chaincode(group_pubkey);
+    let mut found: Option<Option<[u8; 32]>> = None;
+    for d in versions.iter().filter(|d| d.group_pubkey == *group_pubkey) {
+        let Some(chaincode) =
+            bip86_wallet_chaincode(group_pubkey, &d.external_descriptor, &d.network)
+        else {
+            continue;
+        };
+        let chaincode = (chaincode != legacy).then_some(chaincode);
+        if found.is_some_and(|f| f != chaincode) {
+            return Err(KeepError::Frost(
+                "This group's stored wallet descriptor versions are on different wallet chains"
+                    .into(),
+            ));
+        }
+        found = Some(chaincode);
+    }
+    Ok(found)
+}
+
+/// Refuse a wallet descriptor of `group_pubkey` whose receive (`external`)
+/// half is a BIP-86 wallet of the group unless its change (`internal`) half
+/// is that wallet's change chain on the same chaincode, so a stored version
+/// names one wallet chain. An empty change half, which some stored versions
+/// carry, is let through.
+pub fn check_wallet_descriptor_pair(
+    group_pubkey: &[u8; 32],
+    external: &str,
+    internal: &str,
+    network: &str,
+) -> Result<()> {
+    let Some(receive) = bip86_wallet_chaincode(group_pubkey, external, network) else {
+        return Ok(());
+    };
+    if internal.is_empty() {
+        return Ok(());
+    }
+    if bip86_chain_chaincode(group_pubkey, internal, network, 1) != Some(receive) {
+        return Err(KeepError::InvalidInput(
+            "the wallet descriptor's change descriptor is on another wallet chain than its \
+             receive descriptor"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// [`check_wallet_descriptor_pair`] for the wallet version `descriptor`,
+/// refused with the group and version named so the row can be found.
+pub fn check_version_pair(descriptor: &crate::wallet::WalletDescriptor) -> Result<()> {
+    check_wallet_descriptor_pair(
+        &descriptor.group_pubkey,
+        &descriptor.external_descriptor,
+        &descriptor.internal_descriptor,
+        &descriptor.network,
+    )
+    .map_err(|_| {
+        let group = hex::encode(descriptor.group_pubkey);
+        KeepError::InvalidInput(format!(
+            "version {} of the wallet descriptor of group {group} has its change descriptor on \
+             another wallet chain than its receive descriptor. A stored version like this is \
+             deleted with `keep wallet delete --group {group}`.",
+            descriptor.version
+        ))
+    })
+}
+
+/// [`check_version_pair`] over every version of `group_pubkey` among
+/// `versions`.
+pub fn check_version_pairs(
+    group_pubkey: &[u8; 32],
+    versions: &[crate::wallet::WalletDescriptor],
+) -> Result<()> {
+    versions
+        .iter()
+        .filter(|d| d.group_pubkey == *group_pubkey)
+        .try_for_each(check_version_pair)
+}
+
+/// Refuse a share of `group_pubkey` carrying `share_chaincode` when the
+/// group's stored BIP-86 wallet `versions` are on another chain or on several,
+/// or name another chain for change than for receive, so a watch-only legacy
+/// descriptor never puts the legacy chain in front of a share with its own.
+pub fn check_share_on_versions_chain(
+    group_pubkey: &[u8; 32],
+    versions: &[crate::wallet::WalletDescriptor],
+    share_chaincode: Option<[u8; 32]>,
+) -> Result<()> {
+    check_version_pairs(group_pubkey, versions)?;
+    let legacy = legacy_chaincode(group_pubkey);
+    let share = share_chaincode.filter(|c| *c != legacy);
+    match versions_wallet_chaincode(group_pubkey, versions)? {
+        Some(version) if version != share => Err(KeepError::Frost(
+            "This group's stored wallet descriptor is on a different wallet chain than the \
+             share. Delete it with `keep wallet delete --group <group>` before storing the \
+             share."
+                .into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Refuse a stored share of `group_pubkey` on `share_chaincode` when one of
+/// the group's stored BIP-86 wallet `versions` is on a chain that is neither
+/// the share's nor the group's legacy chain, or names another chain for
+/// change than for receive. A group migrating off the legacy chain holds
+/// versions on both, which signing supports.
+pub fn check_held_share_versions(
+    group_pubkey: &[u8; 32],
+    versions: &[crate::wallet::WalletDescriptor],
+    share_chaincode: Option<[u8; 32]>,
+) -> Result<()> {
+    check_version_pairs(group_pubkey, versions)?;
+    let legacy = legacy_chaincode(group_pubkey);
+    let share = share_chaincode.unwrap_or(legacy);
+    let off_chain = versions
+        .iter()
+        .filter(|d| d.group_pubkey == *group_pubkey)
+        .filter_map(|d| bip86_wallet_chaincode(group_pubkey, &d.external_descriptor, &d.network))
+        .any(|chaincode| chaincode != share && chaincode != legacy);
+    if off_chain {
+        return Err(KeepError::Frost(
+            "This group's stored wallet descriptor is on a different wallet chain than its \
+             stored shares. Delete it with `keep wallet delete --group <group>` first."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Result of one BIP-32 unhardened public derivation step.
 ///
 /// `tweak` is the scalar that must be added to the parent point (and, in the
@@ -628,5 +854,45 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(b, c);
+    }
+
+    #[test]
+    fn a_change_half_off_the_receive_halfs_chain_is_refused() {
+        let group = stable_group_pubkey();
+        let xpub = ref_xpub_for(&group, &[7; 32]);
+        let other = ref_xpub_for(&group, &[8; 32]);
+        let receive = format!("tr({xpub}/0/*)");
+        let check = |internal: &str| {
+            check_wallet_descriptor_pair(&group, &receive, internal, "bitcoin").is_ok()
+        };
+        assert!(check(&format!("tr({xpub}/1/*)")));
+        assert!(check(&format!("tr({xpub}/<0;1>/*)")));
+        assert!(check(""));
+        assert!(!check(&format!("tr({other}/1/*)")));
+        assert!(!check(&format!("tr({xpub}/0/*)")));
+        assert!(!check(&format!("tr({xpub}/2/*)")));
+        assert!(!check(&format!("tr({xpub}/1/*,pk({other}/1/*))")));
+        assert!(!check("not a descriptor"));
+        let recovery = format!("tr({xpub}/0/*,pk({other}/0/*))");
+        assert!(check_wallet_descriptor_pair(&group, &recovery, "anything", "bitcoin").is_ok());
+    }
+
+    #[test]
+    fn the_recognizer_refuses_what_miniscript_does_not_parse() {
+        let group = stable_group_pubkey();
+        let xpub = ref_xpub_for(&group, &[7; 32]);
+        let mut lifted = [0x02u8; 33];
+        lifted[1..].copy_from_slice(&group);
+        let h = bitcoin::hashes::hash160::Hash::hash(&lifted).to_byte_array();
+        let fp = hex::encode(&h[..4]);
+        let chain = |d: String| bip86_wallet_chaincode(&group, &d, "bitcoin");
+        assert_eq!(chain(format!("tr([{fp}]{xpub}/0/*)")), Some([7; 32]));
+        assert_eq!(
+            chain(format!("tr([{fp}/86'/0'/0']{xpub}/0/*)")),
+            Some([7; 32])
+        );
+        assert_eq!(chain(format!("tr([{fp}/]{xpub}/0/*)")), None);
+        assert_eq!(chain(format!(" tr({xpub}/0/*)")), None);
+        assert_eq!(chain(format!("tr({xpub}/0/*) ")), None);
     }
 }

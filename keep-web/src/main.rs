@@ -1495,7 +1495,10 @@ mod tests {
     fn resolve_single_group() {
         let dir = tempdir().unwrap();
         let mut keep = unlocked_keep(dir.path());
-        let g = *keep.frost_generate(2, 3, "g").unwrap()[0].group_pubkey();
+        let g = *keep
+            .frost_generate(2, 3, "g", keep_core::frost::WalletChaincode::Random)
+            .unwrap()[0]
+            .group_pubkey();
         assert_eq!(resolve_group(&keep, None).unwrap().unwrap().0, g);
     }
 
@@ -1503,8 +1506,10 @@ mod tests {
     fn resolve_multiple_defaults_and_persists() {
         let dir = tempdir().unwrap();
         let mut keep = unlocked_keep(dir.path());
-        keep.frost_generate(2, 3, "a").unwrap();
-        keep.frost_generate(2, 3, "b").unwrap();
+        keep.frost_generate(2, 3, "a", keep_core::frost::WalletChaincode::Random)
+            .unwrap();
+        keep.frost_generate(2, 3, "b", keep_core::frost::WalletChaincode::Random)
+            .unwrap();
         // Must not error on ambiguity: pick a default and persist it.
         let (bytes, _) = resolve_group(&keep, None).unwrap().unwrap();
         assert_eq!(
@@ -1517,8 +1522,14 @@ mod tests {
     fn resolve_honors_active_selection() {
         let dir = tempdir().unwrap();
         let mut keep = unlocked_keep(dir.path());
-        let a = *keep.frost_generate(2, 3, "a").unwrap()[0].group_pubkey();
-        let b = *keep.frost_generate(2, 3, "b").unwrap()[0].group_pubkey();
+        let a = *keep
+            .frost_generate(2, 3, "a", keep_core::frost::WalletChaincode::Random)
+            .unwrap()[0]
+            .group_pubkey();
+        let b = *keep
+            .frost_generate(2, 3, "b", keep_core::frost::WalletChaincode::Random)
+            .unwrap()[0]
+            .group_pubkey();
         let default = resolve_group(&keep, None).unwrap().unwrap().0;
         let other = if default == a { b } else { a };
         keep.set_active_share_key(Some(&hex::encode(other)))
@@ -1530,7 +1541,10 @@ mod tests {
     fn resolve_explicit_override_wins() {
         let dir = tempdir().unwrap();
         let mut keep = unlocked_keep(dir.path());
-        let a = *keep.frost_generate(2, 3, "a").unwrap()[0].group_pubkey();
+        let a = *keep
+            .frost_generate(2, 3, "a", keep_core::frost::WalletChaincode::Random)
+            .unwrap()[0]
+            .group_pubkey();
         let npub = keep_core::keys::bytes_to_npub(&a);
         assert_eq!(resolve_group(&keep, Some(&npub)).unwrap().unwrap().0, a);
     }

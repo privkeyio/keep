@@ -1,6 +1,8 @@
 mod common;
 
-use common::{frost_wallet_psbt, npub_in, read_psbt, signed_key_path_inputs, write_psbt};
+use common::{
+    frost_wallet_psbt, group_chaincode, npub_in, read_psbt, signed_key_path_inputs, write_psbt,
+};
 use sha2::Digest;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -2797,8 +2799,193 @@ fn test_wallet_sign_message_proves_a_group_address_and_wallet_sign_refuses_one()
     assert!(output_contains(&out, "BIP-322 message proof"), "{out:?}");
 }
 
+/// A new group gets its own random wallet chaincode, `--legacy-chaincode`
+/// stores none, the flag is refused with `--ed25519`, and only a group with
+/// its own chaincode is warned about on a hardware import.
+#[test]
+fn test_frost_generate_legacy_chaincode() {
+    let bin = require_binary!();
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("frost-chaincodes");
+    assert_success(&KeepCmd::new(&bin).path(&vault).args(["init"]).run());
+    let generate = |name: &str, extra: &[&str]| {
+        let out = KeepCmd::new(&bin)
+            .path(&vault)
+            .args(["frost", "generate", "--name", name])
+            .args(extra)
+            .run();
+        assert_success(&out);
+        npub_in(&out)
+    };
+    let random = generate("random", &[]);
+    let legacy = generate("legacy", &["--legacy-chaincode"]);
+    let chaincode = |npub: &str| {
+        let group = keep_core::keys::npub_to_bytes(npub).unwrap();
+        (
+            group_chaincode(&vault, TEST_PASSWORD, &group),
+            keep_core::frost_bip32::legacy_chaincode(&group),
+        )
+    };
+    let (random_chaincode, random_legacy) = chaincode(&random);
+    assert_ne!(random_chaincode, random_legacy);
+    let (legacy_chaincode, legacy_legacy) = chaincode(&legacy);
+    assert_eq!(legacy_chaincode, legacy_legacy);
+
+    let device = dir.path().join("no-such-device");
+    let import_stderr = |npub: &str| {
+        let out = KeepCmd::new(&bin)
+            .path(&vault)
+            .args([
+                "frost",
+                "hardware",
+                "import",
+                "--device",
+                device.to_str().unwrap(),
+                "--group",
+                npub,
+                "--share",
+                "1",
+            ])
+            .run();
+        assert_failure(&out);
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let random_import = import_stderr(&random);
+    assert!(
+        random_import.contains("has its own wallet chaincode")
+            && random_import.contains("--legacy-chaincode"),
+        "{random_import}"
+    );
+    let legacy_import = import_stderr(&legacy);
+    assert!(legacy_import.contains("Hardware Import"), "{legacy_import}");
+    assert!(
+        !legacy_import.contains("has its own wallet chaincode")
+            && !legacy_import.contains("--legacy-chaincode"),
+        "{legacy_import}"
+    );
+
+    let out = KeepCmd::new(&bin)
+        .path(&vault)
+        .args(["frost", "generate", "--ed25519", "--legacy-chaincode"])
+        .run();
+    assert_failure(&out);
+}
+
+/// `wallet descriptor` derives a legacy group's wallet from its public key
+/// alone only when `--legacy-chaincode` asks for it, names that flag when no
+/// share is stored, and refuses it for a group with its own chaincode.
+#[test]
+fn test_wallet_descriptor_legacy_chaincode_without_a_share() {
+    let bin = require_binary!();
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("with-shares");
+    assert_success(&KeepCmd::new(&bin).path(&vault).args(["init"]).run());
+    let generate = |extra: &[&str]| {
+        let out = KeepCmd::new(&bin)
+            .path(&vault)
+            .args(["frost", "generate", "--name", "g"])
+            .args(extra)
+            .run();
+        assert_success(&out);
+        npub_in(&out)
+    };
+    let random = generate(&[]);
+    let legacy = generate(&["--legacy-chaincode"]);
+    let descriptor = |vault: &std::path::Path, npub: &str, extra: &[&str]| {
+        KeepCmd::new(&bin)
+            .path(vault)
+            .args([
+                "wallet",
+                "descriptor",
+                "--group",
+                npub,
+                "--network",
+                "regtest",
+            ])
+            .args(extra)
+            .run()
+    };
+    let stored_chaincode = |vault: &std::path::Path, npub: &str| {
+        let group = keep_core::keys::npub_to_bytes(npub).unwrap();
+        let mut keep = keep_core::Keep::open(vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        let stored = keep.get_wallet_descriptor(&group).unwrap();
+        keep.lock();
+        stored.map(|d| {
+            keep_bitcoin::frost_psbt::descriptor_chaincode(&group, &d.external_descriptor)
+                .unwrap()
+                .unwrap()
+        })
+    };
+
+    let out = descriptor(&vault, &random, &["--legacy-chaincode"]);
+    assert_failure(&out);
+    assert!(output_contains(&out, "own"), "{out:?}");
+    assert_eq!(stored_chaincode(&vault, &random), None);
+    let out = descriptor(&vault, &legacy, &["--legacy-chaincode"]);
+    assert_success(&out);
+
+    let watch = dir.path().join("watch-only");
+    assert_success(&KeepCmd::new(&bin).path(&watch).args(["init"]).run());
+    let out = descriptor(&watch, &legacy, &[]);
+    assert_failure(&out);
+    assert!(output_contains(&out, "--legacy-chaincode"), "{out:?}");
+    assert_eq!(stored_chaincode(&watch, &legacy), None);
+    let out = descriptor(&watch, &legacy, &["--legacy-chaincode"]);
+    assert_success(&out);
+    let group = keep_core::keys::npub_to_bytes(&legacy).unwrap();
+    assert_eq!(
+        stored_chaincode(&watch, &legacy),
+        Some(keep_core::frost_bip32::legacy_chaincode(&group))
+    );
+
+    let group = keep_core::keys::npub_to_bytes(&random).unwrap();
+    let own = {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        keep.frost_wallet_chaincode(&group).unwrap().unwrap()
+    };
+    {
+        let export = keep_bitcoin::DescriptorExport::from_frost_wallet(
+            &group,
+            &own,
+            None,
+            bitcoin::Network::Regtest,
+        )
+        .unwrap();
+        let mut keep = keep_core::Keep::open(&watch).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        keep.store_wallet_descriptor(&keep_core::WalletDescriptor {
+            group_pubkey: group,
+            external_descriptor: export.descriptor.clone(),
+            internal_descriptor: export.internal_descriptor().unwrap(),
+            network: "regtest".into(),
+            created_at: 0,
+            device_registrations: Vec::new(),
+            policy_hash: [0; 32],
+            version: 1,
+            previous_descriptor_hash: None,
+            policy: None,
+        })
+        .unwrap();
+    }
+    let out = descriptor(&watch, &random, &["--legacy-chaincode"]);
+    assert_failure(&out);
+    assert!(
+        output_contains(&out, "keep wallet delete --group"),
+        "{out:?}"
+    );
+    assert_eq!(stored_chaincode(&watch, &random), Some(own));
+}
+
+/// A group generated with its own random wallet chaincode: the stored
+/// descriptor is on that chaincode, its first address is the group's under it
+/// and not under the legacy one, and `keep wallet sign` spends those addresses
+/// with signatures that verify.
 #[test]
 fn test_wallet_sign_local_spends_the_groups_addresses() {
+    use keep_core::frost::taproot::{internal_key, TaprootTweak};
+
     let bin = require_binary!();
     let dir = TempDir::new().unwrap();
     let vault = dir.path().join("frost-wallet");
@@ -2833,6 +3020,36 @@ fn test_wallet_sign_local_spends_the_groups_addresses() {
             .run(),
     );
 
+    let chaincode = group_chaincode(&vault, TEST_PASSWORD, &group);
+    let legacy = keep_core::frost_bip32::legacy_chaincode(&group);
+    assert_ne!(chaincode, legacy);
+    let stored = {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        let stored = keep.get_wallet_descriptor(&group).unwrap().unwrap();
+        keep.lock();
+        stored
+    };
+    assert_eq!(
+        keep_bitcoin::frost_psbt::descriptor_chaincode(&group, &stored.external_descriptor)
+            .unwrap(),
+        Some(chaincode)
+    );
+    let first = keep_bitcoin::descriptor_address_at_index(
+        &stored.external_descriptor,
+        keep_bitcoin::Network::Regtest,
+        0,
+    )
+    .unwrap()
+    .script_pubkey();
+    let on = |chaincode: &[u8; 32]| {
+        TaprootTweak::default()
+            .script_pubkey(&internal_key(&group, chaincode, &[0, 0]).unwrap())
+            .unwrap()
+    };
+    assert_eq!(first, on(&chaincode));
+    assert_ne!(first, on(&legacy));
+
     let sign = |name: &str, psbt: &bitcoin::Psbt, flags: &[&str]| {
         let file = dir.path().join(name);
         write_psbt(&file, psbt);
@@ -2855,7 +3072,7 @@ fn test_wallet_sign_local_spends_the_groups_addresses() {
         (out, signed)
     };
 
-    let psbt = frost_wallet_psbt(&group, 1, &[[0, 2], [1, 4]]);
+    let psbt = frost_wallet_psbt(&group, &chaincode, 1, &[[0, 0], [0, 2], [1, 4]]);
     let (out, signed) = sign("test-network.psbt", &psbt, &["--yes"]);
     assert_failure(&out);
     assert!(output_contains(&out, "pass --any-network"), "{out:?}");
@@ -2868,15 +3085,15 @@ fn test_wallet_sign_local_spends_the_groups_addresses() {
 
     let (out, signed) = sign("spend.psbt", &psbt, &["--any-network", "--yes"]);
     assert_success(&out);
-    assert!(output_contains(&out, "Signed 2 input(s)"));
+    assert!(output_contains(&out, "Signed 3 input(s)"));
     assert!(output_contains(&out, "(change)"));
     assert!(output_contains(&out, "Leaving this wallet"));
     assert!(output_contains(&out, "same scripts on mainnet"));
-    assert_eq!(signed_key_path_inputs(&read_psbt(&signed)), vec![0, 1]);
+    assert_eq!(signed_key_path_inputs(&read_psbt(&signed)), vec![0, 1, 2]);
 
     let (out, _) = sign(
         "foreign.psbt",
-        &frost_wallet_psbt(&group, 1, &[]),
+        &frost_wallet_psbt(&group, &chaincode, 1, &[]),
         &["--any-network", "--yes"],
     );
     assert_failure(&out);
@@ -2900,12 +3117,190 @@ fn test_wallet_sign_local_spends_the_groups_addresses() {
     );
     let (out, signed) = sign(
         "mainnet.psbt",
-        &frost_wallet_psbt(&group, 0, &[[0, 2], [1, 4]]),
+        &frost_wallet_psbt(&group, &chaincode, 0, &[[0, 2], [1, 4]]),
         &["--yes"],
     );
     assert_success(&out);
     assert!(!output_contains(&out, "same scripts on mainnet"));
     assert_eq!(signed_key_path_inputs(&read_psbt(&signed)), vec![0, 1]);
+}
+
+/// Re-running `keep wallet descriptor` for a group moving off the legacy
+/// chain rewrites the version on its own chain, or adds one, and never
+/// replaces the legacy version.
+#[test]
+fn test_wallet_descriptor_keeps_a_stored_legacy_version() {
+    let bin = require_binary!();
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("frost-regenerate");
+    assert_success(&KeepCmd::new(&bin).path(&vault).args(["init"]).run());
+    let generated = KeepCmd::new(&bin)
+        .path(&vault)
+        .args([
+            "frost",
+            "generate",
+            "--threshold",
+            "2",
+            "--shares",
+            "3",
+            "--name",
+            "g",
+        ])
+        .run();
+    assert_success(&generated);
+    let npub = npub_in(&generated);
+    let group = keep_core::keys::npub_to_bytes(&npub).unwrap();
+    let legacy = keep_core::frost_bip32::legacy_chaincode(&group);
+    let legacy_external = keep_bitcoin::DescriptorExport::from_frost_wallet(
+        &group,
+        &legacy,
+        None,
+        keep_bitcoin::Network::Regtest,
+    )
+    .unwrap();
+    let legacy_v1 = keep_core::WalletDescriptor {
+        group_pubkey: group,
+        external_descriptor: legacy_external.descriptor.clone(),
+        internal_descriptor: legacy_external.internal_descriptor().unwrap(),
+        network: "regtest".into(),
+        created_at: 0,
+        device_registrations: Vec::new(),
+        policy_hash: [0; 32],
+        version: 1,
+        previous_descriptor_hash: None,
+        policy: None,
+    };
+    let stored = || {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        let own = keep.frost_wallet_chaincode(&group).unwrap().unwrap();
+        keep.list_wallet_descriptor_versions(&group)
+            .unwrap()
+            .into_iter()
+            .map(|d| {
+                let chain = keep_core::frost_bip32::bip86_wallet_chaincode(
+                    &group,
+                    &d.external_descriptor,
+                    &d.network,
+                );
+                (d.version, chain == Some(own))
+            })
+            .collect::<Vec<_>>()
+    };
+    {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        keep.store_wallet_descriptor(&legacy_v1).unwrap();
+    }
+    let regenerate = || {
+        KeepCmd::new(&bin)
+            .path(&vault)
+            .args([
+                "wallet",
+                "descriptor",
+                "--group",
+                &npub,
+                "--network",
+                "regtest",
+            ])
+            .run()
+    };
+    assert_success(&regenerate());
+    assert_eq!(stored(), vec![(1, false), (2, true)]);
+    assert_success(&regenerate());
+    assert_eq!(stored(), vec![(1, false), (2, true)]);
+    let mut keep = keep_core::Keep::open(&vault).unwrap();
+    keep.unlock(TEST_PASSWORD).unwrap();
+    assert_eq!(
+        keep.list_wallet_descriptor_versions(&group).unwrap()[0].external_descriptor,
+        legacy_v1.external_descriptor
+    );
+}
+
+/// `keep wallet descriptor` keeps a stored policy wallet, which cannot be
+/// derived again, and a version on another network, writing its wallet as a
+/// new version, and rewrites only its own version on the same network.
+#[test]
+fn test_wallet_descriptor_keeps_a_policy_wallet_and_other_networks() {
+    let bin = require_binary!();
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("frost-policy");
+    assert_success(&KeepCmd::new(&bin).path(&vault).args(["init"]).run());
+    let generated = KeepCmd::new(&bin)
+        .path(&vault)
+        .args([
+            "frost",
+            "generate",
+            "--threshold",
+            "2",
+            "--shares",
+            "3",
+            "--name",
+            "g",
+        ])
+        .run();
+    assert_success(&generated);
+    let npub = npub_in(&generated);
+    let group = keep_core::keys::npub_to_bytes(&npub).unwrap();
+    let policy = keep_core::WalletDescriptor {
+        group_pubkey: group,
+        external_descriptor: "wsh(policy/0/*)".into(),
+        internal_descriptor: "wsh(policy/1/*)".into(),
+        network: "regtest".into(),
+        created_at: 0,
+        device_registrations: Vec::new(),
+        policy_hash: [9; 32],
+        version: 1,
+        previous_descriptor_hash: None,
+        policy: None,
+    };
+    {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        keep.store_wallet_descriptor(&policy).unwrap();
+    }
+    let stored = || {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        let mut versions: Vec<_> = keep
+            .list_wallet_descriptor_versions(&group)
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.version, d.network, d.external_descriptor))
+            .collect();
+        versions.sort();
+        versions
+    };
+    let regenerate = |network: &str| {
+        let out = KeepCmd::new(&bin)
+            .path(&vault)
+            .args([
+                "wallet",
+                "descriptor",
+                "--group",
+                &npub,
+                "--network",
+                network,
+            ])
+            .run();
+        assert_success(&out);
+    };
+
+    regenerate("regtest");
+    let after_regtest = stored();
+    assert_eq!(after_regtest.len(), 2, "{after_regtest:?}");
+    assert_eq!(after_regtest[0].2, policy.external_descriptor);
+    assert_eq!(after_regtest[1].0, 2);
+
+    regenerate("testnet");
+    let after_testnet = stored();
+    assert_eq!(after_testnet.len(), 3, "{after_testnet:?}");
+    assert_eq!(after_testnet[..2], after_regtest[..]);
+    assert_eq!(after_testnet[2].0, 3);
+    assert_ne!(after_testnet[2].1, "regtest");
+
+    regenerate("regtest");
+    assert_eq!(stored(), after_testnet);
 }
 
 /// A group whose stored versions are on two chaincodes: `keep wallet sign`
@@ -2938,39 +3333,40 @@ fn test_wallet_sign_local_spends_every_stored_chain() {
     assert_success(&generated);
     let npub = npub_in(&generated);
     let group = keep_core::keys::npub_to_bytes(&npub).unwrap();
-    assert_success(
-        &KeepCmd::new(&bin)
-            .path(&vault)
-            .args([
-                "wallet",
-                "descriptor",
-                "--group",
-                &npub,
-                "--network",
-                "regtest",
-            ])
-            .run(),
-    );
 
-    let chaincode = [7u8; 32];
-    let (v1, v2) = {
+    // A group migrating off the legacy chain: its shares carry their own
+    // chaincode, v1 is the legacy wallet and v2 the wallet on its own chain.
+    let (chaincode, v1, v2) = {
         let mut keep = keep_core::Keep::open(&vault).unwrap();
         keep.unlock(TEST_PASSWORD).unwrap();
-        let v1 = keep.get_wallet_descriptor(&group).unwrap().unwrap();
-        let export = keep_bitcoin::DescriptorExport::from_frost_wallet(
-            &group,
-            &chaincode,
-            None,
-            keep_bitcoin::Network::Regtest,
-        )
-        .unwrap();
-        let mut v2 = v1.clone();
-        v2.external_descriptor = export.descriptor.clone();
-        v2.internal_descriptor = export.internal_descriptor().unwrap();
-        v2.version = v1.version + 1;
+        let chaincode = keep.frost_wallet_chaincode(&group).unwrap().unwrap();
+        let version = |chaincode: &[u8; 32], version: u32| {
+            let export = keep_bitcoin::DescriptorExport::from_frost_wallet(
+                &group,
+                chaincode,
+                None,
+                keep_bitcoin::Network::Regtest,
+            )
+            .unwrap();
+            keep_core::WalletDescriptor {
+                group_pubkey: group,
+                external_descriptor: export.descriptor.clone(),
+                internal_descriptor: export.internal_descriptor().unwrap(),
+                network: "regtest".into(),
+                created_at: 0,
+                device_registrations: Vec::new(),
+                policy_hash: [0; 32],
+                version,
+                previous_descriptor_hash: None,
+                policy: None,
+            }
+        };
+        let v1 = version(&keep_core::frost_bip32::legacy_chaincode(&group), 1);
+        let v2 = version(&chaincode, 2);
+        keep.store_wallet_descriptor(&v1).unwrap();
         keep.store_wallet_descriptor(&v2).unwrap();
         keep.lock();
-        (v1, v2)
+        (chaincode, v1, v2)
     };
     assert!(v2.external_descriptor.starts_with("tr(["));
     assert!(!v2.external_descriptor.contains("86'"));
@@ -2992,7 +3388,12 @@ fn test_wallet_sign_local_spends_every_stored_chain() {
         )
     };
     // Input 0 is the legacy chain's /0/2, input 1 the other chain's /0/2.
-    let mut psbt = frost_wallet_psbt(&group, 1, &[[0, 2], [0, 2]]);
+    let mut psbt = frost_wallet_psbt(
+        &group,
+        &keep_core::frost_bip32::legacy_chaincode(&group),
+        1,
+        &[[0, 2], [0, 2]],
+    );
     let (spk, key, origin) = on_chain([0, 2], "0/2");
     psbt.inputs[1].witness_utxo.as_mut().unwrap().script_pubkey = spk;
     psbt.inputs[1].tap_internal_key = Some(key);

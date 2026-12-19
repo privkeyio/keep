@@ -330,6 +330,7 @@ pub fn create_backup_from_data(
     audit_entries: Vec<AuditEntry>,
     passphrase: &str,
 ) -> Result<Vec<u8>> {
+    check_share_chaincodes(&keys, &shares, &wallet_descriptors)?;
     // External callers (e.g. keep-mobile) that do not hold a secret store back up
     // no secrets. The full-vault `create_backup` path threads them in explicitly.
     let backup = VaultBackup {
@@ -397,11 +398,27 @@ fn header_aad(header: &[u8]) -> Vec<u8> {
 }
 
 /// Refuse a backup in which shares of one group disagree on the wallet
-/// chaincode, so a restore never leaves the group on two wallet chains.
-fn check_share_chaincodes(shares: &[BackupShare]) -> Result<()> {
+/// chaincode, or in which a wallet version of a group it holds shares of is on
+/// a chain that is neither the shares' nor the group's legacy chain, or in
+/// which any wallet version names another chain for change than for receive,
+/// a watch-only one included. A group migrating off the legacy
+/// chain holds versions on both, which signing supports, and no write path
+/// stores anything else for a group with shares. A key is held to the legacy
+/// chain of its own group, as keep-mobile restores it as a 1-of-1 share of
+/// that group, unless the backup holds shares of the group.
+fn check_share_chaincodes(
+    keys: &[BackupKey],
+    shares: &[BackupShare],
+    descriptors: &[WalletDescriptor],
+) -> Result<()> {
     let mut chaincodes: std::collections::HashMap<[u8; 32], Zeroizing<Option<[u8; 32]>>> =
         std::collections::HashMap::new();
-    for share in shares {
+    // Only secp256k1 shares are restored as the group's wallet shares, so an
+    // Ed25519 share naming a group says nothing of its wallet chain.
+    for share in shares
+        .iter()
+        .filter(|s| s.ciphersuite == crate::frost::Ciphersuite::Secp256k1Tr)
+    {
         let group = decode_hex_32(&share.group_pubkey, "group pubkey")?;
         let chaincode = Zeroizing::new(
             share
@@ -421,6 +438,27 @@ fn check_share_chaincodes(shares: &[BackupShare]) -> Result<()> {
                 chaincodes.insert(group, chaincode);
             }
         }
+    }
+    for key in keys {
+        let secret = Zeroizing::new(decode_hex_32(&key.secret, "secret")?);
+        let Ok(secret) = bitcoin::secp256k1::SecretKey::from_slice(&*secret) else {
+            continue;
+        };
+        let secp = bitcoin::secp256k1::Secp256k1::signing_only();
+        let group = secret.x_only_public_key(&secp).0.serialize();
+        chaincodes
+            .entry(group)
+            .or_insert_with(|| Zeroizing::new(None));
+    }
+    let mut by_group: std::collections::HashMap<[u8; 32], Vec<WalletDescriptor>> =
+        std::collections::HashMap::new();
+    for d in descriptors {
+        crate::frost_bip32::check_version_pair(d)?;
+        by_group.entry(d.group_pubkey).or_default().push(d.clone());
+    }
+    for (group, chaincode) in &chaincodes {
+        let versions = by_group.get(group).map_or(&[][..], Vec::as_slice);
+        crate::frost_bip32::check_held_share_versions(group, versions, **chaincode)?;
     }
     Ok(())
 }
@@ -516,6 +554,7 @@ pub fn create_backup(keep: &Keep, passphrase: &str) -> Result<Vec<u8>> {
         audit_entries,
         secrets: backup_secrets,
     };
+    check_share_chaincodes(&backup.keys, &backup.shares, &backup.wallet_descriptors)?;
     encode_backup(&backup, passphrase)
 }
 
@@ -629,7 +668,7 @@ pub fn decrypt_backup(data: &[u8], passphrase: &str) -> Result<DecryptedBackup> 
             vault.version, header.version
         )));
     }
-    check_share_chaincodes(&vault.shares)?;
+    check_share_chaincodes(&vault.keys, &vault.shares, &vault.wallet_descriptors)?;
 
     Ok(DecryptedBackup {
         keys: vault.keys,
@@ -715,8 +754,10 @@ fn restore_to_path(backup: &DecryptedBackup, path: &Path, vault_password: &str) 
         keep.restore_stored_share(&share)?;
     }
 
+    // Stored as backed up, without the change-chain check a new version
+    // gets, so a version stored before that check still restores.
     for d in &backup.wallet_descriptors {
-        keep.store_wallet_descriptor(d)?;
+        keep.storage.store_descriptor(d)?;
     }
 
     for c in &backup.relay_configs {
@@ -905,10 +946,41 @@ mod tests {
     }
 
     fn backup_of(shares: Vec<BackupShare>) -> Vec<u8> {
+        sealed_unchecked(shares, vec![])
+    }
+
+    /// A backup of `shares` and `wallet_descriptors` sealed without the
+    /// creation-time wallet chain check, as an older or foreign writer could.
+    fn sealed_unchecked(
+        shares: Vec<BackupShare>,
+        wallet_descriptors: Vec<WalletDescriptor>,
+    ) -> Vec<u8> {
+        let backup = VaultBackup {
+            version: backup_version(&shares),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            keys: vec![],
+            shares,
+            wallet_descriptors,
+            relay_configs: vec![],
+            health_statuses: vec![],
+            config: BackupConfig {
+                kill_switch: false,
+                proxy: None,
+            },
+            audit_entries: vec![],
+            secrets: vec![],
+        };
+        encode_backup(&backup, "backup-passphrase-ok").unwrap()
+    }
+
+    fn create_of(
+        shares: Vec<BackupShare>,
+        wallet_descriptors: Vec<WalletDescriptor>,
+    ) -> Result<Vec<u8>> {
         create_backup_from_data(
             vec![],
             shares,
-            vec![],
+            wallet_descriptors,
             vec![],
             vec![],
             BackupConfig {
@@ -918,7 +990,238 @@ mod tests {
             vec![],
             "backup-passphrase-ok",
         )
-        .unwrap()
+    }
+
+    #[test]
+    fn a_group_whose_versions_span_chains_backs_up_and_restores() {
+        let dir = tempdir().unwrap();
+        let mut keep = create_test_keep(&dir.path().join("source"));
+        let shares = keep
+            .frost_generate(2, 3, "g", crate::frost::WalletChaincode::Random)
+            .unwrap();
+        let group = *shares[0].group_pubkey();
+        let own = shares[0].metadata.wallet_chaincode.unwrap();
+        let legacy = crate::frost_bip32::legacy_chaincode(&group);
+        let xpub = |chaincode: [u8; 32]| bitcoin::bip32::Xpub {
+            network: bitcoin::NetworkKind::Test,
+            depth: 0,
+            parent_fingerprint: Default::default(),
+            child_number: bitcoin::bip32::ChildNumber::from_normal_idx(0).unwrap(),
+            public_key: bitcoin::secp256k1::PublicKey::from_slice(
+                &[&[0x02u8][..], &group[..]].concat(),
+            )
+            .unwrap(),
+            chain_code: chaincode.into(),
+        };
+        let version = |receive: [u8; 32], change: [u8; 32], version: u32| WalletDescriptor {
+            group_pubkey: group,
+            external_descriptor: format!("tr({}/0/*)", xpub(receive)),
+            internal_descriptor: format!("tr({}/1/*)", xpub(change)),
+            network: "regtest".into(),
+            created_at: 0,
+            device_registrations: Vec::new(),
+            policy_hash: [0; 32],
+            version,
+            previous_descriptor_hash: None,
+            policy: None,
+        };
+        keep.store_wallet_descriptor(&version(legacy, legacy, 1))
+            .unwrap();
+        keep.store_wallet_descriptor(&version(own, own, 2)).unwrap();
+        let Err(e) = keep.store_wallet_descriptor(&version(own, legacy, 3)) else {
+            panic!("a version whose change is on another chain must be refused")
+        };
+        assert!(e.to_string().contains("change descriptor"), "{e}");
+
+        let data = create_backup(&keep, "backup-passphrase-ok").unwrap();
+        let target = dir.path().join("restored");
+        let info =
+            restore_backup(&data, "backup-passphrase-ok", &target, "new-password-456").unwrap();
+        assert_eq!((info.share_count, info.descriptor_count), (3, 2));
+        let mut restored = Keep::open(&target).unwrap();
+        restored.unlock("new-password-456").unwrap();
+        assert_eq!(
+            restored
+                .list_wallet_descriptor_versions(&group)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(restored.frost_wallet_chaincode(&group).unwrap(), Some(own));
+
+        let share = |chaincode: Option<[u8; 32]>| {
+            let mut share = chaincode_share(0, 1, chaincode);
+            share.group_pubkey = hex::encode(group);
+            share
+        };
+        for (chaincode, versions, why) in [
+            (
+                None,
+                vec![
+                    version(legacy, legacy, 1),
+                    version([0x42; 32], [0x42; 32], 2),
+                ],
+                "different wallet chain",
+            ),
+            (
+                Some(own),
+                vec![version(legacy, legacy, 1), version(own, legacy, 2)],
+                "change descriptor",
+            ),
+        ] {
+            let Err(e) = create_of(vec![share(chaincode)], versions.clone()) else {
+                panic!("a backup with a version off its group's chains must not be created")
+            };
+            assert!(e.to_string().contains(why), "{e}");
+            let Err(e) = decrypt_backup(
+                &sealed_unchecked(vec![share(chaincode)], versions),
+                "backup-passphrase-ok",
+            ) else {
+                panic!("a backup with a version off its group's chains must be refused")
+            };
+            assert!(e.to_string().contains(why), "{e}");
+        }
+        let target = dir.path().join("refused");
+        assert!(restore_backup(
+            &sealed_unchecked(vec![share(None)], vec![version([0x42; 32], [0x42; 32], 1)]),
+            "backup-passphrase-ok",
+            &target,
+            "new-password-456",
+        )
+        .is_err());
+        assert!(!target.exists());
+        decrypt_backup(
+            &sealed_unchecked(
+                vec![share(Some(own))],
+                vec![version(legacy, legacy, 1), version(own, own, 2)],
+            ),
+            "backup-passphrase-ok",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_watch_only_version_whose_halves_disagree_is_refused() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let secret = bitcoin::secp256k1::SecretKey::from_slice(&[0x12; 32]).unwrap();
+        let (xonly, _) = secret.x_only_public_key(&secp);
+        let group = xonly.serialize();
+        let half = |chaincode: [u8; 32], branch: u32| {
+            let xpub = bitcoin::bip32::Xpub {
+                network: bitcoin::NetworkKind::Test,
+                depth: 0,
+                parent_fingerprint: Default::default(),
+                child_number: bitcoin::bip32::ChildNumber::from_normal_idx(0).unwrap(),
+                public_key: xonly.public_key(bitcoin::secp256k1::Parity::Even),
+                chain_code: chaincode.into(),
+            };
+            format!("tr({xpub}/{branch}/*)")
+        };
+        let version = |internal: String| WalletDescriptor {
+            group_pubkey: group,
+            external_descriptor: half([7; 32], 0),
+            internal_descriptor: internal,
+            network: "regtest".into(),
+            created_at: 0,
+            device_registrations: Vec::new(),
+            policy_hash: [0; 32],
+            version: 1,
+            previous_descriptor_hash: None,
+            policy: None,
+        };
+        let bad = version(half([8; 32], 1));
+        let e = create_of(vec![], vec![bad.clone()]).unwrap_err();
+        assert!(
+            e.to_string().contains(&format!(
+                "version 1 of the wallet descriptor of group {}",
+                hex::encode(group)
+            )),
+            "{e}"
+        );
+        let Err(e) = decrypt_backup(&sealed_unchecked(vec![], vec![bad]), "backup-passphrase-ok")
+        else {
+            panic!("a watch-only version whose halves disagree must not decrypt")
+        };
+        assert!(e.to_string().contains("change descriptor"), "{e}");
+
+        for internal in [half([7; 32], 1), String::new()] {
+            let data = create_of(vec![], vec![version(internal)]).unwrap();
+            assert!(decrypt_backup(&data, "backup-passphrase-ok").is_ok());
+        }
+    }
+
+    #[test]
+    fn a_key_with_a_version_off_its_legacy_chain_is_refused() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let secret = bitcoin::secp256k1::SecretKey::from_slice(&[0x11; 32]).unwrap();
+        let (xonly, _) = secret.x_only_public_key(&secp);
+        let group = xonly.serialize();
+        let legacy = crate::frost_bip32::legacy_chaincode(&group);
+        let version = |chaincode: [u8; 32]| {
+            let xpub = bitcoin::bip32::Xpub {
+                network: bitcoin::NetworkKind::Test,
+                depth: 0,
+                parent_fingerprint: Default::default(),
+                child_number: bitcoin::bip32::ChildNumber::from_normal_idx(0).unwrap(),
+                public_key: xonly.public_key(bitcoin::secp256k1::Parity::Even),
+                chain_code: chaincode.into(),
+            };
+            WalletDescriptor {
+                group_pubkey: group,
+                external_descriptor: format!("tr({xpub}/0/*)"),
+                internal_descriptor: format!("tr({xpub}/1/*)"),
+                network: "regtest".into(),
+                created_at: 0,
+                device_registrations: Vec::new(),
+                policy_hash: [0; 32],
+                version: 1,
+                previous_descriptor_hash: None,
+                policy: None,
+            }
+        };
+        let sealed_with = |descriptor: WalletDescriptor, shares: Vec<BackupShare>| {
+            let backup = VaultBackup {
+                version: backup_version(&shares),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                keys: vec![BackupKey {
+                    pubkey: hex::encode(group),
+                    key_type: "Nostr".into(),
+                    name: "key".into(),
+                    created_at: 0,
+                    last_used: None,
+                    sign_count: 0,
+                    secret: hex::encode([0x11u8; 32]),
+                }],
+                shares,
+                wallet_descriptors: vec![descriptor],
+                relay_configs: vec![],
+                health_statuses: vec![],
+                config: BackupConfig {
+                    kill_switch: false,
+                    proxy: None,
+                },
+                audit_entries: vec![],
+                secrets: vec![],
+            };
+            encode_backup(&backup, "backup-passphrase-ok").unwrap()
+        };
+        let sealed = |descriptor: WalletDescriptor| sealed_with(descriptor, vec![]);
+        let Err(e) = decrypt_backup(&sealed(version([0x42; 32])), "backup-passphrase-ok") else {
+            panic!("a key with a version off its legacy chain must be refused")
+        };
+        assert!(e.to_string().contains("different wallet chain"), "{e}");
+        decrypt_backup(&sealed(version(legacy)), "backup-passphrase-ok").unwrap();
+
+        let mut ed25519 = chaincode_share(0, 1, Some([0x42; 32]));
+        ed25519.group_pubkey = hex::encode(group);
+        ed25519.ciphersuite = crate::frost::Ciphersuite::Ed25519;
+        let Err(e) = decrypt_backup(
+            &sealed_with(version([0x42; 32]), vec![ed25519]),
+            "backup-passphrase-ok",
+        ) else {
+            panic!("an Ed25519 share must not put the key's group on another chain")
+        };
+        assert!(e.to_string().contains("different wallet chain"), "{e}");
     }
 
     #[test]
@@ -969,6 +1272,19 @@ mod tests {
                 chaincode_share(7, 2, second),
                 chaincode_share(8, 1, None),
             ]);
+            let Err(err) = create_of(
+                vec![
+                    chaincode_share(7, 1, Some([0x42u8; 32])),
+                    chaincode_share(7, 2, second),
+                ],
+                vec![],
+            ) else {
+                panic!("a backup of a group on two chaincodes must not be created")
+            };
+            assert!(
+                err.to_string().contains("different wallet chaincodes"),
+                "{err}"
+            );
             let Err(err) = decrypt_backup(&data, "backup-passphrase-ok") else {
                 panic!("a group on two chaincodes must be refused")
             };
@@ -1003,7 +1319,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut keep = create_test_keep(&dir.path().join("src"));
         keep.unlock("test-password-123").unwrap();
-        keep.frost_generate(2, 3, "legacy").unwrap();
+        keep.frost_generate(2, 3, "legacy", crate::frost::WalletChaincode::Legacy)
+            .unwrap();
 
         let data = create_backup(&keep, "backup-passphrase-ok").unwrap();
         assert_eq!(u16::from_le_bytes([data[8], data[9]]), VERSION);
@@ -1027,7 +1344,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut keep = create_test_keep(&dir.path().join("src"));
         keep.unlock("test-password-123").unwrap();
-        keep.frost_generate(2, 3, "chaincode").unwrap();
+        keep.frost_generate(2, 3, "chaincode", crate::frost::WalletChaincode::Random)
+            .unwrap();
         for mut stored in keep.frost_list_shares().unwrap() {
             stored.metadata.wallet_chaincode = Some([0x42u8; 32]);
             keep.restore_stored_share(&stored).unwrap();
@@ -1439,7 +1757,9 @@ mod tests {
 
         // Populate every row type the backup envelope ships.
         let key_pubkey = keep.generate_key("primary").unwrap();
-        let shares = keep.frost_split("primary", 2, 3).unwrap();
+        let shares = keep
+            .frost_split("primary", 2, 3, crate::frost::WalletChaincode::Random)
+            .unwrap();
         assert_eq!(shares.len(), 3, "split should produce 3 shares");
         let group_pubkey = shares[0].metadata.group_pubkey;
 
