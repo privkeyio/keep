@@ -263,6 +263,7 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+#[derive(Clone)]
 pub struct PermissionManager {
     apps: HashMap<PublicKey, AppPermission>,
     global_auto_approve: HashSet<Kind>,

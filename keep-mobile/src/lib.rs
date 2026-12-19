@@ -4447,6 +4447,9 @@ impl KeepMobile {
     /// selected, and with `BunkerConfigChanged` when `config.account` names
     /// another account than the active one.
     pub fn save_bunker_config(&self, config: BunkerConfigInfo) -> Result<(), KeepMobileError> {
+        // Kept as one entry per key, the form a pairing counts and adds to.
+        let mut config = config;
+        config.authorized_clients = nip46::distinct_clients(&config.authorized_clients);
         // A listed client is always admitted only while the list fits the
         // engine's app table.
         if config.authorized_clients.len() > keep_nip46::PermissionManager::MAX_CONNECTED_APPS {

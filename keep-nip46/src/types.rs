@@ -166,6 +166,18 @@ pub enum ClientListing {
     Unavailable,
 }
 
+/// What [`ServerCallbacks::commit_pairing`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairingCommit {
+    /// Nothing was spent or saved, and the connect is refused.
+    Refused,
+    /// The secret was spent and the grant saved.
+    Saved,
+    /// The secret was spent, but the grant was not saved, so a restart will
+    /// not restore it.
+    GrantNotSaved,
+}
+
 pub trait ServerCallbacks: Send + Sync + 'static {
     fn on_log(&self, event: LogEvent);
     fn request_approval(&self, request: ApprovalRequest) -> ApprovalResult;
@@ -187,7 +199,8 @@ pub trait ServerCallbacks: Send + Sync + 'static {
         true
     }
     /// [`Self::persist_permissions`] once `client` was paired on the connect
-    /// secret. An embedder that keeps a client list lists `client` in the
+    /// secret, through the default [`Self::commit_pairing`] or for a secret
+    /// generated for the run. An embedder that keeps a client list lists `client` in the
     /// same write. Returns whether `client`'s grant was saved, so that a
     /// restart restores it. One that was not is reported through `on_log`
     /// with the action [`GRANT_NOT_SAVED`]. Default: `persist_permissions`.
@@ -198,9 +211,33 @@ pub trait ServerCallbacks: Send + Sync + 'static {
     ) -> bool {
         self.persist_permissions(grants)
     }
-    /// Called when the first app admitted on the connect secret has used it
-    /// up, with that `used` secret and the `fresh` one that replaces it,
-    /// before that app is admitted. A record shared by more than one engine
+    /// Spends the connect secret `used` on `client`: `fresh` replaces it and
+    /// `grants`, which hold `client`'s, are saved, with `client` listed by
+    /// an embedder that keeps a list. Called with the permission table
+    /// locked, once `client` was admitted there. [`PairingCommit::Refused`]
+    /// refuses the connect, and the embedder then keeps `used` and saves
+    /// nothing. Default: [`Self::persist_connect_secret`], refusing when it
+    /// does, then [`Self::persist_paired`].
+    fn commit_pairing(
+        &self,
+        client: &PublicKey,
+        used: &str,
+        fresh: &str,
+        grants: Vec<keep_core::relay::StoredBunkerPermission>,
+    ) -> PairingCommit {
+        if !self.persist_connect_secret(used, fresh) {
+            return PairingCommit::Refused;
+        }
+        if self.persist_paired(client, grants) {
+            PairingCommit::Saved
+        } else {
+            PairingCommit::GrantNotSaved
+        }
+    }
+    /// Called by the default [`Self::commit_pairing`] when the first app
+    /// admitted on the connect secret has used it up, with that `used`
+    /// secret and the `fresh` one that replaces it, before that app's grant
+    /// is saved. A record shared by more than one engine
     /// is written only while it still holds `used`, so two engines cannot
     /// each spend the same secret. Returning `false` refuses the connect and
     /// keeps the old secret. Default `false`, so an embedder that keeps no record refuses

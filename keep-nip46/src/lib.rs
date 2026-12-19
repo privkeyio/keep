@@ -40,4 +40,6 @@ pub use rate_limit::{RateLimitConfig, RateLimiter};
 pub use server::{
     BunkerUrlRenewed, JoinedRelays, PreGrantedApp, Rejoined, Server, ServerConfig, ServerRelays,
 };
-pub use types::{ApprovalRequest, ClientListing, LogEvent, ServerCallbacks, NIP98_HTTP_AUTH};
+pub use types::{
+    ApprovalRequest, ClientListing, LogEvent, PairingCommit, ServerCallbacks, NIP98_HTTP_AUTH,
+};

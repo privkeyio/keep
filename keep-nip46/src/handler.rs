@@ -24,7 +24,7 @@ use crate::permissions::{
 use crate::rate_limit::{RateLimitConfig, RateLimiter};
 use crate::types::{
     ApprovalRequest, ApprovalResult, ClientListing, ConnectAuthorization, HttpAuthDetails,
-    LogEvent, RememberDuration, ServerCallbacks, GRANT_NOT_SAVED, NIP98_HTTP_AUTH,
+    LogEvent, PairingCommit, RememberDuration, ServerCallbacks, GRANT_NOT_SAVED, NIP98_HTTP_AUTH,
     NIP98_MAX_REMEMBER_SECS,
 };
 
@@ -416,35 +416,52 @@ impl SignerHandler {
         provided.is_some_and(|s| Sha256::digest(s.as_bytes()).ct_eq(&expected_hash).into())
     }
 
-    /// Uses up the connect secret `provided`, putting a fresh one, persisted
-    /// first, in its place. Refused when `provided` is no longer the secret,
-    /// because a connect that raced this one used it up first. Returns the
-    /// fresh secret, for `announce_renewed` once the locks are let go.
-    fn consume_secret(&self, provided: Option<&str>) -> Result<Option<Zeroizing<String>>> {
-        let Some(slot) = &self.expected_secret else {
-            return Ok(None);
-        };
+    /// Spends the connect secret `provided` on `client`, admitted in the
+    /// table whose snapshot `grants` is, putting a fresh one in its place.
+    /// A secret generated for this run is renewed in memory, since no
+    /// restart serves it again, and the grant saved through
+    /// `persist_paired`. A configured one is spent with the grant saved in
+    /// one `commit_pairing`, so with no callbacks it is refused. Refused
+    /// too when `provided` is no longer the secret, as when a publish of
+    /// another engine adopted a secret it spent. Returns the fresh secret,
+    /// for `announce_renewed` once the locks are let go, and whether the
+    /// grant was saved.
+    fn spend_secret(
+        &self,
+        client: &PublicKey,
+        provided: Option<&str>,
+        grants: Vec<keep_core::relay::StoredBunkerPermission>,
+    ) -> Result<(Zeroizing<String>, bool)> {
+        let invalid = || KeepError::PermissionDenied("invalid secret".into());
+        let slot = self.expected_secret.as_ref().ok_or_else(invalid)?;
         let mut current = slot.lock().unwrap_or_else(|e| e.into_inner());
         if !Self::secret_matches(&current, provided) {
-            return Err(KeepError::PermissionDenied("invalid secret".into()));
+            return Err(invalid());
         }
         let next = Zeroizing::new(hex::encode(keep_core::crypto::try_random_bytes::<16>()?));
-        // A secret generated for this run is renewed in memory, since no
-        // restart serves it again. A configured one must be persisted, so
-        // with no callbacks it is refused as the default
-        // `persist_connect_secret` refuses it.
-        let renewed = self.ephemeral_secret
-            || self
-                .callbacks
-                .as_ref()
-                .is_some_and(|cb| cb.persist_connect_secret(&current, &next));
-        if !renewed {
-            return Err(KeepError::PermissionDenied(
-                "the connect secret could not be renewed".into(),
-            ));
-        }
+        let committed = match &self.callbacks {
+            Some(cb) if self.ephemeral_secret => {
+                if cb.persist_paired(client, grants) {
+                    PairingCommit::Saved
+                } else {
+                    PairingCommit::GrantNotSaved
+                }
+            }
+            None if self.ephemeral_secret => PairingCommit::Saved,
+            Some(cb) => cb.commit_pairing(client, &current, &next, grants),
+            None => PairingCommit::Refused,
+        };
+        let saved = match committed {
+            PairingCommit::Refused => {
+                return Err(KeepError::PermissionDenied(
+                    "the connect secret could not be renewed".into(),
+                ))
+            }
+            PairingCommit::Saved => true,
+            PairingCommit::GrantNotSaved => false,
+        };
         *current = next.clone();
-        Ok(Some(next))
+        Ok((next, saved))
     }
 
     /// Tells the renewal hook the fresh secret, then lets the next spend's
@@ -787,7 +804,6 @@ impl SignerHandler {
         let mut pm = self.permissions.lock().await;
         let mut authorization = authorization;
         let mut consumed = false;
-        let mut renewed = None;
         if let Some(valid) = secret_check {
             // Read again under the lock, so a revoke that lands after the
             // check above leaves this connect needing the secret. Only a live
@@ -801,10 +817,10 @@ impl SignerHandler {
             if readmitted {
                 authorization = ConnectAuthorization::Readmitted;
             }
-            // Used up under the permissions lock, so of two connects racing
+            // Spent under the permissions lock, so of two connects racing
             // with the same secret only the first is admitted on it. Whether
             // admission takes the app is settled first without changing the
-            // table, so a secret that cannot be replaced evicts nobody.
+            // table, so a secret that cannot be spent evicts nobody.
             let fits = match &listing {
                 ClientListing::Unrestricted => pm.would_connect(&app_pubkey),
                 ClientListing::Listed(listed) => pm.would_admit_listed(&app_pubkey, listed),
@@ -826,26 +842,18 @@ impl SignerHandler {
                         _ => KeepError::CapacityExceeded("too many connected apps".into()),
                     });
                 }
-                match self.consume_secret(secret.as_deref()) {
-                    Ok(fresh) => renewed = fresh.zip(turn.take()),
-                    Err(e) => {
-                        drop(pm);
-                        drop(turn);
-                        self.audit.lock().await.log(
-                            AuditEntry::new(AuditAction::Connect, app_pubkey)
-                                .with_success(false)
-                                .with_reason(e.to_string()),
-                        );
-                        return Err(e);
-                    }
-                }
                 consumed = true;
             }
         }
-        drop(turn);
+        if !consumed {
+            drop(turn.take());
+        }
         if self.auto_approve && authorization != ConnectAuthorization::Readmitted {
             requested_perms = Permission::ALL;
         }
+        // Put back if the secret cannot be spent, so a refused pairing
+        // evicts and admits nobody.
+        let before = consumed.then(|| pm.clone());
         let (refusal, dropped) = match &listing {
             ClientListing::Unrestricted => (None, false),
             ClientListing::Listed(listed) => {
@@ -862,8 +870,12 @@ impl SignerHandler {
             ),
         };
         if let Some(e) = refusal {
+            if let Some(before) = before {
+                *pm = before;
+            }
+            let dropped = dropped && !consumed;
             drop(pm);
-            self.announce_renewed(renewed);
+            drop(turn);
             if dropped {
                 self.persist_permissions().await;
             }
@@ -880,8 +892,11 @@ impl SignerHandler {
             pm.revoke(&app_pubkey);
         }
         if !pm.connect_with_permissions(app_pubkey, name.clone(), requested_perms, auto_kinds) {
+            if let Some(before) = before {
+                *pm = before;
+            }
             drop(pm);
-            self.announce_renewed(renewed);
+            drop(turn);
             self.audit.lock().await.log(
                 AuditEntry::new(AuditAction::Connect, app_pubkey)
                     .with_success(false)
@@ -891,22 +906,42 @@ impl SignerHandler {
                 "too many connected apps".into(),
             ));
         }
+        let mut renewed = None;
+        let mut saved = !dropped;
         if consumed {
             // Paired, so the grant this secret admitted is persisted and
             // restored with its own permissions, and the app reconnects on
             // it after a restart without the secret it used up.
             pm.pair(&app_pubkey);
+            match self.spend_secret(&app_pubkey, secret.as_deref(), pm.stored_snapshot()) {
+                Ok((fresh, grant_saved)) => {
+                    renewed = turn.take().map(|turn| (fresh, turn));
+                    saved = grant_saved;
+                }
+                Err(e) => {
+                    // Nothing was spent, so nothing is left admitted on it.
+                    if let Some(before) = before {
+                        *pm = before;
+                    }
+                    drop(pm);
+                    drop(turn);
+                    self.audit.lock().await.log(
+                        AuditEntry::new(AuditAction::Connect, app_pubkey)
+                            .with_success(false)
+                            .with_reason(e.to_string()),
+                    );
+                    return Err(e);
+                }
+            }
         }
         drop(pm);
         self.announce_renewed(renewed);
-        // The secret is spent, so a grant that cannot be saved does not fail
-        // the connect. It is reported instead, since a restart will not
-        // restore it.
-        let saved = if consumed {
-            self.persist_paired(&app_pubkey).await
-        } else {
-            !dropped || self.persist_permissions().await
-        };
+        if !consumed && !saved {
+            saved = self.persist_permissions().await;
+        }
+        // The secret is spent, so a grant the embedder spent it without
+        // saving does not fail the connect. It is reported instead, since a
+        // restart will not restore it.
         if consumed && !saved {
             self.report_grant_not_saved(app_pubkey).await;
         }
@@ -1543,17 +1578,6 @@ impl SignerHandler {
         let pm = self.permissions.lock().await;
         let snapshot = pm.stored_snapshot();
         callbacks.persist_permissions(snapshot)
-    }
-
-    /// [`Self::persist_permissions`] through `persist_paired`, once `client`
-    /// was paired on the connect secret.
-    async fn persist_paired(&self, client: &PublicKey) -> bool {
-        let Some(ref callbacks) = self.callbacks else {
-            return true;
-        };
-        let pm = self.permissions.lock().await;
-        let snapshot = pm.stored_snapshot();
-        callbacks.persist_paired(client, snapshot)
     }
 
     async fn report_grant_not_saved(&self, app_pubkey: PublicKey) {
@@ -4647,8 +4671,9 @@ mod tests {
         }
     }
 
-    // A listed newcomer refused because its new secret cannot be kept evicts
-    // nobody from a full table, and nothing is persisted.
+    // A listed newcomer refused because its pairing cannot be committed
+    // evicts nobody from a full table, is not admitted, and nothing is
+    // persisted, spent or announced.
     #[tokio::test]
     async fn a_refused_secret_write_evicts_nobody() {
         let newcomer = Keys::generate().public_key();
@@ -4656,13 +4681,18 @@ mod tests {
             listed: newcomer,
             persisted: std::sync::atomic::AtomicUsize::new(0),
         });
+        let announced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&announced);
         let handler = SignerHandler::new(
             setup_keyring(),
             Arc::new(Mutex::new(PermissionManager::new())),
             Arc::new(Mutex::new(AuditLog::new(100))),
             Some(cb.clone()),
         )
-        .with_expected_secret("secret".into());
+        .with_expected_secret("secret".into())
+        .with_secret_renewed(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
         let existing: Vec<PublicKey> = (0..PermissionManager::MAX_CONNECTED_APPS)
             .map(|_| Keys::generate().public_key())
             .collect();
@@ -4680,5 +4710,7 @@ mod tests {
         assert!(existing.iter().all(|app| pm.get_app(app).is_some()));
         assert!(pm.get_app(&newcomer).is_none());
         assert_eq!(cb.persisted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(announced.load(Ordering::SeqCst), 0);
+        assert_eq!(handler.connect_secret().unwrap().as_str(), "secret");
     }
 }
