@@ -767,7 +767,10 @@ pub struct BunkerConfigInfo {
     /// that carries one is refused with `BunkerConfigChanged` once anything
     /// was written since. A save from an older read therefore neither drops
     /// nor brings back a client, nor undoes a newer `enabled`. A save without
-    /// one replaces the config as given.
+    /// one replaces the config as given, except that it may not take off a
+    /// client the stored list holds: that is refused with
+    /// `BunkerConfigChanged`, since the core may have listed the client in a
+    /// pairing that spent the URL it was given.
     #[uniffi(default = None)]
     pub revision: Option<u64>,
     /// The account, as lowercase group hex, this was read for. A save that
@@ -4490,6 +4493,25 @@ impl KeepMobile {
                 .iter()
                 .filter_map(|c| nostr_sdk::PublicKey::parse(c).ok())
                 .collect();
+            if config.revision.is_none() && !was_listed.is_subset(&listed) {
+                return Err(KeepMobileError::BunkerConfigChanged);
+            }
+            // Only a pairing or an accept lists a client together with its
+            // grant, so one listed here has none. A grant stored for it, as a
+            // pairing refused after its grant was written leaves, is dropped
+            // under the relay config lock in this section, so listing the
+            // client never restores it.
+            let added: std::collections::HashSet<&nostr_sdk::PublicKey> =
+                listed.difference(&was_listed).collect();
+            if !added.is_empty() {
+                let _relays = self
+                    .relay_config_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.retain_bunker_permissions_locked(&group, |pk| {
+                    !pk.is_some_and(|pk| added.contains(pk))
+                })?;
+            }
             stored.enabled = config.enabled;
             stored.authorized_clients = config.authorized_clients;
             stored.client_list_revision = stored.client_list_revision.wrapping_add(1);

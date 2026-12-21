@@ -4867,10 +4867,11 @@ mod tests {
     /// never returned stopped every later request from every client.
     #[test]
     fn an_unanswered_prompt_is_denied_rather_than_waited_on() {
-        struct NeverAnswers(Mutex<std::sync::mpsc::Receiver<()>>);
+        struct NeverAnswers(Mutex<std::sync::mpsc::Receiver<()>>, Arc<AtomicBool>);
         impl BunkerCallbacks for NeverAnswers {
             fn on_log(&self, _event: BunkerLogEvent) {}
             fn request_approval(&self, _request: BunkerApprovalRequest) -> BunkerApprovalResult {
+                self.1.store(true, Ordering::Release);
                 // Parked until the test ends, which is what an implementation
                 // with no timeout of its own does.
                 let _ = self.0.lock().unwrap().recv();
@@ -4887,12 +4888,13 @@ mod tests {
         // Held so the sender outlives the call and the callback stays parked
         // rather than waking on a disconnect.
         let (_hold, rx) = std::sync::mpsc::channel();
+        let asked = Arc::new(AtomicBool::new(false));
         // `mobile` stays owned here: it holds a runtime of its own, and
         // letting the bridge carry the last reference into the async block
         // below drops that runtime from inside an async context, which panics.
         let bridge = CallbackBridge {
             group: group(),
-            callbacks: Arc::new(NeverAnswers(Mutex::new(rx))),
+            callbacks: Arc::new(NeverAnswers(Mutex::new(rx), Arc::clone(&asked))),
             mobile: Arc::clone(&mobile),
             approval_timeout: Duration::from_millis(200),
             generation: 0,
@@ -4900,6 +4902,7 @@ mod tests {
             grant_scope: String::new(),
             serving: Arc::new(AtomicBool::new(true)),
         };
+        make_live(&bridge);
 
         let started = std::time::Instant::now();
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -4918,6 +4921,7 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "the wait must be bounded by the timeout, not by the callback"
         );
+        assert!(asked.load(Ordering::Acquire), "the platform was asked");
     }
 
     /// Prompts that never came back do not accumulate without limit. Past the
@@ -4979,10 +4983,11 @@ mod tests {
     /// panics, so a panicking callback does not retire a slot for good.
     #[test]
     fn a_panicking_prompt_releases_its_slot() {
-        struct Panics;
+        struct Panics(Arc<AtomicUsize>);
         impl BunkerCallbacks for Panics {
             fn on_log(&self, _event: BunkerLogEvent) {}
             fn request_approval(&self, _request: BunkerApprovalRequest) -> BunkerApprovalResult {
+                self.0.fetch_add(1, Ordering::AcqRel);
                 panic!("the platform callback failed");
             }
             fn on_connect(&self, _pubkey: String, _name: String, _a: ConnectAuthorization) {}
@@ -4991,9 +4996,10 @@ mod tests {
         let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
         let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
         let outstanding = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(AtomicUsize::new(0));
         let bridge = CallbackBridge {
             group: group(),
-            callbacks: Arc::new(Panics),
+            callbacks: Arc::new(Panics(Arc::clone(&asked))),
             mobile: Arc::clone(&mobile),
             approval_timeout: Duration::from_secs(5),
             generation: 0,
@@ -5001,6 +5007,7 @@ mod tests {
             grant_scope: String::new(),
             serving: Arc::new(AtomicBool::new(true)),
         };
+        make_live(&bridge);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -5020,6 +5027,11 @@ mod tests {
             outstanding.load(Ordering::Acquire),
             0,
             "a panicking callback must not retire its slot"
+        );
+        assert_eq!(
+            asked.load(Ordering::Acquire),
+            MAX_OUTSTANDING_APPROVALS + 2,
+            "every request reached the platform"
         );
     }
 
@@ -8620,7 +8632,7 @@ mod tests {
             .save_bunker_config(crate::BunkerConfigInfo {
                 enabled: false,
                 authorized_clients: Vec::new(),
-                revision: None,
+                revision: read_revision(&mobile),
                 account: None,
             })
             .unwrap();
@@ -9203,7 +9215,7 @@ mod tests {
                         .save_bunker_config(crate::BunkerConfigInfo {
                             enabled: true,
                             authorized_clients: Vec::new(),
-                            revision: None,
+                            revision: read_revision(&mobile),
                             account: None,
                         })
                         .unwrap();
@@ -9231,15 +9243,20 @@ mod tests {
         stop_and_wait(&starter, &running);
     }
 
+    /// Saves `clients` as the list, on a fresh read as the platform does.
     fn save_listed(mobile: &KeepMobile, clients: &[PublicKey]) {
         mobile
             .save_bunker_config(crate::BunkerConfigInfo {
                 enabled: true,
                 authorized_clients: clients.iter().map(PublicKey::to_hex).collect(),
-                revision: None,
+                revision: read_revision(mobile),
                 account: None,
             })
             .unwrap();
+    }
+
+    fn read_revision(mobile: &KeepMobile) -> Option<u64> {
+        mobile.get_bunker_config().unwrap().revision
     }
 
     fn stored_connected_at(storage: &Arc<dyn SecureStorage>, client: &PublicKey) -> Option<u64> {
@@ -13438,6 +13455,56 @@ mod tests {
         pairs_after_restart(&mobile, &storage, client, &paired.2);
     }
 
+    // The grant a refused pairing left on disk is not restored once the
+    // platform lists that client: a save that lists a client drops any grant
+    // stored for it.
+    #[test]
+    fn a_refused_pairings_grant_is_not_restored_once_its_client_is_listed() {
+        let (mem, storage, mobile) = mem_mobile();
+        let paired = pairing_engine(scoped_bridge(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        *mem.fail_next_writes_to.lock().unwrap() = Some((bunker_key(), 1));
+        assert_refused_leaving_nothing(&mobile, &storage, &paired, client);
+        assert!(stored_grant(&storage, &client).is_some());
+        save_listed(&mobile, &[client]);
+        assert!(stored_grant(&storage, &client).is_none());
+        assert!(!served_after_restart(&mobile, &client));
+    }
+
+    // A save without a revision may not take off a client the stored list
+    // holds, so an older list cannot drop a client a pairing just listed.
+    #[test]
+    fn a_save_without_a_revision_does_not_unlist_a_paired_client() {
+        let (_mem, storage, mobile) = mem_mobile();
+        let other = nostr_sdk::Keys::generate().public_key();
+        save_listed(&mobile, &[other]);
+        let (engine, _, secret) = pairing_engine(scoped_bridge(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        connect_on(&mobile, &engine, client, &secret).unwrap();
+        assert!(matches!(
+            mobile.save_bunker_config(crate::BunkerConfigInfo {
+                enabled: true,
+                authorized_clients: vec![other.to_hex()],
+                revision: None,
+                account: None,
+            }),
+            Err(KeepMobileError::BunkerConfigChanged)
+        ));
+        assert!(stored_config(&storage)
+            .authorized_clients
+            .contains(&client.to_hex()));
+        let added = nostr_sdk::Keys::generate().public_key();
+        mobile
+            .save_bunker_config(crate::BunkerConfigInfo {
+                enabled: true,
+                authorized_clients: vec![other.to_hex(), client.to_hex(), added.to_hex()],
+                revision: None,
+                account: None,
+            })
+            .unwrap();
+        assert_eq!(stored_config(&storage).authorized_clients.len(), 3);
+    }
+
     // A client already listed whose grant write fails is left unlisted,
     // since that write may have landed, so no start serves its grant while
     // the secret is unspent, and after a restart it pairs on the same URL.
@@ -13580,15 +13647,17 @@ mod tests {
         assert_eq!(stored.authorized_clients.len(), max);
         assert!(stored.authorized_clients.contains(&client.to_hex()));
 
+        let mut resaved = listed.clone();
+        resaved.push(client.to_hex());
         mobile
             .save_bunker_config(crate::BunkerConfigInfo {
                 enabled: true,
-                authorized_clients: listed.clone(),
-                revision: None,
+                authorized_clients: resaved,
+                revision: read_revision(&mobile),
                 account: None,
             })
             .unwrap();
-        assert_eq!(stored_config(&storage).authorized_clients.len(), max - 1);
+        assert_eq!(stored_config(&storage).authorized_clients.len(), max);
     }
 
     // A pairing takes over the listing an abandoned accept left, so the
