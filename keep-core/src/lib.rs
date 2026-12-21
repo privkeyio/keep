@@ -4786,6 +4786,39 @@ mod tests {
     }
 
     #[test]
+    fn a_split_with_no_stored_share_refuses_a_version_whose_halves_disagree() {
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        let group = keep.generate_key("watched").unwrap();
+        let mut bad = bip86_version(&group, [7; 32], 1);
+        bad.internal_descriptor = bip86_version(&group, [8; 32], 1).internal_descriptor;
+        keep.storage.store_descriptor(&bad).unwrap();
+
+        let Err(e) = keep.frost_split("watched", 2, 3, frost::WalletChaincode::Random) else {
+            panic!("a split must not take its chain from a version whose halves disagree")
+        };
+        assert!(e.to_string().contains("change descriptor"), "{e}");
+        assert!(keep.frost_list_shares().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_testnet4_version_is_held_to_the_shares_chain() {
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        let group = split_key(&mut keep, "split", frost::WalletChaincode::Random);
+        let own = keep.frost_wallet_chaincode(&group).unwrap().unwrap();
+        let on = |chaincode: [u8; 32], version: u32| WalletDescriptor {
+            network: "testnet4".into(),
+            ..bip86_version(&group, chaincode, version)
+        };
+        let Err(e) = keep.store_wallet_descriptor(&on([8; 32], 1)) else {
+            panic!("a testnet4 version on a third chain must be refused")
+        };
+        assert!(e.to_string().contains("different wallet chain"), "{e}");
+        keep.store_wallet_descriptor(&on(own, 1)).unwrap();
+    }
+
+    #[test]
     fn a_narrower_re_split_keeps_a_stored_legacy_chaincode_as_it_is() {
         let dir = tempdir().unwrap();
         let mut keep = test_keep(&dir.path().join("keep"));

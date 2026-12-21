@@ -118,7 +118,7 @@ fn bip86_chain_chaincode(
 
     let coin = match network.to_lowercase().as_str() {
         "mainnet" | "bitcoin" => 0,
-        "testnet" | "signet" | "regtest" => 1,
+        "testnet" | "testnet3" | "testnet4" | "signet" | "regtest" => 1,
         _ => return None,
     };
     let body = descriptor.split('#').next().unwrap_or(descriptor);
@@ -174,11 +174,13 @@ fn bip86_chain_chaincode(
 /// The wallet chaincode the BIP-86 wallet versions of `group_pubkey` among
 /// `versions` are on, `Some(None)` for the legacy chain, or `None` when none
 /// of them is a BIP-86 wallet of the group. Refused when they are on
-/// different chains.
+/// different chains, or when one names another chain for change than for
+/// receive.
 pub fn versions_wallet_chaincode(
     group_pubkey: &[u8; 32],
     versions: &[crate::wallet::WalletDescriptor],
 ) -> Result<Option<Option<[u8; 32]>>> {
+    check_version_pairs(group_pubkey, versions)?;
     let legacy = legacy_chaincode(group_pubkey);
     let mut found: Option<Option<[u8; 32]>> = None;
     for d in versions.iter().filter(|d| d.group_pubkey == *group_pubkey) {

@@ -559,7 +559,7 @@ pub fn cmd_wallet_descriptor(
     spinner.finish();
 
     let legacy = keep_core::frost_bip32::legacy_chaincode(&group_pubkey);
-    let chaincode = match keep.frost_wallet_chaincode(&group_pubkey) {
+    let (chaincode, held) = match keep.frost_wallet_chaincode(&group_pubkey) {
         Ok(Some(own)) if legacy_chaincode && own != legacy => {
             return Err(KeepError::InvalidInput(
                 "--legacy-chaincode was passed, but this group's stored shares carry their own \
@@ -567,7 +567,7 @@ pub fn cmd_wallet_descriptor(
                     .into(),
             ))
         }
-        Ok(own) => own.unwrap_or(legacy),
+        Ok(own) => (own.unwrap_or(legacy), Some(own)),
         Err(KeepError::KeyNotFound(_)) if legacy_chaincode => {
             let versions = keep.list_wallet_descriptor_versions(&group_pubkey)?;
             if keep_core::frost_bip32::versions_wallet_chaincode(&group_pubkey, &versions)?
@@ -580,7 +580,7 @@ pub fn cmd_wallet_descriptor(
                         .into(),
                 ));
             }
-            legacy
+            (legacy, None)
         }
         Err(KeepError::KeyNotFound(_)) => {
             return Err(KeepError::KeyNotFound(
@@ -613,7 +613,8 @@ pub fn cmd_wallet_descriptor(
 
     let canonical_network = net.to_string();
 
-    // The version of this chain on this network is rewritten in place. Any
+    // A version of this chain on this network is this wallet already, and is
+    // left as it is, since a later version's predecessor hash names it. Any
     // other stored version is kept and this one written after it, as a policy
     // wallet cannot be derived again and an older chain still holds funds.
     let versions = keep.list_wallet_descriptor_versions(&group_pubkey)?;
@@ -628,43 +629,59 @@ pub fn cmd_wallet_descriptor(
                 ) == Some(chaincode)
         })
         .max_by_key(|d| d.version);
-    let latest = versions.iter().max_by_key(|d| d.version);
-    let (version, previous_descriptor_hash) = match (same_chain, latest) {
-        (Some(same), _) => (same.version, same.previous_descriptor_hash),
-        (None, Some(latest)) => (
-            latest.version.checked_add(1).ok_or_else(|| {
-                KeepError::InvalidInput("the wallet descriptor version is at its maximum".into())
-            })?,
-            Some(latest.canonical_hash()),
-        ),
-        (None, None) => (INITIAL_DESCRIPTOR_VERSION, None),
-    };
-
-    let descriptor = WalletDescriptor {
-        group_pubkey,
-        external_descriptor: export.descriptor.clone(),
-        internal_descriptor: internal.clone(),
-        network: canonical_network.clone(),
-        created_at: now,
-        device_registrations: Vec::new(),
-        policy_hash: [0u8; 32],
-        version,
-        previous_descriptor_hash,
-        policy: None,
-    };
-
-    keep.store_wallet_descriptor(&descriptor)?;
+    let kept = same_chain.map(|same| same.version);
+    if kept.is_some() {
+        match held {
+            Some(own) => {
+                keep_core::frost_bip32::check_held_share_versions(&group_pubkey, &versions, own)?
+            }
+            None => keep_core::frost_bip32::check_version_pairs(&group_pubkey, &versions)?,
+        }
+    } else {
+        let (version, previous_descriptor_hash) = match versions.iter().max_by_key(|d| d.version) {
+            Some(latest) => (
+                latest.version.checked_add(1).ok_or_else(|| {
+                    KeepError::InvalidInput(
+                        "the wallet descriptor version is at its maximum".into(),
+                    )
+                })?,
+                Some(latest.canonical_hash()),
+            ),
+            None => (INITIAL_DESCRIPTOR_VERSION, None),
+        };
+        keep.store_wallet_descriptor(&WalletDescriptor {
+            group_pubkey,
+            external_descriptor: export.descriptor.clone(),
+            internal_descriptor: internal.clone(),
+            network: canonical_network.clone(),
+            created_at: now,
+            device_registrations: Vec::new(),
+            policy_hash: [0u8; 32],
+            version,
+            previous_descriptor_hash,
+            policy: None,
+        })?;
+    }
 
     out.newline();
-    out.success("Wallet descriptor created and stored!");
+    match kept {
+        Some(version) => out.success(&format!(
+            "This wallet is already stored as version {version} and is left unchanged."
+        )),
+        None => out.success("Wallet descriptor created and stored!"),
+    }
     out.field("Group", &hex::encode(group_pubkey));
     out.field("Network", &canonical_network);
     out.field("Fingerprint", &export.fingerprint);
+    let (external, internal) = match same_chain {
+        Some(same) => (&same.external_descriptor, &same.internal_descriptor),
+        None => (&export.descriptor, &internal),
+    };
     out.newline();
-    out.field("External (receive)", &export.descriptor);
+    out.field("External (receive)", external);
     out.newline();
-    out.field("Internal (change)", &internal);
-    if internal == export.descriptor {
+    out.field("Internal (change)", internal);
+    if internal == external {
         out.newline();
         out.warn(
             "Single-chain descriptor: every receive and every change output lands on the same address. Address reuse weakens on-chain privacy.",
