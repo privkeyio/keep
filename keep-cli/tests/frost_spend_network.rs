@@ -194,9 +194,7 @@ fn exact_policy(spend: &bitcoin::Psbt) -> (Vec<String>, u64, u64) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wallet_sign_spends_with_a_co_signer_that_opts_in() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
     let relay = common::start_mock_relay().await;
     let relay_url = relay.url().await.to_string();
     let dir = TempDir::new().unwrap();
@@ -304,9 +302,7 @@ fn two_chain_psbt(group: &[u8; 32], chaincode: &[u8; 32]) -> bitcoin::Psbt {
 /// the version it co-signs both inputs.
 #[tokio::test(flavor = "multi_thread")]
 async fn wallet_sign_spends_every_stored_chain_over_the_network() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
     let relay = common::start_mock_relay().await;
     let relay_url = relay.url().await.to_string();
     let dir = TempDir::new().unwrap();
@@ -399,9 +395,7 @@ async fn wallet_sign_spends_every_stored_chain_over_the_network() {
 /// the relay.
 #[tokio::test(flavor = "multi_thread")]
 async fn signer_answers_the_external_signer_protocol() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
     let relay = common::start_mock_relay().await;
     let relay_url = relay.url().await.to_string();
     let dir = TempDir::new().unwrap();

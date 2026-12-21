@@ -2164,9 +2164,7 @@ async fn test_serve_bunker_e2e_sign_verifies() {
     };
 
     // Required once before any nostr/TLS client work.
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let dir = TempDir::new().unwrap();
     let vault = dir.path().join("bunker-vault");
@@ -2319,9 +2317,7 @@ async fn test_list_coexists_with_running_daemon() {
         }
     };
 
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let dir = TempDir::new().unwrap();
     let vault = dir.path().join("daemon-vault");
@@ -2452,9 +2448,7 @@ async fn run_software_dkg_ceremony(publish: bool) -> Option<usize> {
         eprintln!("SKIPPED: keep binary not found (build with: cargo build -p keep-cli)");
         return None;
     };
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock = common::start_mock_relay().await;
     let relay = mock.url().await.to_string();

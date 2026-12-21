@@ -225,17 +225,9 @@ impl PinnedWebSocketTransport {
     fn with_roots(pinning: TlsPinning, roots: RootCertStore) -> Result<Self> {
         let require_pinned = pinning.require_pinned;
 
-        // Both `ClientConfig::builder()` and `WebPkiServerVerifier::builder()`
-        // PANIC when no process-default crypto provider is installed, and the
-        // default is not inferable here because both `ring` and `aws-lc-rs` end
-        // up enabled on rustls through the relay stack. Resolve it explicitly
-        // and hand it to BOTH builders: this is a library entry point reached
-        // across the UniFFI boundary, where an abort would take the host app
-        // down instead of returning an error. Resolving it before the verifier
-        // is built is load-bearing, not cosmetic.
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        // Resolve the provider once and hand it to both the verifier and the
+        // config; see `resolve_crypto_provider` for why this must not panic.
+        let provider = crate::resolve_crypto_provider();
 
         let mut verifier = PinningServerCertVerifier::new_with_provider(
             Arc::new(roots),
@@ -778,7 +770,7 @@ mod tests {
 
     /// A websocket relay over TLS with the test leaf, echoing every message.
     async fn spawn_tls_relay() -> SocketAddr {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::ring_provider());
         let config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

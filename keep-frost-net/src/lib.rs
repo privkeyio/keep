@@ -194,8 +194,36 @@ pub use tpm_policy::TpmAttestationPolicy;
 #[cfg(feature = "tpm-attestation")]
 pub use tpm_producer::{TpmQuoteService, TpmQuoter, DEFAULT_PCR_SLOTS};
 
-pub fn install_default_crypto_provider() {
+/// The ring crypto provider. rustls deprecates it because ring has no
+/// post-quantum key exchange; moving the backend is tracked in keep-dbw.
+#[allow(deprecated)]
+pub fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+}
+
+/// The process-default crypto provider, or a cached [`ring_provider`] when
+/// none is installed.
+///
+/// Every rustls config in this crate must take its provider from here. Never
+/// use `CryptoProvider::get_default_or_install_from_crate_features` or the
+/// provider-less `ClientConfig::builder()` / `WebPkiServerVerifier::builder()`:
+/// both `ring` and `aws-lc-rs` end up enabled on rustls through the relay
+/// stack, so the default is not inferable and those PANIC. This is reached
+/// across the UniFFI boundary, where an abort takes the host app down instead
+/// of returning an error. The fallback is deliberately not installed as the
+/// process default.
+pub(crate) fn resolve_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::CryptoProvider;
+    use std::sync::{Arc, OnceLock};
+
+    static FALLBACK: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| FALLBACK.get_or_init(|| Arc::new(ring_provider())).clone())
+}
+
+pub fn install_default_crypto_provider() {
+    // An already-installed default (possibly aws-lc-rs in tests) is expected;
+    // resolve_crypto_provider then uses that one.
+    let _ = ring_provider().install_default();
 }

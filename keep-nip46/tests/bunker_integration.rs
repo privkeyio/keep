@@ -24,9 +24,7 @@ impl ServerCallbacks for AlwaysApprove {
 
 #[tokio::test]
 async fn test_bunker_e2e_connect_and_sign() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
@@ -163,9 +161,7 @@ async fn test_bunker_e2e_connect_and_sign() {
 
 #[tokio::test]
 async fn test_bunker_rejects_without_auto_approve() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
@@ -201,9 +197,7 @@ async fn test_bunker_rejects_without_auto_approve() {
 
 #[tokio::test]
 async fn test_bunker_permission_scoping() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
@@ -338,9 +332,7 @@ async fn await_nip46_response(
 
 #[tokio::test]
 async fn test_bunker_e2e_returned_event_signature_verifies() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
@@ -503,9 +495,7 @@ struct ConnectedBunker {
 }
 
 async fn bunker_with_connected_client(transport: Option<[u8; 32]>) -> ConnectedBunker {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
@@ -772,9 +762,7 @@ impl ServerCallbacks for RecordingRefuser {
 // and what the client asks for beyond the connect grant is refused outright.
 #[tokio::test]
 async fn test_e2e_kinds_named_on_connect_still_prompt() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
@@ -919,9 +907,7 @@ async fn test_e2e_kinds_named_on_connect_still_prompt() {
 // and has to connect again. A row saved since keeps signing them.
 #[tokio::test]
 async fn test_e2e_unvetted_restored_kinds_are_not_signed_unprompted() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     for vetted in [false, true] {
         let mock_relay = common::start_mock_relay().await;
@@ -1128,9 +1114,7 @@ fn dated_request(
 // behind is.
 #[tokio::test]
 async fn test_e2e_requests_dated_outside_the_run_are_not_handled() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
@@ -1242,9 +1226,7 @@ impl ServerCallbacks for HeldSignPrompt {
 // not hold up another app's request that needs no prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_e2e_an_open_prompt_does_not_stall_another_app() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
