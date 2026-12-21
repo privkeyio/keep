@@ -111,8 +111,9 @@ pub fn nip55_effective_grant_duration(
 /// monotonic (`created_at_elapsed` + `duration_ms`) clock and falls back to
 /// wall-clock when the monotonic stamp is absent; a backwards wall-clock jump
 /// relative to `created_at` reads as expired (fail-closed against clock
-/// manipulation). The single source of truth for NIP-55 expiry, shared by
-/// permission rows and per-app settings. Mirrors
+/// manipulation). This is the timestamp rule only, shared by permission rows
+/// and per-app settings. A stored permission row's full expiry, including the
+/// sensitive-kind cap, is `nip55_permission_expired`. Mirrors
 /// `PermissionEntities.kt::isTimestampExpired`.
 #[uniffi::export]
 pub fn nip55_timestamp_expired(
@@ -161,6 +162,69 @@ fn is_expired(perm: &Nip55StoredPermission, now_elapsed_ms: i64, now_wall_ms: i6
     )
 }
 
+/// An allow for a sensitive kind never outlives the clamped `Forever` grant,
+/// measured from its original creation, whatever its stored lifetime says (rows
+/// written before the clamp, before the kind became sensitive, or with a longer
+/// bound). The wall clock is always checked, and the monotonic clock too when
+/// the row carries a monotonic stamp, so rolling either clock back cannot extend
+/// the grant. A missing (non-positive) or future `created_at`, or a monotonic
+/// reading below the stamp, reads as expired.
+fn sensitive_allow_past_ceiling(
+    perm: &Nip55StoredPermission,
+    cap_kind: Option<i32>,
+    now_elapsed_ms: i64,
+    now_wall_ms: i64,
+) -> bool {
+    let Some(kind) = cap_kind else {
+        return false;
+    };
+    if kind < 0
+        || !is_sensitive_kind(kind as u32)
+        || parse_decision(&perm.decision) != Nip55PermissionDecision::Allow
+    {
+        return false;
+    }
+    let Some(lifetime_ms) =
+        nip55_effective_grant_duration(cap_kind, Nip55PermissionDuration::Forever).millis()
+    else {
+        return true;
+    };
+    if perm.created_at <= 0
+        || now_wall_ms < perm.created_at
+        || now_wall_ms >= perm.created_at.saturating_add(lifetime_ms)
+    {
+        return true;
+    }
+    perm.created_at_elapsed > 0
+        && (now_elapsed_ms < perm.created_at_elapsed
+            || now_elapsed_ms.saturating_sub(perm.created_at_elapsed) >= lifetime_ms)
+}
+
+/// True when a stored permission row no longer applies to a request for
+/// `event_kind` (the signed event kind, or the NIP-44 v3 kind the row is scoped
+/// to): its own lifetime has expired, or it is an allow for a sensitive kind
+/// past the clamped `Forever` lifetime. The single expiry rule shared by the
+/// decision and by the permissions screen and cleanup.
+#[uniffi::export]
+pub fn nip55_permission_expired(
+    permission: Nip55StoredPermission,
+    event_kind: Option<i32>,
+    now_elapsed_ms: i64,
+    now_wall_ms: i64,
+) -> bool {
+    permission_expired(&permission, event_kind, now_elapsed_ms, now_wall_ms)
+}
+
+fn permission_expired(
+    perm: &Nip55StoredPermission,
+    cap_kind: Option<i32>,
+    now_elapsed_ms: i64,
+    now_wall_ms: i64,
+) -> bool {
+    is_expired(perm, now_elapsed_ms, now_wall_ms)
+        || sensitive_allow_past_ceiling(perm, cap_kind, now_elapsed_ms, now_wall_ms)
+}
+
 /// Resolve the standing decision for a request. `exact` is the row keyed by the
 /// specific event kind (or the kind-agnostic row when the request carries no
 /// kind); `generic` is the kind-agnostic row. A non-sensitive kind falls back
@@ -175,15 +239,36 @@ pub fn nip55_resolve_decision(
     now_elapsed_ms: i64,
     now_wall_ms: i64,
 ) -> Option<Nip55PermissionDecision> {
-    if let Some(p) = &exact {
-        if !is_expired(p, now_elapsed_ms, now_wall_ms) {
+    resolve_decision(
+        exact.as_ref(),
+        generic.as_ref(),
+        event_kind,
+        event_kind,
+        now_elapsed_ms,
+        now_wall_ms,
+    )
+}
+
+/// `nip55_resolve_decision` with the kind that caps the exact row passed apart
+/// from `event_kind`, so a NIP-44 v3 request caps its kind-scoped row without
+/// opening the generic-row fallback, which only a signed event kind may use.
+pub(crate) fn resolve_decision(
+    exact: Option<&Nip55StoredPermission>,
+    generic: Option<&Nip55StoredPermission>,
+    event_kind: Option<i32>,
+    cap_kind: Option<i32>,
+    now_elapsed_ms: i64,
+    now_wall_ms: i64,
+) -> Option<Nip55PermissionDecision> {
+    if let Some(p) = exact {
+        if !permission_expired(p, cap_kind, now_elapsed_ms, now_wall_ms) {
             return Some(parse_decision(&p.decision));
         }
     }
     if let Some(kind) = event_kind {
         if kind >= 0 && !is_sensitive_kind(kind as u32) {
-            if let Some(g) = &generic {
-                if !is_expired(g, now_elapsed_ms, now_wall_ms) {
+            if let Some(g) = generic {
+                if !permission_expired(g, event_kind, now_elapsed_ms, now_wall_ms) {
                     return Some(parse_decision(&g.decision));
                 }
             }
@@ -378,6 +463,190 @@ mod tests {
             None,
             i64::MAX,
             i64::MAX
+        ));
+    }
+
+    const CREATED_MS: i64 = 1_700_000_000_000;
+    const ADDRESSABLE_KIND: i32 = 30023;
+
+    #[test]
+    fn unbounded_sensitive_allow_past_lifetime_prompts() {
+        for kind in [SENSITIVE_KIND, ADDRESSABLE_KIND] {
+            let exact = Some(perm("allow", CREATED_MS, 0, None));
+            assert_eq!(
+                nip55_resolve_decision(exact, None, Some(kind), 0, CREATED_MS + DAY_MS),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn unbounded_sensitive_allow_within_lifetime_allows() {
+        for kind in [SENSITIVE_KIND, ADDRESSABLE_KIND] {
+            let exact = Some(perm("allow", CREATED_MS, 0, None));
+            assert_eq!(
+                nip55_resolve_decision(exact, None, Some(kind), 0, CREATED_MS + DAY_MS - 1),
+                Some(Nip55PermissionDecision::Allow)
+            );
+        }
+    }
+
+    #[test]
+    fn unbounded_plain_allow_never_expires() {
+        let exact = Some(perm("allow", CREATED_MS, 0, None));
+        assert_eq!(
+            nip55_resolve_decision(exact, None, Some(PLAIN_KIND), 0, CREATED_MS + 365 * DAY_MS),
+            Some(Nip55PermissionDecision::Allow)
+        );
+    }
+
+    #[test]
+    fn unbounded_sensitive_allow_missing_or_future_created_at_fails_closed() {
+        for kind in [SENSITIVE_KIND, ADDRESSABLE_KIND] {
+            for created_at in [0, -1, CREATED_MS + 1] {
+                let exact = Some(perm("allow", created_at, 0, None));
+                assert_eq!(
+                    nip55_resolve_decision(exact, None, Some(kind), 0, CREATED_MS),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sensitive_allow_bound_longer_than_ceiling_expires_at_ceiling() {
+        let exact = Nip55StoredPermission {
+            decision: "allow".into(),
+            expires_at: Some(CREATED_MS + 2 * DAY_MS),
+            created_at: CREATED_MS,
+            created_at_elapsed: 1_000,
+            duration_ms: Some(2 * DAY_MS),
+        };
+        assert_eq!(
+            nip55_resolve_decision(
+                Some(exact.clone()),
+                None,
+                Some(SENSITIVE_KIND),
+                1_000 + DAY_MS - 1,
+                CREATED_MS + DAY_MS - 1
+            ),
+            Some(Nip55PermissionDecision::Allow)
+        );
+        assert_eq!(
+            nip55_resolve_decision(
+                Some(exact),
+                None,
+                Some(SENSITIVE_KIND),
+                1_000 + DAY_MS,
+                CREATED_MS + DAY_MS
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn sensitive_allow_huge_duration_is_capped() {
+        let exact = Some(perm("allow", CREATED_MS, 0, Some(i64::MAX)));
+        assert_eq!(
+            nip55_resolve_decision(exact, None, Some(ADDRESSABLE_KIND), 0, CREATED_MS + DAY_MS),
+            None
+        );
+    }
+
+    #[test]
+    fn sensitive_allow_shorter_bound_expires_at_its_own_time() {
+        let exact = perm("allow", CREATED_MS, 0, Some(HOUR_MS));
+        assert_eq!(
+            nip55_resolve_decision(
+                Some(exact.clone()),
+                None,
+                Some(SENSITIVE_KIND),
+                0,
+                CREATED_MS + HOUR_MS - 1
+            ),
+            Some(Nip55PermissionDecision::Allow)
+        );
+        assert_eq!(
+            nip55_resolve_decision(
+                Some(exact),
+                None,
+                Some(SENSITIVE_KIND),
+                0,
+                CREATED_MS + HOUR_MS
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn sensitive_allow_wall_clock_rolled_back_still_capped_by_monotonic() {
+        let exact = Some(perm("allow", CREATED_MS, 1_000, None));
+        assert_eq!(
+            nip55_resolve_decision(
+                exact.clone(),
+                None,
+                Some(SENSITIVE_KIND),
+                1_000 + DAY_MS - 1,
+                CREATED_MS
+            ),
+            Some(Nip55PermissionDecision::Allow)
+        );
+        assert_eq!(
+            nip55_resolve_decision(
+                exact.clone(),
+                None,
+                Some(SENSITIVE_KIND),
+                1_000 + DAY_MS,
+                CREATED_MS
+            ),
+            None
+        );
+        assert_eq!(
+            nip55_resolve_decision(exact, None, Some(SENSITIVE_KIND), 999, CREATED_MS),
+            None
+        );
+    }
+
+    #[test]
+    fn permission_expired_export_includes_the_cap() {
+        let row = perm("allow", CREATED_MS, 0, None);
+        assert!(!nip55_timestamp_expired(
+            None,
+            CREATED_MS,
+            0,
+            None,
+            0,
+            CREATED_MS + DAY_MS
+        ));
+        assert!(nip55_permission_expired(
+            row.clone(),
+            Some(SENSITIVE_KIND),
+            0,
+            CREATED_MS + DAY_MS
+        ));
+        assert!(!nip55_permission_expired(
+            row.clone(),
+            Some(SENSITIVE_KIND),
+            0,
+            CREATED_MS + DAY_MS - 1
+        ));
+        assert!(!nip55_permission_expired(
+            row,
+            Some(PLAIN_KIND),
+            0,
+            CREATED_MS + DAY_MS
+        ));
+        assert!(!nip55_permission_expired(
+            perm("deny", CREATED_MS, 0, None),
+            Some(SENSITIVE_KIND),
+            0,
+            CREATED_MS + DAY_MS
+        ));
+        assert!(nip55_permission_expired(
+            perm("deny", CREATED_MS, 0, Some(HOUR_MS)),
+            Some(SENSITIVE_KIND),
+            0,
+            CREATED_MS + HOUR_MS
         ));
     }
 

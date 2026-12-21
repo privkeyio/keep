@@ -33,7 +33,7 @@ use crate::nip55::{
     nip55_extract_relay_host, nip55_relay_auth_gate, signable_event_kind_from_json,
     Nip55RelayAuthGate, Nip55RequestType,
 };
-use crate::nip55_policy::{nip55_resolve_decision, Nip55PermissionDecision, Nip55StoredPermission};
+use crate::nip55_policy::{resolve_decision, Nip55PermissionDecision, Nip55StoredPermission};
 use crate::signing_policy::{
     assess_signing_risk, evaluate_sign_policy_selection, AutoSignDecision, SignPolicyEvaluation,
     SignPolicySelection, SigningAuthLevel, SigningRequestContext, SigningRiskAssessment,
@@ -124,6 +124,11 @@ pub struct Nip55DecisionInputs {
     /// Monotonic and wall clock readings for permission-expiry evaluation.
     pub now_elapsed_ms: i64,
     pub now_wall_ms: i64,
+    /// The kind a NIP-44 v3 request's stored row is scoped to. It only caps a
+    /// standing allow for a sensitive kind; it never opens the generic-row
+    /// fallback. `None`, or a kind beyond `i32`, leaves a standing allow with
+    /// no effect (the request prompts). Ignored for every other request type.
+    pub v3_kind: Option<u32>,
 }
 
 /// The decision for a NIP-55 request.
@@ -309,13 +314,29 @@ pub(crate) fn evaluate_nip55_request(
         };
     }
     // `event_kind` is bounded to u16 at derivation, so the i32 cast never wraps.
-    let decision = nip55_resolve_decision(
-        inputs.stored_exact_permission.clone(),
-        inputs.stored_generic_permission.clone(),
-        event_kind.map(|k| k as i32),
+    let resolve_kind = event_kind.map(|k| k as i32);
+    let is_v3 = matches!(
+        inputs.request_type,
+        Nip55RequestType::Nip44V3Encrypt | Nip55RequestType::Nip44V3Decrypt
+    );
+    let v3_cap_kind = inputs.v3_kind.and_then(|k| i32::try_from(k).ok());
+    let cap_kind = if is_v3 { v3_cap_kind } else { resolve_kind };
+    let decision = resolve_decision(
+        inputs.stored_exact_permission.as_ref(),
+        inputs.stored_generic_permission.as_ref(),
+        resolve_kind,
+        cap_kind,
         inputs.now_elapsed_ms,
         inputs.now_wall_ms,
     );
+    // A v3 row is kind-scoped, so without a usable kind the allow cannot be
+    // capped and stands for nothing: prompt instead. Deny and Ask still apply.
+    let decision =
+        if is_v3 && v3_cap_kind.is_none() && decision == Some(Nip55PermissionDecision::Allow) {
+            None
+        } else {
+            decision
+        };
     if decision == Some(Nip55PermissionDecision::Deny) {
         return Nip55Outcome::Reject {
             reason: "deny".to_string(),
@@ -468,6 +489,7 @@ mod tests {
             stored_generic_permission: None,
             now_elapsed_ms: 10_000_000,
             now_wall_ms: 1_700_000_000_000,
+            v3_kind: None,
         }
     }
 
@@ -485,7 +507,7 @@ mod tests {
         Nip55StoredPermission {
             decision: decision.to_string(),
             expires_at: None,
-            created_at: 0,
+            created_at: 1_700_000_000_000,
             created_at_elapsed: 0,
             duration_ms: None,
         }
@@ -1361,5 +1383,105 @@ mod tests {
             Nip55RequestType::SignEvent,
             SigningAuthLevel::None
         ));
+    }
+
+    fn aged_allow(age_ms: i64) -> Nip55StoredPermission {
+        Nip55StoredPermission {
+            created_at: base().now_wall_ms - age_ms,
+            ..perm("allow")
+        }
+    }
+
+    #[test]
+    fn a_sensitive_sign_event_allow_past_the_cap_requires_ui() {
+        for (age_ms, auto) in [(DAY_MS as i64 - 1, true), (DAY_MS as i64, false)] {
+            let mut i = base();
+            i.event_json = r#"{"kind":4}"#.to_string();
+            i.stored_exact_permission = Some(aged_allow(age_ms));
+            let outcome = evaluate_nip55_request(i, false);
+            assert_eq!(outcome == Nip55Outcome::AutoApprove, auto, "{age_ms}");
+            assert!(auto || is_require_ui(&outcome), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_v3_allow_for_a_sensitive_kind_past_the_cap_requires_ui() {
+        for request_type in [
+            Nip55RequestType::Nip44V3Encrypt,
+            Nip55RequestType::Nip44V3Decrypt,
+        ] {
+            for (age_ms, auto) in [(DAY_MS as i64 - 1, true), (DAY_MS as i64, false)] {
+                let mut i = base();
+                i.request_type = request_type.clone();
+                i.v3_kind = Some(4);
+                i.stored_exact_permission = Some(aged_allow(age_ms));
+                let outcome = evaluate_nip55_request(i, false);
+                assert_eq!(
+                    outcome == Nip55Outcome::AutoApprove,
+                    auto,
+                    "{request_type:?} {age_ms}"
+                );
+                assert!(auto || is_require_ui(&outcome), "{outcome:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_v3_kind_never_opens_the_generic_fallback() {
+        let mut i = base();
+        i.request_type = Nip55RequestType::Nip44V3Encrypt;
+        i.v3_kind = Some(1);
+        i.stored_generic_permission = Some(perm("allow"));
+        assert!(is_require_ui(&evaluate_nip55_request(i, false)));
+    }
+
+    fn v3_without_kind(stored: &str) -> Nip55Outcome {
+        let mut i = base();
+        i.request_type = Nip55RequestType::Nip44V3Decrypt;
+        i.stored_exact_permission = Some(perm(stored));
+        evaluate_nip55_request(i, false)
+    }
+
+    #[test]
+    fn a_v3_allow_without_its_kind_requires_ui() {
+        assert!(is_require_ui(&v3_without_kind("allow")));
+    }
+
+    #[test]
+    fn a_v3_deny_without_its_kind_still_rejects() {
+        assert_eq!(reject_reason(&v3_without_kind("deny")), "deny");
+    }
+
+    #[test]
+    fn a_v3_kind_beyond_i32_is_treated_as_missing() {
+        let mut i = base();
+        i.request_type = Nip55RequestType::Nip44V3Encrypt;
+        i.v3_kind = Some(u32::MAX);
+        i.stored_exact_permission = Some(perm("allow"));
+        assert!(is_require_ui(&evaluate_nip55_request(i, false)));
+    }
+
+    #[test]
+    fn v3_kind_is_ignored_for_a_sign_event() {
+        let mut i = base();
+        i.v3_kind = Some(4);
+        i.stored_exact_permission = Some(aged_allow(10 * DAY_MS as i64));
+        assert_eq!(evaluate_nip55_request(i, false), Nip55Outcome::AutoApprove);
+    }
+
+    #[test]
+    fn a_sensitive_allow_past_the_monotonic_cap_requires_ui() {
+        for (elapsed_age, auto) in [(DAY_MS as i64 - 1, true), (DAY_MS as i64, false)] {
+            let mut i = base();
+            i.event_json = r#"{"kind":4}"#.to_string();
+            i.now_elapsed_ms = 2 * DAY_MS as i64;
+            i.stored_exact_permission = Some(Nip55StoredPermission {
+                created_at_elapsed: i.now_elapsed_ms - elapsed_age,
+                ..aged_allow(0)
+            });
+            let outcome = evaluate_nip55_request(i, false);
+            assert_eq!(outcome == Nip55Outcome::AutoApprove, auto, "{elapsed_age}");
+            assert!(auto || is_require_ui(&outcome), "{outcome:?}");
+        }
     }
 }
