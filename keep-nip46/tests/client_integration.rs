@@ -21,9 +21,7 @@ use keep_nip46::{generate_bunker_url, Nip46Client, Server, ServerConfig};
 /// could never reach.
 #[tokio::test]
 async fn strict_pinning_refuses_an_outbound_client_relay_it_cannot_pin() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
@@ -73,9 +71,7 @@ async fn strict_pinning_refuses_an_outbound_client_relay_it_cannot_pin() {
 /// serving side.
 #[tokio::test]
 async fn an_unpinned_outbound_client_connects_without_a_reachable_relay() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     // Nothing is listening on port 1, so no relay can ever reach `Connected`.
     let client = Nip46Client::connect_with(
@@ -92,9 +88,7 @@ async fn an_unpinned_outbound_client_connects_without_a_reachable_relay() {
 
 #[tokio::test]
 async fn test_nip46_client_rejects_unknown_method() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
@@ -162,9 +156,7 @@ async fn test_nip46_client_rejects_unknown_method() {
 
 #[tokio::test]
 async fn test_nip46_client_parses_bunker_url() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let bad = Nip46Client::connect_to("not-a-bunker-url", None, None).await;
     assert!(bad.is_err(), "invalid URL must be rejected");
@@ -258,9 +250,7 @@ async fn run_stub_signer(
 
 #[tokio::test]
 async fn test_nip46_client_register_wallet_returns_hmac() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();

@@ -37,7 +37,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 hex = "0.4"
 base64 = "0.23"
-rustls = "0.23"
+rustls = { version = "0.23", features = ["ring"] }
 rustls-pki-types = "1"
 # Vetted ASN.1/X.509 parser for robust SubjectPublicKeyInfo extraction in cert pinning (replaces a
 # fragile hand-rolled positional DER walk). Already in the dependency tree transitively.

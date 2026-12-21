@@ -85,9 +85,7 @@ async fn run_stub_signer(
 
 #[tokio::test]
 async fn test_get_device_info_happy_path() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
@@ -118,9 +116,7 @@ async fn test_get_device_info_happy_path() {
 
 #[tokio::test]
 async fn test_get_device_info_malformed_payload_errors() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
@@ -232,9 +228,7 @@ async fn run_unknown_method_signer(
 
 #[tokio::test]
 async fn test_get_device_info_unknown_method_errors() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
 
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
@@ -266,9 +260,7 @@ async fn test_get_device_info_unknown_method_errors() {
 }
 
 async fn expect_error_for_payload(payload: String) -> KeepError {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
     let signer_keys = Keys::generate();
@@ -370,9 +362,7 @@ async fn test_get_device_info_rejects_control_chars_in_other() {
 
 #[tokio::test]
 async fn test_get_device_info_normalizes_other_to_known_kind() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    keep_frost_net::install_default_crypto_provider();
     let mock_relay = common::start_mock_relay().await;
     let relay_url = mock_relay.url().await.to_string();
     let signer_keys = Keys::generate();

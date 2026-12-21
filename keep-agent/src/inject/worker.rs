@@ -68,6 +68,8 @@ impl Env {
 /// TLS 1.2 or 1.3 with the ring provider, verifying against `roots` only,
 /// with no early data.
 pub fn client_config(roots: rustls::RootCertStore) -> rustls::ClientConfig {
+    // ring has no post-quantum key exchange; moving the backend is tracked in keep-dbw.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])

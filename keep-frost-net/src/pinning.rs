@@ -120,24 +120,23 @@ impl PinningServerCertVerifier {
     /// anchors are supplied (an empty root store is rejected by rustls rather
     /// than silently trusting everything).
     ///
-    /// Resolves the crypto provider from the process default, which panics if
-    /// none is installed. Library entry points reached across the UniFFI
-    /// boundary must use [`Self::new_with_provider`] instead.
+    /// Uses the process-default crypto provider, falling back to ring when
+    /// none is installed rather than panicking.
     pub fn new(
         roots: Arc<RootCertStore>,
         pins: Arc<Mutex<CertificatePinSet>>,
         require_pinned: bool,
     ) -> Result<Self, rustls::client::VerifierBuilderError> {
-        let inner = WebPkiServerVerifier::builder(roots).build()?;
-        Ok(Self::from_parts(inner, pins, require_pinned))
+        Self::new_with_provider(
+            roots,
+            pins,
+            require_pinned,
+            crate::resolve_crypto_provider(),
+        )
     }
 
     /// As [`Self::new`], but with the crypto provider supplied rather than
-    /// resolved from the process default. `WebPkiServerVerifier::builder`
-    /// resolves it with `get_default_or_install_from_crate_features`, which
-    /// PANICS when nothing is installed and the crate features are ambiguous,
-    /// and they are ambiguous here because both `ring` and `aws-lc-rs` reach
-    /// rustls through the relay stack.
+    /// resolved from the process default.
     pub fn new_with_provider(
         roots: Arc<RootCertStore>,
         pins: Arc<Mutex<CertificatePinSet>>,

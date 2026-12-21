@@ -264,7 +264,9 @@ pub async fn verify_relay_certificate(
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(crate::resolve_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| FrostNetError::Transport(format!("TLS config: {e}")))?
         .with_root_certificates(root_store)
         .with_no_client_auth();
 
