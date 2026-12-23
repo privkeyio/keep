@@ -285,6 +285,11 @@ pub fn change_script_at_index(
         // BIP-389 multipath (`<0;1>`): the change branch is the second
         // single-path descriptor. keep only builds/accepts external-first
         // (`<0;1>`) order (see `multipath_from_external`).
+        if !multipath_has_two_branches(&parsed) {
+            return Err(BitcoinError::Descriptor(
+                "a multipath descriptor must name exactly a receive and a change branch".into(),
+            ));
+        }
         let singles = parsed
             .into_single_descriptors()
             .map_err(|e| BitcoinError::Descriptor(format!("multipath descriptor: {e}")))?;
@@ -354,6 +359,16 @@ fn parse_definite_descriptor(
     parsed
         .at_derivation_index(0)
         .map_err(|e| BitcoinError::Descriptor(format!("definite descriptor: {e}")))
+}
+
+/// Whether every multipath key of `parsed` names exactly two branches, checked
+/// before it is expanded into one descriptor per branch, which miniscript does
+/// not bound and which costs the square of the branch count.
+pub(crate) fn multipath_has_two_branches(parsed: &Descriptor<DescriptorPublicKey>) -> bool {
+    use miniscript::ForEachKey;
+    !parsed.for_any_key(|key| {
+        matches!(key, DescriptorPublicKey::MultiXPub(x) if x.derivation_paths.paths().len() != 2)
+    })
 }
 
 fn parse_descriptor_body(descriptor: &str) -> Result<Descriptor<DescriptorPublicKey>> {

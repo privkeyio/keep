@@ -394,6 +394,14 @@ fn dispatch_audit(
     }
 }
 
+fn wallet_chaincode(legacy: bool) -> keep_core::frost::WalletChaincode {
+    if legacy {
+        keep_core::frost::WalletChaincode::Legacy
+    } else {
+        keep_core::frost::WalletChaincode::Random
+    }
+}
+
 fn dispatch_frost(
     out: &Output,
     path: &std::path::Path,
@@ -407,6 +415,7 @@ fn dispatch_frost(
             name,
             ed25519,
             pubkey_out,
+            legacy_chaincode,
         } => commands::frost::cmd_frost_generate(
             out,
             path,
@@ -415,13 +424,23 @@ fn dispatch_frost(
             &name,
             ed25519,
             pubkey_out.as_deref(),
+            wallet_chaincode(legacy_chaincode),
         ),
         FrostCommands::Split {
             key,
             threshold,
             shares,
             keep_original,
-        } => commands::frost::cmd_frost_split(out, path, &key, threshold, shares, keep_original),
+            legacy_chaincode,
+        } => commands::frost::cmd_frost_split(
+            out,
+            path,
+            &key,
+            threshold,
+            shares,
+            keep_original,
+            wallet_chaincode(legacy_chaincode),
+        ),
         FrostCommands::List => commands::frost::cmd_frost_list(out, path),
         FrostCommands::Export {
             share,
@@ -835,12 +854,14 @@ fn dispatch_wallet(
             group,
             network,
             allow_address_reuse,
+            legacy_chaincode,
         } => commands::wallet::cmd_wallet_descriptor(
             out,
             path,
             &group,
             &network,
             allow_address_reuse,
+            legacy_chaincode,
         ),
         WalletCommands::Delete { group } => commands::wallet::cmd_wallet_delete(out, path, &group),
         WalletCommands::AnnounceKeys {

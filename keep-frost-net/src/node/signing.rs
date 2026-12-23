@@ -211,9 +211,13 @@ pub(crate) enum StoredWalletChains {
 }
 
 impl StoredWalletChains {
-    /// The chains `versions` give `group`.
-    fn of(group: &[u8; 32], versions: &[keep_core::wallet::WalletDescriptor]) -> Self {
-        match keep_bitcoin::frost_psbt::group_wallet_chaincodes(group, versions) {
+    /// The chains `versions` give `group` whose shares carry `own`.
+    fn of(
+        group: &[u8; 32],
+        versions: &[keep_core::wallet::WalletDescriptor],
+        own: Option<&[u8; 32]>,
+    ) -> Self {
+        match keep_bitcoin::frost_psbt::group_wallet_chaincodes(group, versions, own) {
             Ok(chains) => Self::Known(chains),
             Err(e) => {
                 warn!(
@@ -233,8 +237,8 @@ pub struct WalletChainIds {
     /// Every chain the node signs on: the stored versions' chains, then the
     /// share's own when it adds one.
     pub chain_ids: Vec<[u8; 32]>,
-    /// The chain stored with the node's share, set only when it is not
-    /// already one of the stored versions' chains.
+    /// The chain stored with the node's share, set only when it is neither
+    /// the legacy chain nor one of the stored versions' chains.
     pub share_chain_id: Option<[u8; 32]>,
 }
 
@@ -658,9 +662,11 @@ impl KfpNode {
     /// knows no stored version.
     fn stored_wallet_chaincodes(&self) -> Option<StoredWalletChains> {
         let Some(source) = &self.wallet_descriptor_source else {
-            return keep_bitcoin::frost_psbt::group_wallet_chaincodes(&self.group_pubkey, &[])
-                .ok()
-                .map(StoredWalletChains::Known);
+            return Some(StoredWalletChains::of(
+                &self.group_pubkey,
+                &[],
+                self.share.metadata.wallet_chaincode.as_ref(),
+            ));
         };
         let mut versions = match source(&self.group_pubkey) {
             Ok(versions) => versions,
@@ -674,7 +680,11 @@ impl KfpNode {
                 return cached;
             }
         };
-        let chains = StoredWalletChains::of(&self.group_pubkey, &versions);
+        let chains = StoredWalletChains::of(
+            &self.group_pubkey,
+            &versions,
+            self.share.metadata.wallet_chaincode.as_ref(),
+        );
         for d in &mut versions {
             zeroize::Zeroize::zeroize(&mut d.external_descriptor);
             zeroize::Zeroize::zeroize(&mut d.internal_descriptor);
@@ -684,21 +694,20 @@ impl KfpNode {
     }
 
     /// The chaincodes of the group's wallet chains this node knows from its own
-    /// state: each stored BIP-86 version's, the legacy one while no stored
-    /// version is on another, and the one stored with the share. Refused only
+    /// state: each stored BIP-86 version's, the one stored with the share, and
+    /// the legacy one only through a stored version on it or, for a share
+    /// without its own chaincode, while no stored version is on another. Refused only
     /// when the stored versions were never read and the share carries none.
     fn known_wallet_chaincodes(&self) -> Result<Zeroizing<Vec<[u8; 32]>>> {
         self.with_share_chain(self.stored_wallet_chaincodes())
-            .map(|(chaincodes, _)| chaincodes)
     }
 
     /// The chains this node signs on given `stored`, the result of a read of
-    /// the stored versions (`None` when none was ever read), with whether the
-    /// share's own chain was added to them.
+    /// the stored versions (`None` when none was ever read).
     fn with_share_chain(
         &self,
         stored: Option<StoredWalletChains>,
-    ) -> Result<(Zeroizing<Vec<[u8; 32]>>, bool)> {
+    ) -> Result<Zeroizing<Vec<[u8; 32]>>> {
         let mut chaincodes = match (stored, self.share.metadata.wallet_chaincode) {
             (Some(StoredWalletChains::Known(stored)), _) => stored,
             // The store names a chain this node cannot read, so the share's
@@ -715,14 +724,12 @@ impl KfpNode {
                 ))
             }
         };
-        let mut share_added = false;
         if let Some(chaincode) = self.share.metadata.wallet_chaincode {
             if !chaincodes.contains(&chaincode) {
                 chaincodes.push(chaincode);
-                share_added = true;
             }
         }
-        Ok((chaincodes, share_added))
+        Ok(chaincodes)
     }
 
     /// The wallet chains this node would sign on if `versions` were what its
@@ -733,13 +740,34 @@ impl KfpNode {
         &self,
         versions: &[keep_core::wallet::WalletDescriptor],
     ) -> Result<WalletChainIds> {
-        let (chaincodes, share_added) =
-            self.with_share_chain(Some(StoredWalletChains::of(&self.group_pubkey, versions)))?;
+        let own = self.share.metadata.wallet_chaincode;
+        let chaincodes = self.with_share_chain(Some(StoredWalletChains::of(
+            &self.group_pubkey,
+            versions,
+            own.as_ref(),
+        )))?;
+        let on_a_version = |chaincode: &[u8; 32]| {
+            versions
+                .iter()
+                .filter(|d| d.group_pubkey == self.group_pubkey)
+                .any(|d| {
+                    keep_bitcoin::parse_network(&d.network)
+                        .ok()
+                        .and_then(|network| {
+                            keep_bitcoin::frost_psbt::bip86_wallet_chaincode(
+                                &self.group_pubkey,
+                                &d.external_descriptor,
+                                network,
+                            )
+                        })
+                        .is_some_and(|c| c == *chaincode)
+                })
+        };
         Ok(WalletChainIds {
             chain_ids: chaincodes.iter().map(crate::wallet_chain_id).collect(),
-            share_chain_id: share_added
-                .then(|| chaincodes.last().map(crate::wallet_chain_id))
-                .flatten(),
+            share_chain_id: own
+                .filter(|own| *own != legacy_chaincode(&self.group_pubkey) && !on_a_version(own))
+                .map(|own| crate::wallet_chain_id(&own)),
         })
     }
 
@@ -3509,7 +3537,8 @@ mod gate_tests {
             .ok();
         let mock = start_mock_relay().await;
         let relay = mock.url().await.to_string();
-        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three());
+        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .with_wallet_chaincode(keep_core::frost::WalletChaincode::Legacy);
         let (mut shares, _) = dealer.generate("signing-gate-test").unwrap();
         // First share -> FROST identifier 1.
         let node = KfpNode::new(shares.remove(0), vec![relay]).await.unwrap();
@@ -4246,7 +4275,8 @@ mod gate_tests {
             .ok();
         let mock = start_mock_relay().await;
         let relay = mock.url().await.to_string();
-        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three());
+        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .with_wallet_chaincode(keep_core::frost::WalletChaincode::Legacy);
         let (mut shares, _) = dealer.generate("reported-signature-test").unwrap();
         let ours = shares.remove(0);
         let node = std::sync::Arc::new(KfpNode::new(ours, vec![relay]).await.unwrap());
@@ -4455,9 +4485,10 @@ mod gate_tests {
     }
 
     /// The legacy chain is known without a stored version on it only while no
-    /// stored version is on another chain, and the share's own chaincode is
-    /// known with or without a stored version. A chain is never named without a
-    /// path, since none is derived under.
+    /// stored version is on another chain and the share carries no chaincode of
+    /// its own. The share's own chaincode is known with or without a stored
+    /// version. A chain is never named without a path, since none is derived
+    /// under.
     #[tokio::test]
     async fn the_known_chains_follow_the_stored_versions_and_the_share() {
         let path = [0u32, 1];
@@ -4482,9 +4513,18 @@ mod gate_tests {
             *node.resolve_wallet_chain(&path, Some(&other_id)).unwrap(),
             OTHER_CHAIN
         );
+        let e = node.resolve_wallet_chain(&path, None).unwrap_err();
+        assert!(e.to_string().contains("not on the legacy chain"), "{e}");
+        let legacy = legacy_chaincode(node.group_pubkey());
+        assert_eq!(*node.resolve_wallet_chain(&[], None).unwrap(), legacy);
+
+        let (mut node, _relay, _peer) = node_on_chains(|legacy| vec![legacy]).await;
+        node.share.metadata.wallet_chaincode = Some(OTHER_CHAIN);
+        let legacy = legacy_chaincode(node.group_pubkey());
+        assert_eq!(*node.resolve_wallet_chain(&path, None).unwrap(), legacy);
         assert_eq!(
-            *node.resolve_wallet_chain(&path, None).unwrap(),
-            legacy_chaincode(node.group_pubkey())
+            *node.resolve_wallet_chain(&path, Some(&other_id)).unwrap(),
+            OTHER_CHAIN
         );
     }
 
@@ -4543,7 +4583,8 @@ mod gate_tests {
     /// Resolving the chains over versions a caller read itself reads nothing
     /// and leaves the node's last read alone, so a later request with the
     /// store unreadable resolves exactly as if it had never run. The share's
-    /// own chain is named apart from the stored ones only when it adds one.
+    /// own chain is named apart from the stored ones only when it adds one,
+    /// and the legacy chain is listed only through a stored version on it.
     #[tokio::test]
     async fn wallet_chain_ids_for_reads_nothing_and_leaves_the_last_read_alone() {
         const SHARE_CHAIN: [u8; 32] = [0x5A; 32];
@@ -4594,9 +4635,16 @@ mod gate_tests {
                 share_chain_id: None,
             }
         );
-        let legacy = legacy_chaincode(&group);
         assert_eq!(
             node.wallet_chain_ids_for(&[]).unwrap(),
+            WalletChainIds {
+                chain_ids: vec![id(&SHARE_CHAIN)],
+                share_chain_id: Some(id(&SHARE_CHAIN)),
+            }
+        );
+        let legacy = legacy_chaincode(&group);
+        assert_eq!(
+            node.wallet_chain_ids_for(&on(&legacy)).unwrap(),
             WalletChainIds {
                 chain_ids: vec![id(&legacy), id(&SHARE_CHAIN)],
                 share_chain_id: Some(id(&SHARE_CHAIN)),

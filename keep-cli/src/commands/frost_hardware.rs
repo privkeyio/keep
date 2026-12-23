@@ -289,6 +289,19 @@ pub fn cmd_frost_hardware_import(
         ),
     );
     out.newline();
+    if stored_share
+        .metadata
+        .wallet_chaincode
+        .is_some_and(|c| c != keep_core::frost_bip32::legacy_chaincode(&group_pubkey))
+    {
+        out.warn(
+            "This group has its own wallet chaincode, which the device does not store, so the \
+             device cannot sign for derived wallet keys (wallet addresses). A group meant for a \
+             hardware signer needs to be created with --legacy-chaincode until the device \
+             firmware stores a chaincode.",
+        );
+        out.newline();
+    }
 
     let key_package = stored_share.key_package()?;
     let pinned = PinnedShare::from_share(&stored_share).map_err(|e| {

@@ -334,6 +334,7 @@ impl StoredShare {
 pub(crate) fn stale_refreshed_share() -> SharePackage {
     use crate::frost::{refresh_shares, ThresholdConfig, TrustedDealer};
     let (shares, _) = TrustedDealer::new(ThresholdConfig::two_of_three())
+        .with_wallet_chaincode(crate::frost::WalletChaincode::Legacy)
         .generate("refresh")
         .unwrap();
     let (refreshed, _) = refresh_shares(&shares).unwrap();

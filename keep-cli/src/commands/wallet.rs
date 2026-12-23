@@ -338,10 +338,16 @@ fn stored_group_wallet(
         .get_wallet_descriptor(group_pubkey)?
         .ok_or_else(|| KeepError::KeyNotFound("no wallet descriptor for this group".into()))?;
     let network = crate::commands::bitcoin::parse_network(&latest.network)?;
+    let own = match keep.frost_wallet_chaincode(group_pubkey) {
+        Ok(own) => own,
+        Err(KeepError::KeyNotFound(_)) => None,
+        Err(e) => return Err(e),
+    };
     let wallet = group_frost_wallet(
         *group_pubkey,
         &latest,
         &keep.list_wallet_descriptor_versions(group_pubkey)?,
+        own.as_ref(),
         network,
     )?;
     Ok((wallet, network))
@@ -350,13 +356,15 @@ fn stored_group_wallet(
 /// The group's wallet over its stored versions on `latest`'s network, spending
 /// the BIP-86 outputs of every chain co-signers resolve
 /// ([`keep_bitcoin::frost_psbt::group_wallet_chaincodes`]): each BIP-86
-/// version's chaincode on any network, and the legacy chain only while no
-/// stored version is BIP-86, so groups from before per-group chaincodes keep
+/// version's chaincode on any network, `own`, the chaincode stored with the
+/// group's shares, and the legacy chain only while no stored version is BIP-86
+/// and the shares carry none, so groups from before per-group chaincodes keep
 /// spending it whatever their latest version is.
 fn group_frost_wallet(
     group: [u8; 32],
     latest: &WalletDescriptor,
     versions: &[WalletDescriptor],
+    own: Option<&[u8; 32]>,
     network: keep_bitcoin::Network,
 ) -> Result<keep_bitcoin::frost_psbt::FrostWallet> {
     use keep_bitcoin::frost_psbt::{bip86_wallet_chaincode, group_wallet_chaincodes, FrostWallet};
@@ -364,7 +372,7 @@ fn group_frost_wallet(
     let version_error = |version: u32, e: keep_bitcoin::BitcoinError| {
         KeepError::Runtime(format!("stored wallet descriptor version {version}: {e}"))
     };
-    let chains = group_wallet_chaincodes(&group, versions)
+    let chains = group_wallet_chaincodes(&group, versions, own)
         .map_err(|e| KeepError::Runtime(format!("stored wallet descriptors: {e}")))?;
     // A BIP-86 latest version must be on the wallet's first chain.
     let chaincode =
@@ -538,17 +546,55 @@ pub fn cmd_wallet_descriptor(
     group_hex: &str,
     network: &str,
     allow_address_reuse: bool,
+    legacy_chaincode: bool,
 ) -> Result<()> {
     let group_pubkey = parse_group_hex(group_hex)?;
     let net = crate::commands::bitcoin::parse_network(network)?;
 
-    let export = keep_bitcoin::DescriptorExport::from_frost_wallet(
-        &group_pubkey,
-        &keep_core::frost_bip32::legacy_chaincode(&group_pubkey),
-        None,
-        net,
-    )
-    .map_err(|e| KeepError::Runtime(e.to_string()))?;
+    let mut keep = Keep::open(path)?;
+    let password = get_password("Enter password")?;
+
+    let spinner = out.spinner("Unlocking vault...");
+    keep.unlock(password.expose_secret())?;
+    spinner.finish();
+
+    let legacy = keep_core::frost_bip32::legacy_chaincode(&group_pubkey);
+    let (chaincode, held) = match keep.frost_wallet_chaincode(&group_pubkey) {
+        Ok(Some(own)) if legacy_chaincode && own != legacy => {
+            return Err(KeepError::InvalidInput(
+                "--legacy-chaincode was passed, but this group's stored shares carry their own \
+                 wallet chaincode"
+                    .into(),
+            ))
+        }
+        Ok(own) => (own.unwrap_or(legacy), Some(own)),
+        Err(KeepError::KeyNotFound(_)) if legacy_chaincode => {
+            let versions = keep.list_wallet_descriptor_versions(&group_pubkey)?;
+            if keep_core::frost_bip32::versions_wallet_chaincode(&group_pubkey, &versions)?
+                .is_some_and(|chain| chain.is_some())
+            {
+                return Err(KeepError::InvalidInput(
+                    "--legacy-chaincode was passed, but this group's stored wallet descriptor is \
+                     on its own wallet chaincode. Delete it with `keep wallet delete --group \
+                     <group>` before deriving the legacy wallet."
+                        .into(),
+                ));
+            }
+            (legacy, None)
+        }
+        Err(KeepError::KeyNotFound(_)) => {
+            return Err(KeepError::KeyNotFound(
+                "No share of this group is stored, so its wallet chaincode is unknown. For a \
+                 group created with --legacy-chaincode, pass --legacy-chaincode to derive its \
+                 wallet from the group's public key."
+                    .into(),
+            ))
+        }
+        Err(e) => return Err(e),
+    };
+    let export =
+        keep_bitcoin::DescriptorExport::from_frost_wallet(&group_pubkey, &chaincode, None, net)
+            .map_err(|e| KeepError::Runtime(e.to_string()))?;
 
     let internal = export
         .internal_descriptor()
@@ -567,38 +613,75 @@ pub fn cmd_wallet_descriptor(
 
     let canonical_network = net.to_string();
 
-    let descriptor = WalletDescriptor {
-        group_pubkey,
-        external_descriptor: export.descriptor.clone(),
-        internal_descriptor: internal.clone(),
-        network: canonical_network.clone(),
-        created_at: now,
-        device_registrations: Vec::new(),
-        policy_hash: [0u8; 32],
-        version: INITIAL_DESCRIPTOR_VERSION,
-        previous_descriptor_hash: None,
-        policy: None,
-    };
-
-    let mut keep = Keep::open(path)?;
-    let password = get_password("Enter password")?;
-
-    let spinner = out.spinner("Unlocking vault...");
-    keep.unlock(password.expose_secret())?;
-    spinner.finish();
-
-    keep.store_wallet_descriptor(&descriptor)?;
+    // A version of this chain on this network is this wallet already, and is
+    // left as it is, since a later version's predecessor hash names it. Any
+    // other stored version is kept and this one written after it, as a policy
+    // wallet cannot be derived again and an older chain still holds funds.
+    let versions = keep.list_wallet_descriptor_versions(&group_pubkey)?;
+    let same_chain = versions
+        .iter()
+        .filter(|d| {
+            d.network == canonical_network
+                && keep_core::frost_bip32::bip86_wallet_chaincode(
+                    &group_pubkey,
+                    &d.external_descriptor,
+                    &d.network,
+                ) == Some(chaincode)
+        })
+        .max_by_key(|d| d.version);
+    let kept = same_chain.map(|same| same.version);
+    if kept.is_some() {
+        match held {
+            Some(own) => {
+                keep_core::frost_bip32::check_held_share_versions(&group_pubkey, &versions, own)?
+            }
+            None => keep_core::frost_bip32::check_version_pairs(&group_pubkey, &versions)?,
+        }
+    } else {
+        let (version, previous_descriptor_hash) = match versions.iter().max_by_key(|d| d.version) {
+            Some(latest) => (
+                latest.version.checked_add(1).ok_or_else(|| {
+                    KeepError::InvalidInput(
+                        "the wallet descriptor version is at its maximum".into(),
+                    )
+                })?,
+                Some(latest.canonical_hash()),
+            ),
+            None => (INITIAL_DESCRIPTOR_VERSION, None),
+        };
+        keep.store_wallet_descriptor(&WalletDescriptor {
+            group_pubkey,
+            external_descriptor: export.descriptor.clone(),
+            internal_descriptor: internal.clone(),
+            network: canonical_network.clone(),
+            created_at: now,
+            device_registrations: Vec::new(),
+            policy_hash: [0u8; 32],
+            version,
+            previous_descriptor_hash,
+            policy: None,
+        })?;
+    }
 
     out.newline();
-    out.success("Wallet descriptor created and stored!");
+    match kept {
+        Some(version) => out.success(&format!(
+            "This wallet is already stored as version {version} and is left unchanged."
+        )),
+        None => out.success("Wallet descriptor created and stored!"),
+    }
     out.field("Group", &hex::encode(group_pubkey));
     out.field("Network", &canonical_network);
     out.field("Fingerprint", &export.fingerprint);
+    let (external, internal) = match same_chain {
+        Some(same) => (&same.external_descriptor, &same.internal_descriptor),
+        None => (&export.descriptor, &internal),
+    };
     out.newline();
-    out.field("External (receive)", &export.descriptor);
+    out.field("External (receive)", external);
     out.newline();
-    out.field("Internal (change)", &internal);
-    if internal == export.descriptor {
+    out.field("Internal (change)", internal);
+    if internal == external {
         out.newline();
         out.warn(
             "Single-chain descriptor: every receive and every change output lands on the same address. Address reuse weakens on-chain privacy.",
@@ -3034,6 +3117,7 @@ mod tests {
                 group(),
                 versions.last().unwrap(),
                 versions,
+                None,
                 Network::Regtest,
             )
             .unwrap();
@@ -3084,6 +3168,7 @@ mod tests {
                 group(),
                 &recovery(2),
                 &[unknown, recovery(2)],
+                None,
                 Network::Regtest,
             )
             .err()
@@ -3098,6 +3183,31 @@ mod tests {
             assert_eq!(
                 signable(&[bip86(1, &legacy_chaincode(&group())), recovery(2)]),
                 vec![0]
+            );
+        }
+
+        /// A group whose shares carry their own chaincode spends on it and
+        /// never on the legacy chain without a stored version there.
+        #[test]
+        fn a_group_with_its_own_chaincode_does_not_spend_the_legacy_chain() {
+            let own_signable = |versions: &[WalletDescriptor]| {
+                let wallet = group_frost_wallet(
+                    group(),
+                    versions.last().unwrap(),
+                    versions,
+                    Some(&OTHER),
+                    Network::Regtest,
+                )
+                .unwrap();
+                let (analysis, _) = wallet
+                    .analyze(&psbt_named(&[legacy_chaincode(&group()), OTHER], "0/3"))
+                    .unwrap();
+                analysis.signable_inputs
+            };
+            assert_eq!(own_signable(&[recovery(1)]), vec![1]);
+            assert_eq!(
+                own_signable(&[bip86(1, &legacy_chaincode(&group())), recovery(2)]),
+                vec![0, 1]
             );
         }
 
@@ -3136,7 +3246,8 @@ mod tests {
                 vec![on_signet(1, &OTHER), recovery(2)],
             ] {
                 let resolved =
-                    keep_bitcoin::frost_psbt::group_wallet_chaincodes(&group(), &versions).unwrap();
+                    keep_bitcoin::frost_psbt::group_wallet_chaincodes(&group(), &versions, None)
+                        .unwrap();
                 let expected: Vec<usize> = [legacy, OTHER]
                     .iter()
                     .enumerate()
