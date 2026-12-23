@@ -177,6 +177,12 @@ impl keep_nip46::types::ServerCallbacks for DesktopCallbacks {
             pubkey: pubkey.to_string(),
         });
     }
+
+    // Only a `nostrconnect://` pairing sets a connect secret here, the
+    // client's own, and nothing serves it again after the pairing ends.
+    fn persist_connect_secret(&self, _used: &str, _fresh: &str) -> bool {
+        true
+    }
 }
 
 pub(crate) struct BunkerSetup {

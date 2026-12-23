@@ -151,6 +151,7 @@ pub fn cmd_serve(
                 &[relay.to_string()],
                 ServerConfig {
                     auto_approve: true,
+                    on_bunker_url_renewed: Some(print_renewed_url(out)),
                     ..ServerConfig::default()
                 },
             )
@@ -246,6 +247,7 @@ pub fn cmd_serve(
         let headless_config = ServerConfig {
             auto_approve: true,
             pre_grants,
+            on_bunker_url_renewed: Some(print_renewed_url(out)),
             ..Default::default()
         };
         rt.block_on(async {
@@ -286,7 +288,7 @@ pub fn cmd_serve(
                 )
                 .await?
             };
-            info!(relay, bunker_url = %server.bunker_url(), "server started");
+            info!(relay, bunker = %server.pubkey().to_hex(), "server started");
             out.field("Bunker URL", &server.bunker_url());
             out.field("Relay", relay);
             out.newline();
@@ -524,6 +526,16 @@ fn spawn_tui_server(
     Ok(())
 }
 
+/// Prints the bunker URL again once an app used up the secret the printed one
+/// carried, since only the new URL pairs another app.
+fn print_renewed_url(out: &Output) -> keep_nip46::BunkerUrlRenewed {
+    let out = out.clone();
+    Arc::new(move |url: &str| {
+        out.info("The bunker URL's secret was used; pair another app with:");
+        out.field("Bunker URL", url);
+    })
+}
+
 fn run_headless(
     out: &Output,
     vault: &Path,
@@ -543,6 +555,7 @@ fn run_headless(
     let mut config = ServerConfig {
         auto_approve: true,
         pre_grants,
+        on_bunker_url_renewed: Some(print_renewed_url(out)),
         ..Default::default()
     };
     if !global_auto_approve.is_empty() {
@@ -553,7 +566,7 @@ fn run_headless(
         let mut server =
             Server::new_with_config(keyring, None, None, &[relay.to_string()], None, config)
                 .await?;
-        info!(relay, bunker_url = %server.bunker_url(), "server started");
+        info!(relay, bunker = %server.pubkey().to_hex(), "server started");
         out.field("Bunker URL", &server.bunker_url());
         out.field("Relay", relay);
         out.newline();
