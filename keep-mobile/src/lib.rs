@@ -5205,7 +5205,35 @@ impl KeepMobile {
                 "restore skips descriptors of groups held here or already described"
             );
         }
-        for desc_info in prepared_descriptors {
+        // The backup's copy of a version stored here as the same wallet version
+        // replaces it in place, so the device registrations stored with it are
+        // merged in, the stored one kept for a device both name. Versions that
+        // cannot be read leave the backup's row as it is, as before.
+        for mut desc_info in prepared_descriptors {
+            match persistence::load_descriptor_versions(&self.storage, &desc_info.group_pubkey) {
+                Ok(stored) => {
+                    if let Some(local) = stored.iter().find(|d| {
+                        d.version == desc_info.version
+                            && d.network == desc_info.network
+                            && d.external_descriptor == desc_info.external_descriptor
+                            && d.internal_descriptor == desc_info.internal_descriptor
+                    }) {
+                        let mut merged = local.device_registrations.clone();
+                        for registration in desc_info.device_registrations.drain(..) {
+                            if !merged.iter().any(|r| {
+                                r.signer_pubkey
+                                    .eq_ignore_ascii_case(&registration.signer_pubkey)
+                            }) {
+                                merged.push(registration);
+                            }
+                        }
+                        desc_info.device_registrations = merged;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "restore writes a descriptor whose stored versions cannot be read");
+                }
+            }
             persistence::persist_descriptor(&self.storage, &desc_info)?;
         }
 
@@ -5297,23 +5325,34 @@ fn backup_key_shares_its_group(
         && backup_key_group(decrypted, secret).is_none()
 }
 
-/// Refuse a backup holding a key beside a version of the key's group on
-/// another chain than its legacy one. A key is restored here as a 1-of-1
-/// share on that chain, which keep-core's check of the backup does not
-/// assume, so verify and restore hold it to the chain alike.
+/// Refuse a backup holding a key whose secret is not 32 bytes of hex, or a
+/// key beside a version of the key's group on another chain than its legacy
+/// one. A key is restored here as a 1-of-1 share on that chain, which
+/// keep-core's check of the backup does not assume, so verify and restore
+/// hold it to the chain alike.
 fn check_backup_keys_on_legacy_chain(
     decrypted: &keep_core::backup::DecryptedBackup,
 ) -> Result<(), KeepMobileError> {
     for key in &decrypted.keys {
-        let Ok(secret) = hex::decode(&key.secret).map(Zeroizing::new) else {
-            continue;
-        };
+        let secret = Zeroizing::new(decode_hex(&key.secret, "key secret")?);
+        if secret.len() != 32 {
+            return Err(KeepMobileError::BackupError {
+                msg: "A key in this backup does not hold a 32-byte secret".into(),
+            });
+        }
         if let Some(group) = backup_key_group(decrypted, &secret) {
             keep_core::frost_bip32::check_held_share_versions(
                 &group,
                 &decrypted.wallet_descriptors,
                 None,
-            )?;
+            )
+            .map_err(|_| KeepMobileError::BackupError {
+                msg: format!(
+                    "This backup holds the key of group {} beside a wallet of that group on \
+                     another wallet chain, so the key cannot be restored on its own chain",
+                    hex::encode(group)
+                ),
+            })?;
         }
     }
     Ok(())
@@ -11542,6 +11581,142 @@ mod import_teardown_tests {
         assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
     }
 
+    // A restore of a wallet version stored here as the same version keeps
+    // the device registrations stored with it, the stored one for a device
+    // both name, adds the backup's own, restores its policy and lists the
+    // group in the descriptor index again.
+    #[test]
+    fn a_restore_merges_the_registrations_of_a_version_stored_here() {
+        let shares = dealt(&[0xaau8; 32], keep_core::frost::WalletChaincode::Random);
+        let group = *shares[0].group_pubkey();
+        let own = shares[0].metadata.wallet_chaincode.unwrap();
+        let core_registration = |signer: u8, wallet: &str| keep_core::wallet::DeviceRegistration {
+            signer_pubkey: [signer; 32],
+            wallet_name: wallet.into(),
+            hmac: None,
+            registered_at: 9,
+            device_kind: None,
+            fingerprint: None,
+            firmware_version: None,
+        };
+        let mut backed_up = keep_frost_net::test_support::bip86_wallet_version(&group, &own, 1);
+        backed_up.policy_hash = [9; 32];
+        backed_up.device_registrations = vec![
+            core_registration(3, "from backup"),
+            core_registration(4, "only in backup"),
+        ];
+        let backup = backup_of(
+            vec![],
+            vec![backup_share_of(&shares[0])],
+            vec![backed_up.clone()],
+        );
+
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        let mut registered = bip86_on(&group, &own, 1);
+        registered.device_registrations = vec![DeviceRegistrationInfo {
+            signer_pubkey: hex::encode([3u8; 32]),
+            wallet_name: "stored".into(),
+            hmac: None,
+            registered_at: 7,
+            device_kind: None,
+            fingerprint_hex: None,
+            firmware_version: None,
+        }];
+        persistence::persist_descriptor(&storage, &registered).unwrap();
+        storage
+            .store_share_by_key(
+                DESCRIPTOR_INDEX_KEY.into(),
+                b"[]".to_vec(),
+                persistence::storage_metadata("descriptor_index"),
+            )
+            .unwrap();
+
+        mobile
+            .restore_backup(backup, SPLIT_PASSPHRASE.into())
+            .unwrap();
+        let versions =
+            persistence::load_descriptor_versions(&storage, &hex::encode(group)).unwrap();
+        assert_eq!(versions.len(), 1);
+        let mut names: Vec<_> = versions[0]
+            .device_registrations
+            .iter()
+            .map(|r| (r.signer_pubkey.clone(), r.wallet_name.clone()))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                (hex::encode([3u8; 32]), "stored".to_string()),
+                (hex::encode([4u8; 32]), "only in backup".to_string()),
+            ]
+        );
+        assert_eq!(versions[0].policy_hash_hex, Some(hex::encode([9u8; 32])));
+        assert!(persistence::load_descriptors(&storage)
+            .unwrap()
+            .loaded
+            .iter()
+            .any(|d| d.group_pubkey == hex::encode(group)));
+        assert_eq!(stored_chaincode(&storage, &group), Some(own));
+
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        registered.network = "signet".into();
+        persistence::persist_descriptor(&storage, &registered).unwrap();
+        mobile
+            .restore_backup(
+                backup_of(vec![], vec![backup_share_of(&shares[0])], vec![backed_up]),
+                SPLIT_PASSPHRASE.into(),
+            )
+            .unwrap();
+        let versions =
+            persistence::load_descriptor_versions(&storage, &hex::encode(group)).unwrap();
+        assert!(
+            versions[0]
+                .device_registrations
+                .iter()
+                .all(|r| r.wallet_name != "stored"),
+            "a version stored for another network is not the same wallet version"
+        );
+    }
+
+    // The descriptor of a group not held here whose descriptor history is
+    // recorded but cannot be read is still restored, as before the
+    // registrations were merged.
+    #[test]
+    fn a_restore_writes_through_an_unreadable_descriptor_history() {
+        let shares = dealt(&[0xbbu8; 32], keep_core::frost::WalletChaincode::Random);
+        let group = *shares[0].group_pubkey();
+        let own = shares[0].metadata.wallet_chaincode.unwrap();
+        let backup = backup_of(
+            vec![],
+            vec![],
+            vec![keep_frost_net::test_support::bip86_wallet_version(
+                &group, &own, 1,
+            )],
+        );
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        storage
+            .store_share_by_key(
+                DESCRIPTOR_HISTORY_INDEX_KEY.into(),
+                serde_json::to_vec(&[hex::encode(group)]).unwrap(),
+                persistence::storage_metadata("descriptor_history_index"),
+            )
+            .unwrap();
+        assert!(persistence::load_descriptor_versions(&storage, &hex::encode(group)).is_err());
+
+        mobile
+            .restore_backup(backup, SPLIT_PASSPHRASE.into())
+            .unwrap();
+        assert_eq!(
+            persistence::load_descriptor(&storage, &hex::encode(group))
+                .unwrap()
+                .version,
+            1
+        );
+    }
+
     // A backup's key is restored as a 1-of-1 share on its group's legacy
     // chain, so a version of its group on another chain in the same backup is
     // refused before anything is written.
@@ -11573,7 +11748,11 @@ mod import_teardown_tests {
         let Err(e) = mobile.restore_backup(backup, SPLIT_PASSPHRASE.into()) else {
             panic!("a key must not be restored beside a version off its legacy chain")
         };
-        assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
+        let KeepMobileError::BackupError { msg } = &e else {
+            panic!("a backup refusal is a backup error: {e:?}")
+        };
+        assert!(msg.contains(&hex::encode(group)), "{msg}");
+        assert!(msg.contains("another wallet chain"), "{msg}");
         assert_eq!(format!("{verified:?}"), format!("{e:?}"));
         assert!(matches!(
             storage.load_share_by_key(hex::encode(group)),

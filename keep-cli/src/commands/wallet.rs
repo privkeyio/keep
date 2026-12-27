@@ -614,11 +614,12 @@ pub fn cmd_wallet_descriptor(
     let canonical_network = net.to_string();
 
     // A version of this chain on this network is this wallet already, and is
-    // left as it is, since a later version's predecessor hash names it. Any
-    // other stored version is kept and this one written after it, as a policy
-    // wallet cannot be derived again and an older chain still holds funds.
+    // left as it is, since a later version's predecessor hash names it and it
+    // may hold the only record of a chain. Any other stored version is kept
+    // and this one written after it, as a policy wallet cannot be derived
+    // again and an older chain still holds funds.
     let versions = keep.list_wallet_descriptor_versions(&group_pubkey)?;
-    let same_chain = versions
+    let kept = versions
         .iter()
         .filter(|d| {
             d.network == canonical_network
@@ -629,8 +630,15 @@ pub fn cmd_wallet_descriptor(
                 ) == Some(chaincode)
         })
         .max_by_key(|d| d.version);
-    let kept = same_chain.map(|same| same.version);
-    if kept.is_some() {
+    if let Some(row) = kept {
+        if keep_core::frost_bip32::check_version_pair(row).is_err() {
+            return Err(KeepError::InvalidInput(format!(
+                "version {} of the wallet descriptor of group {} has its change descriptor on \
+                 another wallet chain than its receive descriptor. Nothing was changed.",
+                row.version,
+                hex::encode(group_pubkey)
+            )));
+        }
         match held {
             Some(own) => {
                 keep_core::frost_bip32::check_held_share_versions(&group_pubkey, &versions, own)?
@@ -665,22 +673,35 @@ pub fn cmd_wallet_descriptor(
 
     out.newline();
     match kept {
-        Some(version) => out.success(&format!(
-            "This wallet is already stored as version {version} and is left unchanged."
+        Some(row) => out.success(&format!(
+            "This wallet is already stored as version {} and is left unchanged.",
+            row.version
         )),
         None => out.success("Wallet descriptor created and stored!"),
     }
     out.field("Group", &hex::encode(group_pubkey));
     out.field("Network", &canonical_network);
     out.field("Fingerprint", &export.fingerprint);
-    let (external, internal) = match same_chain {
-        Some(same) => (&same.external_descriptor, &same.internal_descriptor),
+    let (external, internal) = match kept {
+        Some(row) => (&row.external_descriptor, &row.internal_descriptor),
         None => (&export.descriptor, &internal),
     };
     out.newline();
     out.field("External (receive)", external);
     out.newline();
-    out.field("Internal (change)", internal);
+    if !internal.is_empty() {
+        out.field("Internal (change)", internal);
+    } else if external.contains('<') {
+        out.field(
+            "Internal (change)",
+            "the change branch of the receive descriptor",
+        );
+    } else {
+        out.field(
+            "Internal (change)",
+            "none: this stored version has no change descriptor",
+        );
+    }
     if internal == external {
         out.newline();
         out.warn(

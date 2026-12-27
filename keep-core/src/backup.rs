@@ -330,6 +330,7 @@ pub fn create_backup_from_data(
     audit_entries: Vec<AuditEntry>,
     passphrase: &str,
 ) -> Result<Vec<u8>> {
+    check_key_secrets(&keys)?;
     check_share_chaincodes(&shares, &wallet_descriptors)?;
     // External callers (e.g. keep-mobile) that do not hold a secret store back up
     // no secrets. The full-vault `create_backup` path threads them in explicitly.
@@ -395,6 +396,15 @@ fn header_aad(header: &[u8]) -> Vec<u8> {
     let mut aad = header[..HEADER_NONCE_OFFSET].to_vec();
     aad.extend_from_slice(&header[HEADER_NONCE_OFFSET + NONCE_SIZE..HEADER_SIZE]);
     aad
+}
+
+/// Refuse a backup holding a key whose secret is not 32 bytes of hex, which
+/// restore could not write.
+fn check_key_secrets(keys: &[BackupKey]) -> Result<()> {
+    for key in keys {
+        Zeroizing::new(decode_hex_32(&key.secret, "secret")?);
+    }
+    Ok(())
 }
 
 /// Refuse a backup in which shares of one group disagree on the wallet
@@ -539,6 +549,7 @@ pub fn create_backup(keep: &Keep, passphrase: &str) -> Result<Vec<u8>> {
         audit_entries,
         secrets: backup_secrets,
     };
+    check_key_secrets(&backup.keys)?;
     check_share_chaincodes(&backup.shares, &backup.wallet_descriptors)?;
     encode_backup(&backup, passphrase)
 }
@@ -653,6 +664,7 @@ pub fn decrypt_backup(data: &[u8], passphrase: &str) -> Result<DecryptedBackup> 
             vault.version, header.version
         )));
     }
+    check_key_secrets(&vault.keys)?;
     check_share_chaincodes(&vault.shares, &vault.wallet_descriptors)?;
 
     Ok(DecryptedBackup {
@@ -1132,6 +1144,40 @@ mod tests {
         for internal in [half([7; 32], 1), String::new()] {
             let data = create_of(vec![], vec![version(internal)]).unwrap();
             assert!(decrypt_backup(&data, "backup-passphrase-ok").is_ok());
+        }
+    }
+
+    #[test]
+    fn a_key_whose_secret_is_not_32_bytes_of_hex_is_refused() {
+        for secret in ["zz".repeat(32), "11".repeat(31)] {
+            let backup = VaultBackup {
+                version: VERSION,
+                created_at: chrono::Utc::now().to_rfc3339(),
+                keys: vec![BackupKey {
+                    pubkey: hex::encode([2u8; 32]),
+                    key_type: "Nostr".into(),
+                    name: "key".into(),
+                    created_at: 0,
+                    last_used: None,
+                    sign_count: 0,
+                    secret: secret.clone(),
+                }],
+                shares: vec![],
+                wallet_descriptors: vec![],
+                relay_configs: vec![],
+                health_statuses: vec![],
+                config: BackupConfig {
+                    kill_switch: false,
+                    proxy: None,
+                },
+                audit_entries: vec![],
+                secrets: vec![],
+            };
+            let data = encode_backup(&backup, "backup-passphrase-ok").unwrap();
+            assert!(
+                verify_backup(&data, "backup-passphrase-ok").is_err(),
+                "{secret}"
+            );
         }
     }
 

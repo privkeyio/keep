@@ -3379,11 +3379,57 @@ fn test_wallet_descriptor_prints_and_checks_the_version_it_keeps() {
     assert!(printed.contains(&stored.external_descriptor), "{printed}");
     assert!(!printed.contains(&derived.descriptor), "{printed}");
 
+    let read = || {
+        let mut keep = keep_core::Keep::open(&vault).unwrap();
+        keep.unlock(TEST_PASSWORD).unwrap();
+        format!(
+            "{:?}",
+            keep.list_wallet_descriptor_versions(&group).unwrap()
+        )
+    };
+
+    stored.internal_descriptor = String::new();
+    write(&stored);
+    let before = read();
+    let out = regenerate();
+    assert_success(&out);
+    assert!(
+        output_contains(&out, "none: this stored version has no change descriptor"),
+        "{out:?}"
+    );
+    assert_eq!(read(), before);
+
+    stored.external_descriptor = stored.external_descriptor.replace("/0/*", "/<0;1>/*");
+    write(&stored);
+    let before = read();
+    let out = regenerate();
+    assert_success(&out);
+    assert!(
+        output_contains(&out, "the change branch of the receive descriptor"),
+        "{out:?}"
+    );
+    assert!(!output_contains(&out, "none:"), "{out:?}");
+    assert_eq!(read(), before);
+
+    stored.external_descriptor = unchecked(&derived.descriptor);
     stored.internal_descriptor = unchecked(&export(&[8; 32]).internal_descriptor().unwrap());
     write(&stored);
+    let before = read();
     let out = regenerate();
     assert!(!out.status.success(), "{out:?}");
-    assert!(output_contains(&out, "change descriptor"), "{out:?}");
+    assert!(
+        output_contains(
+            &out,
+            &format!(
+                "version 1 of the wallet descriptor of group {} has its change descriptor on \
+                 another wallet chain than its receive descriptor. Nothing was changed.",
+                hex::encode(group)
+            )
+        ),
+        "{out:?}"
+    );
+    assert!(!output_contains(&out, "keep wallet delete"), "{out:?}");
+    assert_eq!(read(), before, "the stored rows are unchanged");
 }
 
 /// `keep wallet descriptor` keeps a stored policy wallet, which cannot be

@@ -4807,15 +4807,17 @@ mod tests {
         let mut keep = test_keep(&dir.path().join("keep"));
         let group = split_key(&mut keep, "split", frost::WalletChaincode::Random);
         let own = keep.frost_wallet_chaincode(&group).unwrap().unwrap();
-        let on = |chaincode: [u8; 32], version: u32| WalletDescriptor {
-            network: "testnet4".into(),
-            ..bip86_version(&group, chaincode, version)
-        };
-        let Err(e) = keep.store_wallet_descriptor(&on([8; 32], 1)) else {
-            panic!("a testnet4 version on a third chain must be refused")
-        };
-        assert!(e.to_string().contains("different wallet chain"), "{e}");
-        keep.store_wallet_descriptor(&on(own, 1)).unwrap();
+        for (version, network) in [(1, "testnet4"), (2, "testnet3")] {
+            let on = |chaincode: [u8; 32], version: u32| WalletDescriptor {
+                network: network.into(),
+                ..bip86_version(&group, chaincode, version)
+            };
+            let Err(e) = keep.store_wallet_descriptor(&on([8; 32], version)) else {
+                panic!("a {network} version on a third chain must be refused")
+            };
+            assert!(e.to_string().contains("different wallet chain"), "{e}");
+            keep.store_wallet_descriptor(&on(own, version)).unwrap();
+        }
     }
 
     #[test]

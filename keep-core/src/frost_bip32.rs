@@ -94,9 +94,12 @@ pub fn is_legacy_bip86_wallet(group_pubkey: &[u8; 32], descriptor: &str, network
 /// key-only BIP-86 wallet, `tr(<xpub>/0/*)` or `tr(<xpub>/<0;1>/*)`, whose
 /// xpub is `group_pubkey` at depth 0, under no key origin or one a signer
 /// maps back to the group: the group's fingerprint with an empty path or
-/// `86'/coin'/0'` for `network`. `network` is named as keep-bitcoin's
-/// `parse_network` takes it, and any other name is not a wallet. keep-bitcoin's
-/// own `bip86_wallet_chaincode` gives the same answer.
+/// `86'/coin'/0'` for `network`. `network` is mainnet or bitcoin for coin 0,
+/// and testnet, testnet3, testnet4, signet or regtest for coin 1, a superset of
+/// the names keep-bitcoin's `parse_network` takes, so a version stored under a
+/// testnet name keep-bitcoin does not parse is still held to the wallet's
+/// chain. Any other name is not a wallet. For the names both take,
+/// keep-bitcoin's own `bip86_wallet_chaincode` gives the same answer.
 pub fn bip86_wallet_chaincode(
     group_pubkey: &[u8; 32],
     descriptor: &str,
