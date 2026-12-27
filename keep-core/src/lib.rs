@@ -4821,6 +4821,44 @@ mod tests {
     }
 
     #[test]
+    fn a_migrating_group_with_no_share_left_takes_its_own_share_back() {
+        let dir = tempdir().unwrap();
+        let mut keep = test_keep(&dir.path().join("keep"));
+        let group = split_key(&mut keep, "migrating", frost::WalletChaincode::Random);
+        let own = keep.frost_wallet_chaincode(&group).unwrap().unwrap();
+        let legacy = crate::frost_bip32::legacy_chaincode(&group);
+        keep.store_wallet_descriptor(&bip86_version(&group, legacy, 1))
+            .unwrap();
+        keep.store_wallet_descriptor(&bip86_version(&group, own, 2))
+            .unwrap();
+        let export = keep.frost_export_share(&group, 1, "pass").unwrap();
+        for id in 1..=3 {
+            keep.frost_delete_share(&group, id).unwrap();
+        }
+
+        let secret = Zeroizing::new(
+            *keep
+                .keyring
+                .get_by_name("migrating")
+                .unwrap()
+                .expose_secret(),
+        );
+        let (legacy_share, _) = TrustedDealer::new(ThresholdConfig::new(2, 3).unwrap())
+            .with_wallet_chaincode(frost::WalletChaincode::Legacy)
+            .split_existing(&secret, "legacy")
+            .unwrap();
+        let legacy_export = ShareExport::from_share(&legacy_share[0], "pass").unwrap();
+        let Err(e) = keep.frost_import_share(&legacy_export, "pass", "legacy") else {
+            panic!("a legacy share must not join a group with a version on its own chain")
+        };
+        assert!(e.to_string().contains("different wallet chain"), "{e}");
+
+        keep.frost_import_share(&export, "pass", "imported")
+            .unwrap();
+        assert_eq!(keep.frost_wallet_chaincode(&group).unwrap(), Some(own));
+    }
+
+    #[test]
     fn a_narrower_re_split_keeps_a_stored_legacy_chaincode_as_it_is() {
         let dir = tempdir().unwrap();
         let mut keep = test_keep(&dir.path().join("keep"));

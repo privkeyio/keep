@@ -4976,7 +4976,7 @@ impl KeepMobile {
             let secret_bytes = Zeroizing::new(decode_hex(&bk.secret, "key secret")?);
             // A key and a share of one group would land in the same slot, and
             // the share carries the group's wallet chaincode, so it is kept.
-            if backup_key_shares_its_group(&decrypted, &secret_bytes) {
+            if backup_key_shares_its_group(&decrypted, &secret_bytes)? {
                 tracing::warn!("restore keeps a group's threshold share over its original key");
                 continue;
             }
@@ -5300,29 +5300,57 @@ impl KeepMobile {
 
 /// The group of a backup's key, the x-only key of its secret, unless the
 /// backup holds a secp256k1 share of that group, which is restored in its
-/// place. `None` also for a secret that is not a valid key.
+/// place. `None` also for a secret that is not a valid key. A share the key
+/// would give way to must have a key package and a public key package that
+/// both read as that group's, a stricter check than loading a share makes, or
+/// a usable key would be left out for a share that cannot load or sign.
 fn backup_key_group(
     decrypted: &keep_core::backup::DecryptedBackup,
     secret: &[u8],
-) -> Option<[u8; 32]> {
-    let secret = bitcoin::secp256k1::SecretKey::from_slice(secret).ok()?;
+) -> Result<Option<[u8; 32]>, KeepMobileError> {
+    let Ok(secret) = bitcoin::secp256k1::SecretKey::from_slice(secret) else {
+        return Ok(None);
+    };
     let secp = bitcoin::secp256k1::Secp256k1::signing_only();
     let group = secret.x_only_public_key(&secp).0.serialize();
     let group_hex = hex::encode(group);
-    let shared = decrypted.shares.iter().any(|s| {
+    let mut shared = false;
+    for share in decrypted.shares.iter().filter(|s| {
         s.ciphersuite == keep_core::frost::Ciphersuite::Secp256k1Tr
             && s.group_pubkey.eq_ignore_ascii_case(&group_hex)
-    });
-    (!shared).then_some(group)
+    }) {
+        let of_group = |vk: Option<Vec<u8>>| {
+            vk.as_deref().and_then(|vk| vk.get(1..33)) == Some(group.as_slice())
+        };
+        let public = decode_hex(&share.pubkey_package, "pubkey_package")
+            .ok()
+            .and_then(|bytes| frost_secp256k1_tr::keys::PublicKeyPackage::deserialize(&bytes).ok())
+            .and_then(|package| package.verifying_key().serialize().ok());
+        let secret = decode_hex(&share.key_package, "key_package")
+            .ok()
+            .map(Zeroizing::new)
+            .and_then(|bytes| frost_secp256k1_tr::keys::KeyPackage::deserialize(&bytes).ok())
+            .and_then(|package| package.verifying_key().serialize().ok());
+        if !of_group(public) || !of_group(secret) {
+            return Err(KeepMobileError::BackupError {
+                msg: format!(
+                    "A share in this backup names group {group_hex} but is not a readable share \
+                     of that group"
+                ),
+            });
+        }
+        shared = true;
+    }
+    Ok((!shared).then_some(group))
 }
 
 /// Whether a backup's key with `secret` gives way to a share of its group.
 fn backup_key_shares_its_group(
     decrypted: &keep_core::backup::DecryptedBackup,
     secret: &[u8],
-) -> bool {
-    bitcoin::secp256k1::SecretKey::from_slice(secret).is_ok()
-        && backup_key_group(decrypted, secret).is_none()
+) -> Result<bool, KeepMobileError> {
+    Ok(bitcoin::secp256k1::SecretKey::from_slice(secret).is_ok()
+        && backup_key_group(decrypted, secret)?.is_none())
 }
 
 /// Refuse a backup holding a key whose secret is not 32 bytes of hex, or a
@@ -5340,7 +5368,7 @@ fn check_backup_keys_on_legacy_chain(
                 msg: "A key in this backup does not hold a 32-byte secret".into(),
             });
         }
-        if let Some(group) = backup_key_group(decrypted, &secret) {
+        if let Some(group) = backup_key_group(decrypted, &secret)? {
             keep_core::frost_bip32::check_held_share_versions(
                 &group,
                 &decrypted.wallet_descriptors,
@@ -11715,6 +11743,109 @@ mod import_teardown_tests {
                 .version,
             1
         );
+    }
+
+    // A backup share that names a key's group but whose packages are of
+    // another group fails verify and restore alike, before anything is
+    // written, rather than leaving the key out for a share that cannot load.
+    #[test]
+    fn a_share_claiming_a_keys_group_must_be_of_that_group() {
+        let secret = [0x5au8; 32];
+        let (_, _, vk) = KeepMobile::build_nsec_packages(&secret).unwrap();
+        let group: [u8; 32] = vk[1..33].try_into().unwrap();
+        let key = || keep_core::backup::BackupKey {
+            pubkey: hex::encode(group),
+            key_type: "Nostr".into(),
+            name: "key".into(),
+            created_at: 0,
+            last_used: None,
+            sign_count: 0,
+            secret: hex::encode(secret),
+        };
+        let own = backup_share_of(&dealt(&secret, keep_core::frost::WalletChaincode::Legacy)[0]);
+        assert_eq!(own.group_pubkey, hex::encode(group));
+        let other =
+            backup_share_of(&dealt(&[0x5bu8; 32], keep_core::frost::WalletChaincode::Legacy)[0]);
+        let forged = [
+            ("packages of another group", {
+                let mut share = other.clone();
+                share.group_pubkey = hex::encode(group);
+                share
+            }),
+            ("a corrupt key package", {
+                let mut share = own.clone();
+                share.key_package = "00".repeat(48);
+                share
+            }),
+            ("another group's key package", {
+                let mut share = own.clone();
+                share.key_package = other.key_package.clone();
+                share
+            }),
+        ];
+        for (what, share) in forged {
+            let backup = backup_of(vec![key()], vec![share], vec![]);
+            let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+            let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+            let Err(verified) = mobile.verify_backup(backup.clone(), SPLIT_PASSPHRASE.into())
+            else {
+                panic!("a share with {what} must not verify")
+            };
+            let Err(e) = mobile.restore_backup(backup, SPLIT_PASSPHRASE.into()) else {
+                panic!("a share with {what} must not restore")
+            };
+            assert!(
+                matches!(&e, KeepMobileError::BackupError { msg } if msg.contains(&hex::encode(group))),
+                "{what}: {e:?}"
+            );
+            assert_eq!(format!("{verified:?}"), format!("{e:?}"), "{what}");
+            assert!(
+                matches!(
+                    storage.load_share_by_key(hex::encode(group)),
+                    Err(KeepMobileError::StorageNotFound)
+                ),
+                "{what}"
+            );
+        }
+    }
+
+    // A group migrating off the legacy chain with no share left here takes
+    // back a share on its own chain, and refuses a legacy one.
+    #[test]
+    fn a_migrating_group_with_no_share_here_imports_its_own_share() {
+        let secret = [0x7du8; 32];
+        let own_shares = dealt(&secret, keep_core::frost::WalletChaincode::Random);
+        let legacy_shares = dealt(&secret, keep_core::frost::WalletChaincode::Legacy);
+        let group = *own_shares[0].group_pubkey();
+        let own = own_shares[0].metadata.wallet_chaincode.unwrap();
+        let legacy = keep_core::frost_bip32::legacy_chaincode(&group);
+        let export = |share: &SharePackage| {
+            ShareExport::from_share(share, SPLIT_PASSPHRASE)
+                .unwrap()
+                .to_text()
+                .unwrap()
+        };
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &legacy, 1)).unwrap();
+        persistence::persist_descriptor(&storage, &bip86_on(&group, &own, 2)).unwrap();
+
+        let Err(e) = mobile.import_share(
+            export(&legacy_shares[0]),
+            SPLIT_PASSPHRASE.into(),
+            "legacy".into(),
+        ) else {
+            panic!("a legacy share must not join a group with a version on its own chain")
+        };
+        assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
+        mobile
+            .import_share(
+                export(&own_shares[0]),
+                SPLIT_PASSPHRASE.into(),
+                "own".into(),
+            )
+            .unwrap();
+        assert_eq!(stored_chaincode(&storage, &group), Some(own));
     }
 
     // A backup's key is restored as a 1-of-1 share on its group's legacy

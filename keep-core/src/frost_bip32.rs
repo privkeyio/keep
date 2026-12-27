@@ -264,9 +264,12 @@ pub fn check_version_pairs(
 }
 
 /// Refuse a share of `group_pubkey` carrying `share_chaincode` when the
-/// group's stored BIP-86 wallet `versions` are on another chain or on several,
-/// or name another chain for change than for receive, so a watch-only legacy
-/// descriptor never puts the legacy chain in front of a share with its own.
+/// group's stored BIP-86 wallet `versions` name another chain for change than
+/// for receive, or when they are not on the share's chain. A share with its
+/// own chain joins versions on that chain and the legacy one, a group
+/// migrating off the legacy chain, only when one of them names its chain, so a
+/// watch-only legacy descriptor never puts the legacy chain in front of it. A
+/// legacy share joins legacy versions only.
 pub fn check_share_on_versions_chain(
     group_pubkey: &[u8; 32],
     versions: &[crate::wallet::WalletDescriptor],
@@ -275,15 +278,23 @@ pub fn check_share_on_versions_chain(
     check_version_pairs(group_pubkey, versions)?;
     let legacy = legacy_chaincode(group_pubkey);
     let share = share_chaincode.filter(|c| *c != legacy);
-    match versions_wallet_chaincode(group_pubkey, versions)? {
-        Some(version) if version != share => Err(KeepError::Frost(
-            "This group's stored wallet descriptor is on a different wallet chain than the \
-             share. Delete it with `keep wallet delete --group <group>` before storing the \
-             share."
-                .into(),
-        )),
-        _ => Ok(()),
+    let chains: Vec<Option<[u8; 32]>> = versions
+        .iter()
+        .filter(|d| d.group_pubkey == *group_pubkey)
+        .filter_map(|d| bip86_wallet_chaincode(group_pubkey, &d.external_descriptor, &d.network))
+        .map(|c| (c != legacy).then_some(c))
+        .collect();
+    let fits = chains.iter().all(|c| c.is_none() || *c == share)
+        && (share.is_none() || chains.is_empty() || chains.contains(&share));
+    if fits {
+        return Ok(());
     }
+    Err(KeepError::Frost(
+        "This group's stored wallet descriptor is on a different wallet chain than the \
+         share. Delete it with `keep wallet delete --group <group>` before storing the \
+         share."
+            .into(),
+    ))
 }
 
 /// Refuse a stored share of `group_pubkey` on `share_chaincode` when one of
