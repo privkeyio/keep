@@ -65,6 +65,23 @@ const MAX_OUTSTANDING_APPROVALS: usize = 4;
 /// off by revoking every client, when a revoke it owed failed again.
 pub(crate) const REVOKED_FOR_OWED_REVOKE: &str = "revoked_with_every_client";
 
+/// The `action` of the `BunkerLogEvent` sent, once per server start, when a
+/// pairing on the connect secret is refused because the start could not
+/// read the stored grants, so it saves none until a start reads them.
+///
+/// Like [`UNLISTED_BY_UNFINISHED_PAIRING`], it is sent off the engine's
+/// thread, so its order against other events and callbacks is not
+/// guaranteed, and the platform re-reads the client list when it gets one.
+pub(crate) const PAIRING_REFUSED_GRANTS_UNREAD: &str = "pairing_refused_grants_unread";
+
+/// The `action` of the `BunkerLogEvent` sent when a pairing on the connect
+/// secret that did not finish may have taken a listed client off the list,
+/// as its unlisting write either landed or reported failure. The client
+/// pairs again on the same bunker URL. Its order against other events and
+/// callbacks is not guaranteed, so the platform re-reads the client list
+/// when it gets one.
+pub(crate) const UNLISTED_BY_UNFINISHED_PAIRING: &str = "unlisted_by_unfinished_pairing";
+
 const STATUS_STOPPED: u8 = 0;
 const STATUS_STARTING: u8 = 1;
 const STATUS_RUNNING: u8 = 2;
@@ -374,8 +391,11 @@ enum ListingState {
     /// for the start lock to finish. Nothing else rolls it back meanwhile, so
     /// the rollback still revokes the client on a server started since.
     RollingBack,
-    /// The rollback could not finish, which leaves the client marked
-    /// unsettled on disk for a start or the next accept to finish.
+    /// The rollback could not finish. The client may still be marked
+    /// unsettled on disk, and a start or the next accept finishes the
+    /// rollback, from the mark or from this entry while it stands. A
+    /// pairing on the connect secret may take the listing over instead,
+    /// removing this entry.
     Unfinished,
 }
 
@@ -430,6 +450,9 @@ pub(crate) struct LiveBunker {
     /// start, serves none and saves none, so storage that recovers is not
     /// overwritten.
     grants_read: bool,
+    /// Whether a pairing it refused, since its start did not read the
+    /// grants, was reported to the platform. Reported once per start.
+    told_grants_unread: bool,
 }
 
 /// Where a handler keeps its live server's [`LiveRelays`], which the task
@@ -559,10 +582,10 @@ impl CallbackBridge {
 
     /// Whether this server may still write for its account: serving, not
     /// torn down, and still the engine the last start published. A later
-    /// start on any handler supersedes it. A secret spend reads this under
-    /// `bunker_config_lock` and a grant write under `relay_config_lock`, and
-    /// a publish holds both while it swaps the live engine, so each write
-    /// either lands before that swap or is refused.
+    /// start on any handler supersedes it. A pairing commit reads this under
+    /// `bunker_config_lock` then `relay_config_lock`, a grant write under
+    /// `relay_config_lock`, and a publish holds both while it swaps the live
+    /// engine, so each write either lands before that swap or is refused.
     fn is_live_engine(&self) -> bool {
         self.live_grants_read().is_some()
     }
@@ -571,6 +594,18 @@ impl CallbackBridge {
     /// a snapshot it writes holds them.
     fn saves_grants(&self) -> bool {
         self.live_grants_read() == Some(true)
+    }
+
+    /// Whether this is the first pairing this server's start refused for
+    /// not having read the grants, marking it told.
+    fn first_unread_refusal(&self) -> bool {
+        self.mobile
+            .live_bunker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .filter(|live| Arc::ptr_eq(&live.serving, &self.serving))
+            .is_some_and(|live| !std::mem::replace(&mut live.told_grants_unread, true))
     }
 
     /// While this is the live engine, whether its start read the grants.
@@ -824,12 +859,16 @@ impl ServerCallbacks for CallbackBridge {
     ) -> PairingCommit {
         let changed = |msg: &str| KeepMobileError::InvalidInput { msg: msg.into() };
         let is_client = |c: &String| PublicKey::parse(c).ok() == Some(*client);
+        let mut told = None;
         let committed = with_bunker_config(&self.mobile, &self.group, |stored| {
             let _relays = self
                 .mobile
                 .relay_config_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if self.live_grants_read() == Some(false) && self.first_unread_refusal() {
+                told = Some(PAIRING_REFUSED_GRANTS_UNREAD);
+            }
             if !self.saves_grants()
                 || self.mobile.active_bunker_group()?.as_deref() != Some(&self.group)
                 || stored.connect_secret.as_deref() != Some(used)
@@ -867,14 +906,29 @@ impl ServerCallbacks for CallbackBridge {
                 return Err(changed("an accept of the client is in flight"));
             }
             let record = crate::bunker_config_key(&self.group);
+            let persist = |stored: &crate::persistence::StoredBunkerConfig| {
+                crate::persistence::persist_bunker_config(&self.mobile.storage, &record, stored)
+            };
             let mut clients = clients;
+            clients.retain(|c| !is_client(c));
             if listed {
-                clients.retain(|c| !is_client(c));
-                std::mem::swap(&mut stored.authorized_clients, &mut clients);
+                let _listed = std::mem::replace(&mut stored.authorized_clients, clients.clone());
                 stored.client_list_revision = stored.client_list_revision.wrapping_add(1);
-                crate::persistence::persist_bunker_config(&self.mobile.storage, &record, stored)?;
-                std::mem::swap(&mut stored.authorized_clients, &mut clients);
+                if let Err(e) = persist(stored) {
+                    // It may have landed all the same.
+                    told = Some(UNLISTED_BY_UNFINISHED_PAIRING);
+                    return Err(e);
+                }
             }
+            // The record as it stands before the pairing: the secret unspent
+            // and the client unlisted. Written back if the pairing's record
+            // write fails, since a write that reports failure may still be
+            // what this process reads, and the engine keeps the old secret.
+            let before = Zeroizing::new(serde_json::to_vec(&*stored).map_err(|e| {
+                KeepMobileError::StorageError {
+                    msg: format!("failed to serialize bunker config: {e}"),
+                }
+            })?);
             // Once a listed client is unlisted above, a write below that
             // fails leaves it so. A grant write that reports failure may
             // still have landed, and listing the client again would then
@@ -885,7 +939,6 @@ impl ServerCallbacks for CallbackBridge {
                     grants,
                     &self.grant_scope,
                 )?;
-                clients.retain(|c| !is_client(c));
                 clients.push(client.to_hex());
                 stored.authorized_clients = clients;
                 stored.client_list_revision = stored.client_list_revision.wrapping_add(1);
@@ -898,7 +951,32 @@ impl ServerCallbacks for CallbackBridge {
                     old.zeroize();
                 }
                 stored.connect_secret = Some(fresh.to_owned());
-                crate::persistence::persist_bunker_config(&self.mobile.storage, &record, stored)
+                // Committed only on a write that reports success, tried
+                // once more after one that does not.
+                let Err(first) = persist(stored) else {
+                    return Ok(());
+                };
+                tracing::warn!(error = %first, "the pairing's record write failed; writing it again");
+                let Err(e) = persist(stored) else {
+                    return Ok(());
+                };
+                match serde_json::from_slice::<crate::persistence::StoredBunkerConfig>(&before) {
+                    Ok(mut previous) => {
+                        if let Err(e) = persist(&previous) {
+                            tracing::warn!(error = %e, "the record from before a failed pairing could not be written back");
+                        }
+                        if let Some(secret) = previous.connect_secret.as_mut() {
+                            secret.zeroize();
+                        }
+                        if let Some(secret) = previous.transport_secret.as_mut() {
+                            secret.zeroize();
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "the record from before a failed pairing could not be read back");
+                    }
+                }
+                Err(e)
             })();
             if let Err(e) = finished {
                 if listed {
@@ -906,19 +984,38 @@ impl ServerCallbacks for CallbackBridge {
                         client = %client.to_hex(),
                         "a listed client was unlisted by a pairing on the connect secret that did not finish; it pairs again on the same URL"
                     );
+                    told = Some(UNLISTED_BY_UNFINISHED_PAIRING);
                 }
                 return Err(e);
             }
             listings.remove(&key);
             Ok(())
         });
-        match committed {
+        let committed = match committed {
             Ok(()) => PairingCommit::Saved,
             Err(e) => {
                 tracing::warn!(error = %e, "refusing connect: the pairing on the connect secret was not committed");
                 PairingCommit::Refused
             }
+        };
+        if let Some(action) = told.filter(|_| committed == PairingCommit::Refused) {
+            // Off this thread, which holds the engine's permission table, so
+            // a platform callback that calls back in cannot deadlock on it.
+            let callbacks = Arc::clone(&self.callbacks);
+            let event = BunkerLogEvent {
+                app: client.to_hex(),
+                action: action.into(),
+                success: false,
+                detail: Some(match action {
+                    PAIRING_REFUSED_GRANTS_UNREAD => "Refused pairing on the connect secret: the stored grants could not be read when the bunker started. Restart the bunker.".into(),
+                    _ => "Taken off the authorized clients by a pairing on the connect secret that did not finish. It pairs again with the same bunker URL.".into(),
+                }),
+            };
+            self.mobile
+                .runtime
+                .spawn_blocking(move || callbacks.on_log(event));
         }
+        committed
     }
 }
 
@@ -1450,6 +1547,7 @@ impl BunkerHandler {
                 group: group.to_owned(),
                 stop: Arc::new(tokio::sync::Notify::new()),
                 grants_read,
+                told_grants_unread: false,
             });
         drop(relays);
         drop(bunker);
@@ -1903,11 +2001,25 @@ impl BunkerHandler {
             }
             let max = keep_nip46::PermissionManager::MAX_CONNECTED_APPS;
             let mut clients = distinct_clients(&stored.authorized_clients);
+            let before = clients.len();
             clients.retain(|c| PublicKey::parse(c).ok() != Some(*client));
             if clients.len() >= max {
                 return Err(KeepMobileError::TooManyAuthorizedClients {
                     max: u32::try_from(max).unwrap_or(u32::MAX),
                 });
+            }
+            if clients.len() == before {
+                // Newly listed, so a grant stored for the client, as a
+                // pairing refused after its grant was written leaves, is not
+                // the one this accept saves, and is dropped first, as a
+                // config save drops it.
+                let _relays = self
+                    .mobile
+                    .relay_config_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.mobile
+                    .retain_bunker_permissions_locked(group, |pk| pk != Some(client))?;
             }
             let hex = client.to_hex();
             if !stored.unsettled_nostrconnect.contains(&hex) {
@@ -2063,7 +2175,17 @@ impl BunkerHandler {
         only: Option<&PublicKey>,
     ) -> Result<(), KeepMobileError> {
         let mut result = Ok(());
-        for client in self.unsettled_clients(group)? {
+        let mut clients = self.unsettled_clients(group)?;
+        // An unfinished rollback here is retried even once its mark is gone.
+        clients.extend(
+            self.nostrconnect_listings()
+                .iter()
+                .filter(|((listed_under, _), l)| {
+                    listed_under == group && l.state == ListingState::Unfinished
+                })
+                .map(|((_, client), _)| *client),
+        );
+        for client in clients {
             if only.is_some_and(|only| *only != client) || self.owns_listing(group, &client) {
                 continue;
             }
@@ -3295,10 +3417,22 @@ fn roll_back_listing_once(
             Err(KeepMobileError::StorageNotFound) => return Ok(()),
             Err(e) => return Err(e),
         }
-        if !stored
-            .unsettled_nostrconnect
-            .iter()
-            .any(|c| PublicKey::from_hex(c).ok() == Some(*client))
+        // A rollback here, in flight or unfinished, still owns the listing
+        // while its entry stands, since a pairing that takes a listing over
+        // removes the entry under these locks. So it rolls back even once
+        // the mark is gone, as when the accept's write that cleared it
+        // landed but reported failure.
+        let rolling_back = mobile
+            .nostrconnect_listings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(group.to_owned(), *client))
+            .is_some_and(|l| l.state != ListingState::Accepting);
+        if !rolling_back
+            && !stored
+                .unsettled_nostrconnect
+                .iter()
+                .any(|c| PublicKey::from_hex(c).ok() == Some(*client))
         {
             return Ok(());
         }
@@ -4457,6 +4591,16 @@ mod tests {
         fail_every_write: AtomicBool,
         /// A key and how many of its next writes fail.
         fail_next_writes_to: Mutex<Option<(String, usize)>>,
+        /// A key and which of its next writes, counting from one, is stored
+        /// and then reported as failed, as a platform write can be.
+        lands_then_fails: Mutex<Option<(String, usize)>>,
+        /// A key and how many of its next writes, `usize::MAX` for all, are
+        /// read back in this process but reported failed and gone after
+        /// `restart`, as a platform store that serves an uncommitted write
+        /// from memory does.
+        fails_until_restart: Mutex<Option<(String, usize)>>,
+        /// What each key held before a write `fails_until_restart` kept.
+        durable: Mutex<HashMap<String, Option<Vec<u8>>>>,
         /// Run at the start of every write, to observe state mid-write.
         on_write: Mutex<Option<Box<dyn Fn() + Send>>>,
         /// The active pointer once set. Until then it names `GROUP`.
@@ -4511,6 +4655,18 @@ mod tests {
     }
 
     impl MemStorage {
+        /// Drops what writes `fails_until_restart` kept, as a process
+        /// restart does.
+        fn restart(&self) {
+            let mut data = self.data.lock().unwrap();
+            for (key, held) in self.durable.lock().unwrap().drain() {
+                match held {
+                    Some(held) => data.insert(key, held),
+                    None => data.remove(&key),
+                };
+            }
+        }
+
         fn corrupt(&self, key: &str) {
             *self.unreadable.lock().unwrap() = Some(key.to_owned());
         }
@@ -4657,7 +4813,42 @@ mod tests {
                     msg: "write failed".into(),
                 });
             }
+            let unkept = match self.fails_until_restart.lock().unwrap().as_mut() {
+                Some((failing, left)) if *failing == key && *left > 0 => {
+                    if *left != usize::MAX {
+                        *left -= 1;
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if unkept {
+                let mut kept = self.data.lock().unwrap();
+                let held = kept.get(&key).cloned();
+                self.durable
+                    .lock()
+                    .unwrap()
+                    .entry(key.clone())
+                    .or_insert(held);
+                kept.insert(key, data);
+                return Err(KeepMobileError::StorageError {
+                    msg: "write not committed".into(),
+                });
+            }
+            self.durable.lock().unwrap().remove(&key);
+            let lands_failing = match self.lands_then_fails.lock().unwrap().as_mut() {
+                Some((landing, left)) if *landing == key && *left > 0 => {
+                    *left -= 1;
+                    *left == 0
+                }
+                _ => false,
+            };
             self.data.lock().unwrap().insert(key, data);
+            if lands_failing {
+                return Err(KeepMobileError::StorageError {
+                    msg: "write reported failed after it landed".into(),
+                });
+            }
             Ok(())
         }
         fn load_share_by_key(&self, key: String) -> Result<Vec<u8>, KeepMobileError> {
@@ -13322,6 +13513,7 @@ mod tests {
             group: bridge.group.clone(),
             stop: Arc::new(tokio::sync::Notify::new()),
             grants_read: true,
+            told_grants_unread: false,
         });
     }
 
@@ -13447,7 +13639,7 @@ mod tests {
         let (mem, storage, mobile) = mem_mobile();
         let paired = pairing_engine(scoped_bridge(&mobile));
         let client = nostr_sdk::Keys::generate().public_key();
-        *mem.fail_next_writes_to.lock().unwrap() = Some((bunker_key(), 1));
+        *mem.fail_next_writes_to.lock().unwrap() = Some((bunker_key(), 2));
         assert_refused_leaving_nothing(&mobile, &storage, &paired, client);
         assert!(!stored_config(&storage)
             .authorized_clients
@@ -13463,7 +13655,7 @@ mod tests {
         let (mem, storage, mobile) = mem_mobile();
         let paired = pairing_engine(scoped_bridge(&mobile));
         let client = nostr_sdk::Keys::generate().public_key();
-        *mem.fail_next_writes_to.lock().unwrap() = Some((bunker_key(), 1));
+        *mem.fail_next_writes_to.lock().unwrap() = Some((bunker_key(), 2));
         assert_refused_leaving_nothing(&mobile, &storage, &paired, client);
         assert!(stored_grant(&storage, &client).is_some());
         save_listed(&mobile, &[client]);
@@ -13505,6 +13697,312 @@ mod tests {
         assert_eq!(stored_config(&storage).authorized_clients.len(), 3);
     }
 
+    // A grant write that lands but reports failure refuses the pairing with
+    // the secret unspent, and no start serves the grant it left, since the
+    // client is not listed.
+    #[test]
+    fn a_pairing_whose_grant_write_lands_but_fails_spends_nothing() {
+        let (mem, storage, mobile) = mem_mobile();
+        let paired = pairing_engine(scoped_bridge(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        *mem.lands_then_fails.lock().unwrap() = Some((crate::relay_config_key(Some(&group())), 1));
+        assert_refused_leaving_nothing(&mobile, &storage, &paired, client);
+        assert!(stored_grant(&storage, &client).is_some());
+        pairs_after_restart(&mobile, &storage, client, &paired.2);
+    }
+
+    // A record write that lands but reports failure is written again, and the
+    // pairing commits on the write that reports success: the connect
+    // succeeds, a restart serves the grant, and the used secret pairs nobody
+    // else.
+    #[test]
+    fn a_pairing_whose_record_write_lands_but_fails_stands() {
+        let (mem, storage, mobile) = mem_mobile();
+        let (engine, announced, secret) = pairing_engine(scoped_bridge(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        *mem.lands_then_fails.lock().unwrap() = Some((bunker_key(), 1));
+        assert_eq!(
+            connect_on(&mobile, &engine, client, &secret).unwrap(),
+            keep_nip46::types::ConnectAuthorization::SecretMatched
+        );
+        assert_eq!(announced.load(Ordering::SeqCst), 1);
+        let stored = stored_config(&storage);
+        assert_eq!(
+            stored.connect_secret.as_deref(),
+            Some(engine.connect_secret().unwrap().as_str())
+        );
+        assert!(served_after_restart(&mobile, &client));
+        let (restarted, _, _) = pairing_engine(scoped_bridge(&mobile));
+        assert!(connect_on(
+            &mobile,
+            &restarted,
+            nostr_sdk::Keys::generate().public_key(),
+            &secret
+        )
+        .is_err());
+    }
+
+    /// A restart of the process on `storage`, once `mem` dropped what it
+    /// did not keep.
+    fn restarted(mem: &MemStorage, storage: &Arc<dyn SecureStorage>) -> Arc<KeepMobile> {
+        mem.restart();
+        Arc::new(KeepMobile::new(Arc::clone(storage)).unwrap())
+    }
+
+    // A record write this process reads back but that is not kept is written
+    // again, and the pairing commits only on a write that reports success,
+    // so after a restart the used secret is not live again.
+    #[test]
+    fn a_pairing_whose_record_write_is_not_kept_commits_on_the_retry() {
+        let (mem, storage, mobile) = mem_mobile();
+        let (engine, _, secret) = pairing_engine(scoped_bridge(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        *mem.fails_until_restart.lock().unwrap() = Some((bunker_key(), 1));
+        connect_on(&mobile, &engine, client, &secret).unwrap();
+
+        let mobile = restarted(&mem, &storage);
+        assert!(served_after_restart(&mobile, &client));
+        let (engine, _, stored) = pairing_engine(scoped_bridge(&mobile));
+        assert_ne!(stored, secret);
+        assert!(connect_on(
+            &mobile,
+            &engine,
+            nostr_sdk::Keys::generate().public_key(),
+            &secret
+        )
+        .is_err());
+    }
+
+    // A pairing whose record writes are never kept is refused, and the record
+    // this process reads is the one from before it, so the engine and storage
+    // agree: a stop and start here does not serve the client, a later pairing
+    // here works, and after a restart only what was reported paired is.
+    #[test]
+    fn a_pairing_whose_record_writes_are_never_kept_is_refused() {
+        let (mem, storage, mobile) = mem_mobile();
+        let paired = pairing_engine(scoped_bridge(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        *mem.fails_until_restart.lock().unwrap() = Some((bunker_key(), usize::MAX));
+        assert_refused_leaving_nothing(&mobile, &storage, &paired, client);
+        assert!(!stored_config(&storage)
+            .authorized_clients
+            .contains(&client.to_hex()));
+        assert!(!served_after_restart(&mobile, &client));
+
+        *mem.fails_until_restart.lock().unwrap() = None;
+        let later = nostr_sdk::Keys::generate().public_key();
+        connect_on(&mobile, &paired.0, later, &paired.2).unwrap();
+        assert!(served_after_restart(&mobile, &later));
+
+        let mobile = restarted(&mem, &storage);
+        assert!(served_after_restart(&mobile, &later));
+        assert!(!served_after_restart(&mobile, &client));
+        let (engine, _, stored) = pairing_engine(scoped_bridge(&mobile));
+        assert_ne!(stored, paired.2);
+        assert!(connect_on(&mobile, &engine, client, &paired.2).is_err());
+    }
+
+    // A failed write unlisting a listed client for its pairing may have
+    // landed, so the platform is told the client may have been taken off.
+    #[test]
+    fn a_failed_unlisting_write_is_reported_to_the_platform() {
+        let (mem, storage, mobile) = mem_mobile();
+        let client = nostr_sdk::Keys::generate().public_key();
+        save_listed(&mobile, &[client]);
+        let logs = Arc::new(RecordsLogs(Mutex::new(Vec::new())));
+        let paired = pairing_engine(CallbackBridge {
+            callbacks: Arc::clone(&logs) as Arc<dyn BunkerCallbacks>,
+            ..scoped_bridge(&mobile)
+        });
+        *mem.fail_next_writes_to.lock().unwrap() = Some((bunker_key(), 1));
+        assert_refused_leaving_nothing(&mobile, &storage, &paired, client);
+        assert!(logged(&logs, UNLISTED_BY_UNFINISHED_PAIRING));
+    }
+
+    // A rollback left unfinished here is retried by the next sweep even once
+    // its mark is gone, so the failed accept's listing and grant go.
+    #[test]
+    fn an_unfinished_rollback_whose_mark_is_gone_is_retried() {
+        let (_mem, storage, mobile) = mem_mobile();
+        let client = nostr_sdk::Keys::generate().public_key();
+        save_listed(&mobile, &[client]);
+        mobile
+            .persist_bunker_permissions_locked(&group(), vec![remembered(&client)], "")
+            .unwrap();
+        mobile.nostrconnect_listings.lock().unwrap().insert(
+            (group(), client),
+            NostrconnectListing {
+                id: 9,
+                state: ListingState::Unfinished,
+            },
+        );
+        BunkerHandler::new(Arc::clone(&mobile))
+            .finish_unsettled(&group(), None)
+            .unwrap();
+        assert!(!is_listed(&storage, &client));
+        assert!(stored_grant(&storage, &client).is_none());
+        assert!(mobile.nostrconnect_listings.lock().unwrap().is_empty());
+    }
+
+    // A start that could not read the grants tells the platform once that it
+    // refuses pairings, however many it refuses.
+    #[test]
+    fn a_start_that_could_not_read_the_grants_says_so_once() {
+        let (_mem, storage, mobile) = mem_mobile();
+        let logs = Arc::new(RecordsLogs(Mutex::new(Vec::new())));
+        let paired = pairing_engine(CallbackBridge {
+            callbacks: Arc::clone(&logs) as Arc<dyn BunkerCallbacks>,
+            ..scoped_bridge(&mobile)
+        });
+        mobile
+            .live_bunker
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .grants_read = false;
+        for _ in 0..3 {
+            assert_refused_leaving_nothing(
+                &mobile,
+                &storage,
+                &paired,
+                nostr_sdk::Keys::generate().public_key(),
+            );
+        }
+        assert!(logged(&logs, PAIRING_REFUSED_GRANTS_UNREAD));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            logs.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.action == PAIRING_REFUSED_GRANTS_UNREAD)
+                .count(),
+            1
+        );
+    }
+
+    // An accept whose write clearing its unsettled mark lands but reports
+    // failure is rolled back all the same: unlisted, its grant dropped, and
+    // nothing restored.
+    #[test]
+    fn an_accept_whose_settling_write_lands_but_fails_is_rolled_back() {
+        let mem = Arc::new(MemStorage::default());
+        let storage: Arc<dyn SecureStorage> = mem.clone();
+        let mobile = Arc::new(KeepMobile::new(Arc::clone(&storage)).unwrap());
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let (_bunker_relay, bunker_url) = mock_relay(&mobile);
+        let (_client_relay, client_url) = mock_relay(&mobile);
+        let starter = BunkerHandler::new(Arc::clone(&mobile));
+        let (_, running) = serve_for_nostrconnect(&mobile, &starter, &bunker_url, None, &prompts);
+        let client = nostr_sdk::Keys::generate().public_key();
+        *mem.lands_then_fails.lock().unwrap() = Some((bunker_key(), 2));
+        let result =
+            starter.accept_nostrconnect(nostrconnect_uri(&client, &[&client_url], ""), None, None);
+        assert!(result.is_err(), "{result:?}");
+        assert!(stored_config(&storage).unsettled_nostrconnect.is_empty());
+        assert!(!is_listed(&storage, &client));
+        assert!(stored_grant(&storage, &client).is_none());
+        stop_and_wait(&starter, &running);
+        assert!(!served_after_restart(&mobile, &client));
+    }
+
+    // An accept that newly lists a client drops a grant stored for it, as a
+    // refused pairing leaves, so that grant cannot pass for the accept's.
+    #[test]
+    fn listing_an_accepted_client_drops_a_grant_left_for_it() {
+        let (mem, storage, mobile) = mem_mobile();
+        let paired = pairing_engine(scoped_bridge(&mobile));
+        let client = nostr_sdk::Keys::generate().public_key();
+        *mem.fail_next_writes_to.lock().unwrap() = Some((bunker_key(), 2));
+        assert_refused_leaving_nothing(&mobile, &storage, &paired, client);
+        assert!(stored_grant(&storage, &client).is_some());
+        BunkerHandler::new(Arc::clone(&mobile))
+            .list_client(
+                &group(),
+                *mobile.live_generation.borrow(),
+                &client,
+                Vec::new(),
+                "app".into(),
+            )
+            .unwrap();
+        assert!(stored_grant(&storage, &client).is_none());
+    }
+
+    // A pairing while a revoke of every client is unfinished stands when its
+    // grants hold only the connecting client's, and the revoke is settled.
+    #[test]
+    fn a_pairing_settles_a_revoke_of_every_client_its_grants_honor() {
+        let (_mem, storage, mobile) = mem_mobile();
+        let (engine, _, secret) = pairing_engine(scoped_bridge(&mobile));
+        with_bunker_config(&mobile, &group(), |stored| {
+            stored.pending_revoke_all = true;
+            persist_bunker_config(&storage, &bunker_key(), stored)
+        })
+        .unwrap();
+        let client = nostr_sdk::Keys::generate().public_key();
+        connect_on(&mobile, &engine, client, &secret).unwrap();
+        assert!(!stored_config(&storage).pending_revoke_all);
+        assert!(served_after_restart(&mobile, &client));
+    }
+
+    fn logged(logs: &RecordsLogs, action: &str) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if logs.0.lock().unwrap().iter().any(|e| e.action == action) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    // The platform is told when a pairing is refused because the start
+    // could not read the grants, and when a listed client is left unlisted
+    // by a pairing that did not finish.
+    #[test]
+    fn the_platform_is_told_of_pairings_it_would_not_see_otherwise() {
+        let (_mem, storage, mobile) = mem_mobile();
+        let logs = Arc::new(RecordsLogs(Mutex::new(Vec::new())));
+        let paired = pairing_engine(CallbackBridge {
+            callbacks: Arc::clone(&logs) as Arc<dyn BunkerCallbacks>,
+            ..scoped_bridge(&mobile)
+        });
+        mobile
+            .live_bunker
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .grants_read = false;
+        assert_refused_leaving_nothing(
+            &mobile,
+            &storage,
+            &paired,
+            nostr_sdk::Keys::generate().public_key(),
+        );
+        assert!(logged(&logs, PAIRING_REFUSED_GRANTS_UNREAD));
+
+        let (mem, storage, mobile) = mem_mobile();
+        let client = nostr_sdk::Keys::generate().public_key();
+        save_listed(&mobile, &[client]);
+        let logs = Arc::new(RecordsLogs(Mutex::new(Vec::new())));
+        let paired = pairing_engine(CallbackBridge {
+            callbacks: Arc::clone(&logs) as Arc<dyn BunkerCallbacks>,
+            ..scoped_bridge(&mobile)
+        });
+        *mem.fail_next_writes_to.lock().unwrap() =
+            Some((crate::relay_config_key(Some(&group())), 1));
+        assert_refused_leaving_nothing(&mobile, &storage, &paired, client);
+        assert!(logged(&logs, UNLISTED_BY_UNFINISHED_PAIRING));
+        assert!(logs
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.app == client.to_hex()));
+    }
+
     // A client already listed whose grant write fails is left unlisted,
     // since that write may have landed, so no start serves its grant while
     // the secret is unspent, and after a restart it pairs on the same URL.
@@ -13536,7 +14034,7 @@ mod tests {
         *mem.on_load.lock().unwrap() = Some((
             crate::relay_config_key(Some(&group())),
             Box::new(move || {
-                *failing.fail_next_writes_to.lock().unwrap() = Some((bunker_key(), 1));
+                *failing.fail_next_writes_to.lock().unwrap() = Some((bunker_key(), 2));
             }),
         ));
         assert_refused_leaving_nothing(&mobile, &storage, &paired, client);
@@ -13583,46 +14081,57 @@ mod tests {
     // grant, listing and spent secret, or none of it.
     #[test]
     fn a_publish_racing_a_pairing_sees_all_of_it_or_none() {
-        let (_mem, storage, mobile) = mem_mobile();
-        let bridge = scoped_bridge(&mobile);
-        make_live(&bridge);
-        let (_, secret) = load_or_create_bunker_keys(&mobile, &group()).unwrap();
+        let (mem, storage, mobile) = mem_mobile();
+        let (engine, _, secret) = pairing_engine(scoped_bridge(&mobile));
         let client = nostr_sdk::Keys::generate().public_key();
-        let seen = Arc::new(Mutex::new(None));
-        let (publishing, recorded) = (Arc::clone(&mobile), Arc::clone(&seen));
-        let original = secret.to_string();
-        let engine = test_engine(Some(Arc::new(bridge) as Arc<dyn ServerCallbacks>))
-            .with_expected_secret(secret.to_string())
-            .with_secret_renewed(move |_| {
-                let starter = BunkerHandler::new(Arc::clone(&publishing));
-                let other = Arc::new(test_engine(None).with_expected_secret(original.clone()));
+        let publisher = Arc::new(Mutex::new(None));
+        let (publishing, started) = (Arc::clone(&mobile), Arc::clone(&publisher));
+        let original = secret.clone();
+        *mem.on_write.lock().unwrap() = Some(Box::new(move || {
+            let mut started = started.lock().unwrap();
+            if started.is_some() {
+                return;
+            }
+            let (mobile, original) = (Arc::clone(&publishing), original.clone());
+            *started = Some(std::thread::spawn(move || {
+                let starter = BunkerHandler::new(Arc::clone(&mobile));
+                let other = Arc::new(test_engine(None).with_expected_secret(original));
                 let (tx, _rx) = tokio::sync::oneshot::channel();
                 let grants = starter
                     .publish_server(
                         "bunker://url".into(),
                         &other,
                         Arc::new(AtomicBool::new(true)),
-                        *publishing.live_generation.borrow(),
+                        *mobile.live_generation.borrow(),
                         &group(),
                         tx,
                         None,
-                        &test_scope(&publishing),
+                        &test_scope(&mobile),
                     )
                     .unwrap();
-                *recorded.lock().unwrap() = Some((
+                (
                     grants.iter().any(|grant| grant.pubkey == client),
                     other.connect_secret().unwrap().to_string(),
-                ));
-            });
+                )
+            }));
+            drop(started);
+            // Time for the publish to reach the config locks the commit holds.
+            std::thread::sleep(Duration::from_millis(200));
+        }));
         connect_on(&mobile, &engine, client, &secret).unwrap();
-        let (granted, adopted) = seen.lock().unwrap().take().expect("published");
+        *mem.on_write.lock().unwrap() = None;
+        let (granted, adopted) = publisher
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the commit wrote")
+            .join()
+            .unwrap();
         let stored = stored_config(&storage);
-        let listed = stored.authorized_clients.contains(&client.to_hex());
-        assert!(
-            (granted && listed && adopted != secret.as_str())
-                || (!granted && adopted == secret.as_str()),
-            "the publish saw half a pairing: grant {granted}, listed {listed}"
-        );
+        assert!(stored.authorized_clients.contains(&client.to_hex()));
+        assert!(granted, "the publish ran between the pairing's writes");
+        assert_eq!(adopted, engine.connect_secret().unwrap().as_str());
+        assert_ne!(adopted, secret);
     }
 
     // A list holding one key twice does not grow past the cap when a
@@ -13694,14 +14203,7 @@ mod tests {
 
         let handler = BunkerHandler::new(Arc::clone(&mobile));
         handler.finish_unsettled(&group(), None).unwrap();
-        mobile.nostrconnect_listings.lock().unwrap().insert(
-            (group(), client),
-            NostrconnectListing {
-                id: 7,
-                state: ListingState::RollingBack,
-            },
-        );
-        roll_back_listing(&mobile, &group(), &client).unwrap();
+        finish_rollback(&mobile, &group(), &test_engine(None), &client, 7);
         assert!(stored_config(&storage)
             .authorized_clients
             .contains(&client.to_hex()));
@@ -14126,6 +14628,7 @@ mod tests {
                     group: group(),
                     stop: Arc::new(tokio::sync::Notify::new()),
                     grants_read: true,
+                    told_grants_unread: false,
                 });
             }
         }));

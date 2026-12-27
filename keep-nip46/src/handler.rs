@@ -453,9 +453,7 @@ impl SignerHandler {
         };
         let saved = match committed {
             PairingCommit::Refused => {
-                return Err(KeepError::PermissionDenied(
-                    "the connect secret could not be renewed".into(),
-                ))
+                return Err(KeepError::PermissionDenied("connect refused".into()))
             }
             PairingCommit::Saved => true,
             PairingCommit::GrantNotSaved => false,
@@ -4704,7 +4702,7 @@ mod tests {
         }
         assert!(matches!(
             connect(&handler, newcomer, "secret").await,
-            Err(KeepError::PermissionDenied(_))
+            Err(KeepError::PermissionDenied(msg)) if msg == "connect refused"
         ));
         let pm = handler.permissions.lock().await;
         assert!(existing.iter().all(|app| pm.get_app(app).is_some()));
