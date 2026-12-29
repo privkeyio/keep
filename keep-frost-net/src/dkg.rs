@@ -1011,6 +1011,24 @@ fn dkg_failed(failure: DkgFailure) -> KeepError {
     KeepError::FrostErr(FrostError::dkg_failed(failure))
 }
 
+/// Decrypt and parse a round 2 share signed by participant `sender_idx`. `None`
+/// if it is unreadable or claims another index inside than its signed tag does.
+fn open_round2_share(keys: &Keys, ev: &Event, sender_idx: u16) -> Option<SoftwareRound2Wire> {
+    // Plaintext carries the peer's secret signing share; scrub it.
+    let decrypted =
+        Zeroizing::new(nip44::decrypt(keys.secret_key(), &ev.pubkey, &ev.content).ok()?);
+    let wire: SoftwareRound2Wire = serde_json::from_str(&decrypted).ok()?;
+    if wire.sender_index != sender_idx {
+        tracing::warn!(
+            tag_index = sender_idx,
+            wire_index = wire.sender_index,
+            "Rejecting round 2 share: encrypted sender_index disagrees with the signed tag"
+        );
+        return None;
+    }
+    Some(wire)
+}
+
 /// Read a `u16` value from the first tag named `key`.
 fn u16_tag(ev: &Event, key: &str) -> Option<u16> {
     ev.tags.iter().find_map(|t| {
@@ -1179,7 +1197,17 @@ pub async fn run_software_dkg(
             }
             let wire: SoftwareRound1Wire = match serde_json::from_str(&ev.content) {
                 Ok(w) => w,
-                Err(_) => continue,
+                Err(_) => {
+                    // Only the signed tag says whose this was.
+                    if let Some(idx) = u16_tag(ev, "sender_index").filter(|idx| {
+                        !participant_pubkeys.contains_key(idx)
+                            && roster.authenticates(*idx, &ev.pubkey, "round 1 event")
+                    }) {
+                        refused
+                            .insert(idx, format!("participant {idx} sent an unreadable package"));
+                    }
+                    continue;
+                }
             };
             if wire.sender_index == our_index {
                 continue;
@@ -1220,7 +1248,11 @@ pub async fn run_software_dkg(
             }
             let peer_pkg = match hex::decode(&wire.package_hex) {
                 Ok(bytes) => bytes,
-                Err(_) => continue,
+                Err(_) => {
+                    let idx = wire.sender_index;
+                    refused.insert(idx, format!("participant {idx} sent an unreadable package"));
+                    continue;
+                }
             };
             match session.round1_peer(&wire) {
                 Ok(_) => {
@@ -1356,23 +1388,15 @@ pub async fn run_software_dkg(
             if !roster.authenticates(sender_idx, &ev.pubkey, "round 2 share") {
                 continue;
             }
-            let decrypted = match nip44::decrypt(keys.secret_key(), &ev.pubkey, &ev.content) {
-                // Plaintext carries the peer's secret signing share; scrub it.
-                Ok(d) => Zeroizing::new(d),
-                Err(_) => continue,
-            };
-            let wire: SoftwareRound2Wire = match serde_json::from_str(&decrypted) {
-                Ok(w) => w,
-                Err(_) => continue,
-            };
-            if wire.sender_index != sender_idx {
-                tracing::warn!(
-                    tag_index = sender_idx,
-                    wire_index = wire.sender_index,
-                    "Rejecting round 2 share: encrypted sender_index disagrees with the signed tag"
-                );
+            let Some(wire) = open_round2_share(keys, ev, sender_idx) else {
+                if !round2_received.contains(&sender_idx) {
+                    refused.insert(
+                        sender_idx,
+                        format!("participant {sender_idx} sent an unreadable share"),
+                    );
+                }
                 continue;
-            }
+            };
             match session.receive_share(&wire) {
                 Ok(_) => {
                     round2_done += 1;
@@ -2705,7 +2729,7 @@ mod tests {
                     &cancel,
                     &NoopProgress,
                 ),
-                run_party(&bus, &keys[1], &roster, "g", 2, Duration::from_secs(20)),
+                run_party(&bus, &keys[1], &roster, "g", 2, Duration::from_secs(5)),
             );
             match failure(r1) {
                 DkgFailure::TimedOut {
@@ -3360,6 +3384,87 @@ mod tests {
             Err(KeepError::FrostErr(FrostError::DkgFailed { failure, .. })) => failure,
             Err(other) => panic!("expected a DkgFailure, got {other:?}"),
             Ok(_) => panic!("expected a DkgFailure"),
+        }
+    }
+
+    /// A participant whose packages cannot be read is named as refused, not as
+    /// silent. A stranger's unreadable package names nobody.
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_names_a_participant_whose_packages_are_unreadable() {
+        let keys = mesh_keys(2);
+        let roster = mesh_roster(&keys, 2, [0x66; 32]);
+        let to = Duration::from_secs(5);
+        let event = |author: &Keys, kind: u16, content: &str| {
+            let mut builder = EventBuilder::new(Kind::Custom(kind), content);
+            for (name, value) in [
+                ("d", "g"),
+                ("dkg_mode", DKG_MODE_SOFTWARE_V1),
+                ("sender_index", "2"),
+                ("recipient_index", "1"),
+            ] {
+                builder = builder.tag(Tag::custom(TagKind::custom(name), vec![value.to_string()]));
+            }
+            builder.sign_with_keys(author).unwrap()
+        };
+        let refused = |failure| match failure {
+            DkgFailure::TimedOut {
+                missing, refused, ..
+            } => {
+                assert_eq!(missing, vec![2]);
+                refused.into_keys().collect::<Vec<u16>>()
+            }
+            other => panic!("expected a timeout, got {other:?}"),
+        };
+
+        let bad_hex = format!(
+            r#"{{"software_dkg_version":2,"sender_index":2,"package_hex":"zz","chaincode_commitment_hex":"{}"}}"#,
+            "00".repeat(32)
+        );
+        for (author, content, expected) in [
+            (&keys[1], "not json", vec![2]),
+            (&keys[1], bad_hex.as_str(), vec![2]),
+            (&make_identity_keys(9), "not json", vec![]),
+        ] {
+            let bus = MeshBus::default();
+            bus.preload(event(author, DKG_KIND_ROUND1, content));
+            let result = run_party(&bus, &keys[0], &roster, "g", 1, to).await;
+            assert_eq!(refused(failure(result)), expected, "{content}");
+        }
+
+        let wrong_index = r#"{"software_dkg_version":2,"sender_index":1,"package_hex":"00"}"#;
+        for plaintext in [None, Some("not json"), Some(wrong_index)] {
+            let content = plaintext.map_or("not encrypted".to_string(), |p| {
+                nip44::encrypt(
+                    keys[1].secret_key(),
+                    &keys[0].public_key(),
+                    p,
+                    nip44::Version::default(),
+                )
+                .unwrap()
+            });
+            let bus = MeshBus::default();
+            bus.preload(event(&keys[1], DKG_KIND_ROUND2, &content));
+            let transport = SilentIn {
+                inner: MeshTransport { bus: bus.clone() },
+                kind: Kind::Custom(DKG_KIND_ROUND2),
+            };
+            let mut session = SoftwareDkgSession::init(2, 2, 2).unwrap();
+            let cancel = AtomicBool::new(false);
+            let (r1, _) = tokio::join!(
+                run_party(&bus, &keys[0], &roster, "g", 1, to),
+                run_software_dkg(
+                    &mut session,
+                    &transport,
+                    &keys[1],
+                    &roster,
+                    "g",
+                    2,
+                    to,
+                    &cancel,
+                    &NoopProgress,
+                ),
+            );
+            assert_eq!(refused(failure(r1)), vec![2], "{plaintext:?}");
         }
     }
 
