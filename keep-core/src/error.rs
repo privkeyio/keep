@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Error types for keep-core operations.
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Machine-readable error codes for programmatic handling.
@@ -256,6 +257,134 @@ impl CryptoError {
     }
 }
 
+/// Why a DKG run ended without a share, for the causes a user can act on.
+#[derive(Error, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DkgFailure {
+    /// A participant's device runs another DKG wire version.
+    #[error(
+        "participant {participant} runs DKG version {theirs} and this device runs version \
+         {ours}; update Keep on every device and start again"
+    )]
+    VersionMismatch {
+        /// The participant's index.
+        participant: u16,
+        /// The version the participant's package carries.
+        theirs: u8,
+        /// The version this device speaks.
+        ours: u8,
+    },
+    /// A participant chose the legacy wallet chaincode and this device did not.
+    #[error(
+        "participant {participant} started this DKG with the legacy wallet chaincode, which \
+         shows the wallet to anyone who knows the group's public key; every participant must \
+         start again without it"
+    )]
+    PeerChoseLegacyChaincode {
+        /// The participant's index.
+        participant: u16,
+    },
+    /// This device chose the legacy wallet chaincode and a participant did not.
+    #[error(
+        "this device started the DKG with the legacy wallet chaincode and participant \
+         {participant} did not; start again without it, or with it on every device if no phone \
+         takes part"
+    )]
+    OnlyWeChoseLegacyChaincode {
+        /// The participant's index.
+        participant: u16,
+    },
+    /// A round did not complete in time.
+    #[error(
+        "Timeout: waiting for {waiting_for}{}{}",
+        timeout_cause(missing, refused, *send_incomplete),
+        others_may_have_finished_note(*others_may_have_finished)
+    )]
+    TimedOut {
+        /// What the round was collecting.
+        waiting_for: &'static str,
+        /// The participants nothing was accepted from.
+        missing: Vec<u16>,
+        /// Why a package was refused, by the missing participant that sent it.
+        refused: BTreeMap<u16, String>,
+        /// No relay ever accepted something this device had to send in the
+        /// round, so other participants may be waiting for it.
+        send_incomplete: bool,
+        /// This device's confirmation was sent, so other participants may have
+        /// finished and stored the group without it.
+        others_may_have_finished: bool,
+    },
+    /// The caller canceled the run.
+    #[error("canceled by the caller{}", others_may_have_finished_note(*others_may_have_finished))]
+    Canceled {
+        /// As in [`Self::TimedOut`].
+        others_may_have_finished: bool,
+    },
+    /// The run was aborted after this device sent its confirmation, so other
+    /// participants may have finished and stored the group without it.
+    #[error("{reason}{}", others_may_have_finished_note(true))]
+    AbortedAfterConfirming {
+        /// What went wrong.
+        reason: String,
+    },
+}
+
+fn timeout_cause(
+    missing: &[u16],
+    refused: &BTreeMap<u16, String>,
+    send_incomplete: bool,
+) -> String {
+    let mut cause = String::new();
+    if !missing.is_empty() {
+        let missing: Vec<String> = missing.iter().map(u16::to_string).collect();
+        cause += &format!(", missing from index {}", missing.join(", "));
+    }
+    if let Some(reason) = refused.values().next() {
+        cause += &format!(" (refused one: {reason})");
+    }
+    if send_incomplete {
+        cause += "; no relay accepted everything this device sent";
+    }
+    cause
+}
+
+fn others_may_have_finished_note(others_may_have_finished: bool) -> &'static str {
+    if others_may_have_finished {
+        "; other participants may have finished and stored the group, so check them before \
+         starting again"
+    } else {
+        ""
+    }
+}
+
+#[cfg(test)]
+mod dkg_failure_tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_names_every_cause_it_knows() {
+        let text = |missing: &[u16], refused: &[(u16, &str)], send_incomplete, finished| {
+            DkgFailure::TimedOut {
+                waiting_for: "x",
+                missing: missing.to_vec(),
+                refused: refused.iter().map(|(i, r)| (*i, r.to_string())).collect(),
+                send_incomplete,
+                others_may_have_finished: finished,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            text(&[2, 3], &[(3, "bad")], false, false),
+            "Timeout: waiting for x, missing from index 2, 3 (refused one: bad)"
+        );
+        assert_eq!(
+            text(&[], &[], true, false),
+            "Timeout: waiting for x; no relay accepted everything this device sent"
+        );
+        assert!(text(&[2], &[], false, true).contains("may have finished"));
+    }
+}
+
 /// FROST protocol errors.
 #[derive(Error, Debug)]
 #[non_exhaustive]
@@ -279,6 +408,11 @@ pub enum FrostError {
     InvalidConfig { code: ErrorCode, message: String },
     #[error("[{code}] DKG failed: {message}")]
     Dkg { code: ErrorCode, message: String },
+    #[error("[{code}] DKG failed: {failure}")]
+    DkgFailed {
+        code: ErrorCode,
+        failure: DkgFailure,
+    },
     #[error("[{code}] Duplicate participant: {identifier}")]
     DuplicateParticipant { code: ErrorCode, identifier: u16 },
     #[error("[{code}] Unknown participant: {identifier}")]
@@ -337,6 +471,13 @@ impl FrostError {
         }
     }
 
+    pub fn dkg_failed(failure: DkgFailure) -> Self {
+        Self::DkgFailed {
+            code: ErrorCode::E3007,
+            failure,
+        }
+    }
+
     pub fn duplicate_participant(identifier: u16) -> Self {
         Self::DuplicateParticipant {
             code: ErrorCode::E3008,
@@ -360,6 +501,7 @@ impl FrostError {
             | Self::Aggregation { code, .. }
             | Self::InvalidConfig { code, .. }
             | Self::Dkg { code, .. }
+            | Self::DkgFailed { code, .. }
             | Self::DuplicateParticipant { code, .. }
             | Self::UnknownParticipant { code, .. } => *code,
         }

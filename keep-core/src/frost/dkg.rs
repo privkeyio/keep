@@ -60,7 +60,7 @@ use zeroize::Zeroizing;
 
 use super::dealer::WalletChaincode;
 use super::share::ShareMetadata;
-use crate::error::{KeepError, Result};
+use crate::error::{DkgFailure, FrostError, KeepError, Result};
 
 /// Wire discriminator. Bumped when the serialized package layout changes so
 /// old peers reject the newer packages loudly rather than mis-decoding.
@@ -280,31 +280,29 @@ impl SoftwareDkgSession {
     /// complete with: another wire version or another wallet chaincode choice.
     /// Nothing the peer sends later can fix either, so a caller that knows the
     /// package is really the peer's can end the run.
-    pub fn check_round1_settings(&self, wire: &SoftwareRound1Wire) -> Result<()> {
+    pub fn check_round1_settings(
+        &self,
+        wire: &SoftwareRound1Wire,
+    ) -> std::result::Result<(), DkgFailure> {
+        let participant = wire.sender_index;
         if wire.software_dkg_version != SOFTWARE_DKG_VERSION {
-            return Err(KeepError::Frost(format!(
-                "participant {} runs DKG version {} and this device runs version {}; update \
-                 Keep on every device and start again",
-                wire.sender_index, wire.software_dkg_version, SOFTWARE_DKG_VERSION
-            )));
+            return Err(DkgFailure::VersionMismatch {
+                participant,
+                theirs: wire.software_dkg_version,
+                ours: SOFTWARE_DKG_VERSION,
+            });
         }
         match (
             self.wallet_chaincode,
             wire.chaincode_commitment_hex.is_some(),
         ) {
             (WalletChaincode::Random, true) | (WalletChaincode::Legacy, false) => Ok(()),
-            (WalletChaincode::Random, false) => Err(KeepError::Frost(format!(
-                "participant {} started this DKG with the legacy wallet chaincode, which shows \
-                 the wallet to anyone who knows the group's public key; every participant must \
-                 start again without it",
-                wire.sender_index
-            ))),
-            (WalletChaincode::Legacy, true) => Err(KeepError::Frost(format!(
-                "this device started the DKG with the legacy wallet chaincode and participant {} \
-                 did not; start again without it, or with it on every device if no phone takes \
-                 part",
-                wire.sender_index
-            ))),
+            (WalletChaincode::Random, false) => {
+                Err(DkgFailure::PeerChoseLegacyChaincode { participant })
+            }
+            (WalletChaincode::Legacy, true) => {
+                Err(DkgFailure::OnlyWeChoseLegacyChaincode { participant })
+            }
         }
     }
 
@@ -354,7 +352,8 @@ impl SoftwareDkgSession {
     /// self-echo, and a version mismatch. Returns `true` if this call
     /// completed the round1 set (`peers = participants - 1`).
     pub fn round1_peer(&mut self, wire: &SoftwareRound1Wire) -> Result<bool> {
-        self.check_round1_settings(wire)?;
+        self.check_round1_settings(wire)
+            .map_err(|f| KeepError::FrostErr(FrostError::dkg_failed(f)))?;
         let (peer_round1, commitments) = match &mut self.state {
             DkgState::AwaitingRound1 {
                 peer_round1,
@@ -805,13 +804,13 @@ pub(crate) mod tests {
             .with_wallet_chaincode(WalletChaincode::Legacy);
         let from_random = random.round1().unwrap();
         let from_legacy = legacy.round1().unwrap();
-        assert_frost_reason(
-            random.round1_peer(&from_legacy).unwrap_err(),
-            "participant 2 started this DKG with the legacy wallet chaincode",
+        assert_eq!(
+            failure(random.round1_peer(&from_legacy)),
+            DkgFailure::PeerChoseLegacyChaincode { participant: 2 }
         );
-        assert_frost_reason(
-            legacy.round1_peer(&from_random).unwrap_err(),
-            "this device started the DKG with the legacy wallet chaincode",
+        assert_eq!(
+            failure(legacy.round1_peer(&from_random)),
+            DkgFailure::OnlyWeChoseLegacyChaincode { participant: 1 }
         );
         assert!(random.round2().is_err());
         assert!(legacy.round2().is_err());
@@ -827,9 +826,13 @@ pub(crate) mod tests {
             r#"{"software_dkg_version":1,"sender_index":2,"package_hex":"00"}"#,
         )
         .unwrap();
-        assert_frost_reason(
-            a.round1_peer(&old).unwrap_err(),
-            "participant 2 runs DKG version 1",
+        assert_eq!(
+            failure(a.round1_peer(&old)),
+            DkgFailure::VersionMismatch {
+                participant: 2,
+                theirs: 1,
+                ours: SOFTWARE_DKG_VERSION
+            }
         );
     }
 
@@ -905,10 +908,14 @@ pub(crate) mod tests {
         let _ = a.round1().unwrap();
         let mut b_wire = b.round1().unwrap();
         b_wire.software_dkg_version = 99;
-        let err = a
-            .round1_peer(&b_wire)
-            .expect_err("bad version must be refused");
-        assert!(matches!(err, KeepError::Frost(_)));
+        assert_eq!(
+            failure(a.round1_peer(&b_wire)),
+            DkgFailure::VersionMismatch {
+                participant: 2,
+                theirs: 99,
+                ours: SOFTWARE_DKG_VERSION
+            }
+        );
     }
 
     /// A peer sending two round1 packages is refused; otherwise a hostile
@@ -953,6 +960,14 @@ pub(crate) mod tests {
     #[test]
     fn end_to_end_3_of_3_software_dkg() {
         run_group(3, 3);
+    }
+
+    fn failure<T>(result: Result<T>) -> DkgFailure {
+        match result {
+            Err(KeepError::FrostErr(FrostError::DkgFailed { failure, .. })) => failure,
+            Err(other) => panic!("expected a DkgFailure, got {other:?}"),
+            Ok(_) => panic!("expected a DkgFailure"),
+        }
     }
 
     type Round2Wires = Vec<(u16, SoftwareRound2Wire)>;
