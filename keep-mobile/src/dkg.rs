@@ -24,6 +24,7 @@ use std::time::Duration;
 use nostr_sdk::prelude::*;
 use zeroize::Zeroizing;
 
+use keep_core::error::{KeepError, NetworkError};
 use keep_core::frost::dkg::SoftwareDkgSession;
 use keep_core::frost::{ShareExport, SharePackage};
 use keep_frost_net::dkg::{
@@ -325,7 +326,13 @@ pub async fn run_dkg(
         .map_err(|e| frost_err(format!("init DKG: {e}")))?;
 
     let transport =
-        ClientTransport::connect_hardened_pinned(subkey, relays, proxy, pinning).await?;
+        match ClientTransport::connect_hardened_pinned(subkey, relays, proxy, pinning).await {
+            Ok(transport) => transport,
+            Err(KeepError::NetworkErr(NetworkError::Timeout { .. })) => {
+                return Err(KeepMobileError::DkgRelayConnectionFailed)
+            }
+            Err(e) => return Err(e.into()),
+        };
 
     let sink = CallbackProgress {
         cb: progress.clone(),
@@ -354,7 +361,8 @@ pub async fn run_dkg(
         name,
         passphrase,
         &Zeroizing::new(subkey.secret_key().secret_bytes()),
-    )?;
+    )
+    .map_err(|e| KeepMobileError::DkgAbortedAfterConfirming { msg: e.to_string() })?;
     Ok(DkgResult {
         group_pubkey: hex::encode(outcome.result.group_pubkey),
         share_export,
@@ -407,6 +415,33 @@ mod tests {
                 pubkey: k.public_key().to_hex(),
             })
             .collect()
+    }
+
+    /// The relays can go away between the pin check and the run.
+    #[test]
+    fn a_run_whose_relays_never_connect_says_so() {
+        struct NoopProgress;
+        impl DkgProgressCallback for NoopProgress {
+            fn on_progress(&self, _: DkgProgressUpdate) {}
+        }
+        let ks = [subkey(1), subkey(2)];
+        let config = config_with(2, 2, 1, roster_of(&ks));
+        let result = tokio::runtime::Runtime::new().unwrap().block_on(run_dkg(
+            &ks[0],
+            &config,
+            &config.relays,
+            Some("127.0.0.1:1".parse().unwrap()),
+            "share",
+            "pass",
+            Duration::from_secs(30),
+            &AtomicBool::new(false),
+            Arc::new(NoopProgress),
+            None,
+        ));
+        assert!(matches!(
+            result,
+            Err(KeepMobileError::DkgRelayConnectionFailed)
+        ));
     }
 
     #[test]

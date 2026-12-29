@@ -24,7 +24,7 @@ use tokio::sync::broadcast;
 use nostr_sdk::prelude::*;
 use zeroize::Zeroizing;
 
-use keep_core::error::{CryptoError, FrostError, KeepError, NetworkError, Result};
+use keep_core::error::{CryptoError, DkgFailure, FrostError, KeepError, NetworkError, Result};
 use keep_core::frost::dkg::{
     SoftwareDkgResult, SoftwareDkgSession, SoftwareRound1Wire, SoftwareRound2Wire,
 };
@@ -1007,14 +1007,8 @@ fn is_software_v1(ev: &Event) -> bool {
     })
 }
 
-/// The timeout of a round still missing packages, with why one was refused.
-/// `refused` holds the reason by sender, for senders with none accepted.
-fn timeout_waiting_for(what: &str, refused: &BTreeMap<u16, String>) -> KeepError {
-    let reason = refused
-        .values()
-        .next()
-        .map_or_else(String::new, |r| format!(" (refused one: {r})"));
-    KeepError::NetworkErr(NetworkError::timeout(format!("waiting for {what}{reason}")))
+fn dkg_failed(failure: DkgFailure) -> KeepError {
+    KeepError::FrostErr(FrostError::dkg_failed(failure))
 }
 
 /// Read a `u16` value from the first tag named `key`.
@@ -1058,7 +1052,16 @@ pub async fn run_software_dkg(
     cancel: &AtomicBool,
     progress: &dyn DkgProgress,
 ) -> Result<DkgOutcome> {
-    let cancelled = || KeepError::Runtime("DKG cancelled by caller".to_string());
+    let canceled = |others_may_have_finished| {
+        dkg_failed(DkgFailure::Canceled {
+            others_may_have_finished,
+        })
+    };
+    let missing = |accepted: &dyn Fn(&u16) -> bool| -> Vec<u16> {
+        (1..=roster.participants as u16)
+            .filter(|idx| *idx != our_index && !accepted(idx))
+            .collect()
+    };
     let our_pubkey = keys.public_key();
     let started_at = Timestamp::now();
     let expected_peers = (roster.participants as u32).saturating_sub(1);
@@ -1129,7 +1132,7 @@ pub async fn run_software_dkg(
     let start = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err(cancelled());
+            return Err(canceled(false));
         }
         // Each pass re-sends; a refused attempt is retried on the next pass
         // until the round times out.
@@ -1151,7 +1154,13 @@ pub async fn run_software_dkg(
             continue;
         }
         if start.elapsed() > timeout {
-            return Err(timeout_waiting_for("peer round1 packages", &refused));
+            return Err(dkg_failed(DkgFailure::TimedOut {
+                waiting_for: "peer round1 packages",
+                missing: missing(&|idx| participant_pubkeys.contains_key(idx)),
+                refused,
+                send_incomplete: !round1_sent,
+                others_may_have_finished: false,
+            }));
         }
         let events = transport
             .fetch_events(round1_filter.clone(), Duration::from_secs(5))
@@ -1189,7 +1198,8 @@ pub async fn run_software_dkg(
             // longer, as after a completed round, so that they see it too.
             // Anyone can republish a package recorded in an earlier run, so one
             // from before this run never ends it. A peer whose clock is behind
-            // gets there with a later copy.
+            // may stop before it sends a copy that counts, and is then named
+            // when the round times out.
             if let Err(e) = session.check_round1_settings(&wire) {
                 if ev.created_at < started_at {
                     refused.insert(wire.sender_index, e.to_string());
@@ -1206,7 +1216,7 @@ pub async fn run_software_dkg(
                         break;
                     }
                 }
-                return Err(KeepError::FrostErr(FrostError::dkg(e.to_string())));
+                return Err(dkg_failed(e));
             }
             let peer_pkg = match hex::decode(&wire.package_hex) {
                 Ok(bytes) => bytes,
@@ -1282,7 +1292,7 @@ pub async fn run_software_dkg(
     let start = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err(cancelled());
+            return Err(canceled(false));
         }
         let mut accepted = true;
         for (recipient_index, encrypted) in round2_outbound.iter() {
@@ -1310,7 +1320,13 @@ pub async fn run_software_dkg(
             continue;
         }
         if start.elapsed() > timeout {
-            return Err(timeout_waiting_for("peer round2 shares", &refused));
+            return Err(dkg_failed(DkgFailure::TimedOut {
+                waiting_for: "peer round2 shares",
+                missing: missing(&|idx| round2_received.contains(idx)),
+                refused,
+                send_incomplete: round2_sent.len() < round2_outbound.len(),
+                others_may_have_finished: false,
+            }));
         }
         let events = transport
             .fetch_events(round2_filter.clone(), Duration::from_secs(5))
@@ -1424,10 +1440,21 @@ pub async fn run_software_dkg(
     let mut peer_confirmations: BTreeMap<u16, Event> = BTreeMap::new();
     let mut seen_confirm: HashSet<EventId> = HashSet::new();
     let mut confirm_sent = false;
+    // A peer can finish once it holds our confirmation, and one a relay did not
+    // acknowledge may still have reached it.
+    let mut confirm_attempted = false;
     // Subscribe first and finish with FinalSends, as in round 1.
     transport
         .fetch_events(confirm_filter.clone(), Duration::ZERO)
         .await?;
+    let aborted = |e: KeepError| {
+        dkg_failed(DkgFailure::AbortedAfterConfirming {
+            reason: match e {
+                KeepError::FrostErr(FrostError::Dkg { message, .. }) => message,
+                e => e.to_string(),
+            },
+        })
+    };
     let mut final_sends = FinalSends::default();
     let start = Instant::now();
     loop {
@@ -1437,10 +1464,11 @@ pub async fn run_software_dkg(
         if cancel.load(Ordering::Relaxed)
             && !(confirmed_indices.len() as u32 >= expected_peers && confirm_sent)
         {
-            return Err(cancelled());
+            return Err(canceled(confirm_attempted));
         }
+        confirm_attempted = true;
         let accepted = match transport
-            .send_event(&build_signed(DKG_KIND_CONFIRM, &our_transcript_hex, &[])?)
+            .send_event(&build_signed(DKG_KIND_CONFIRM, &our_transcript_hex, &[]).map_err(aborted)?)
             .await
         {
             Ok(()) => true,
@@ -1457,21 +1485,26 @@ pub async fn run_software_dkg(
             continue;
         }
         if start.elapsed() > timeout {
-            return Err(KeepError::NetworkErr(NetworkError::timeout(
-                "waiting for peer group-key confirmations (possible relay equivocation)",
-            )));
+            return Err(dkg_failed(DkgFailure::TimedOut {
+                waiting_for: "peer group-key confirmations (possible relay equivocation)",
+                missing: missing(&|idx| confirmed_indices.contains(idx)),
+                refused: BTreeMap::new(),
+                send_incomplete: !confirm_sent,
+                others_may_have_finished: true,
+            }));
         }
         let events = transport
             .fetch_events(confirm_filter.clone(), Duration::from_secs(5))
-            .await?;
+            .await
+            .map_err(aborted)?;
         for ev in events.iter() {
             if ev.pubkey == our_pubkey || !seen_confirm.insert(ev.id) {
                 continue;
             }
             if seen_confirm.len() > MAX_DKG_EVENTS_SEEN {
-                return Err(KeepError::NetworkErr(NetworkError::request(
+                return Err(aborted(KeepError::NetworkErr(NetworkError::request(
                     "too many distinct DKG confirm events; aborting to bound memory".to_string(),
-                )));
+                ))));
             }
             if !is_software_v1(ev) {
                 continue;
@@ -1488,7 +1521,9 @@ pub async fn run_software_dkg(
                 sender_idx,
                 &ev.content,
                 &mut confirmed_indices,
-            )? {
+            )
+            .map_err(aborted)?
+            {
                 peer_confirmations.insert(sender_idx, ev.clone());
                 progress.phase(DkgPhase::Confirming {
                     confirmed: confirmed_indices.len() as u16,
@@ -1509,13 +1544,13 @@ pub async fn run_software_dkg(
     let mut confirmations = peer_confirmations;
     confirmations.insert(
         our_index,
-        build_signed(DKG_KIND_CONFIRM, &our_transcript_hex, &[])?,
+        build_signed(DKG_KIND_CONFIRM, &our_transcript_hex, &[]).map_err(aborted)?,
     );
     let certificate = DkgCertificate {
         transcript: our_transcript,
         confirmations,
     };
-    certificate.verify(roster)?;
+    certificate.verify(roster).map_err(aborted)?;
 
     progress.phase(DkgPhase::Complete {
         group_pubkey: result.group_pubkey,
@@ -2621,6 +2656,71 @@ mod tests {
         assert_eq!(o1.result.group_pubkey, o2.result.group_pubkey);
     }
 
+    /// Refuses every send of one event kind.
+    struct RefuseKind {
+        inner: MeshTransport,
+        kind: Kind,
+    }
+
+    impl DkgTransport for RefuseKind {
+        fn send_event<'a>(&'a self, event: &'a Event) -> DkgBoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                if event.kind == self.kind {
+                    return Err(KeepError::NetworkErr(NetworkError::publish("refused")));
+                }
+                self.inner.send_event(event).await
+            })
+        }
+        fn fetch_events(
+            &self,
+            filter: Filter,
+            timeout: Duration,
+        ) -> DkgBoxFuture<'_, Result<Vec<Event>>> {
+            self.inner.fetch_events(filter, timeout)
+        }
+    }
+
+    /// A round that only lacks this device's own accepted send blames no peer.
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_says_when_our_own_send_was_never_accepted() {
+        for kind in [DKG_KIND_ROUND1, DKG_KIND_ROUND2, DKG_KIND_CONFIRM] {
+            let keys = mesh_keys(2);
+            let roster = mesh_roster(&keys, 2, [0x65; 32]);
+            let bus = MeshBus::default();
+            let transport = RefuseKind {
+                inner: MeshTransport { bus: bus.clone() },
+                kind: Kind::Custom(kind),
+            };
+            let mut session = SoftwareDkgSession::init(2, 2, 1).unwrap();
+            let cancel = AtomicBool::new(false);
+            let (r1, _) = tokio::join!(
+                run_software_dkg(
+                    &mut session,
+                    &transport,
+                    &keys[0],
+                    &roster,
+                    "g",
+                    1,
+                    Duration::from_secs(5),
+                    &cancel,
+                    &NoopProgress,
+                ),
+                run_party(&bus, &keys[1], &roster, "g", 2, Duration::from_secs(20)),
+            );
+            match failure(r1) {
+                DkgFailure::TimedOut {
+                    missing,
+                    send_incomplete,
+                    ..
+                } => {
+                    assert_eq!(missing, Vec::<u16>::new(), "{kind}");
+                    assert!(send_incomplete, "{kind}");
+                }
+                other => panic!("{kind}: {other:?}"),
+            }
+        }
+    }
+
     /// How the [`EphemeralRelay`] in a test behaves.
     #[derive(Clone, Copy, Debug)]
     struct RelayBehavior {
@@ -2968,7 +3068,86 @@ mod tests {
             .into_iter()
             .map(|r| r.err().expect("no participant may finalize").to_string())
             .collect();
-        assert!(errors.iter().any(|e| e.contains("cancelled")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("canceled")), "{errors:?}");
+    }
+
+    /// Sets the flag when a confirmation is sent, then reports the send refused.
+    struct CancelOnConfirm<'c> {
+        inner: MeshTransport,
+        cancel: &'c AtomicBool,
+    }
+
+    impl DkgTransport for CancelOnConfirm<'_> {
+        fn send_event<'a>(&'a self, event: &'a Event) -> DkgBoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                if event.kind == Kind::Custom(DKG_KIND_CONFIRM) {
+                    self.cancel.store(true, Ordering::Relaxed);
+                    return Err(KeepError::NetworkErr(NetworkError::publish("refused")));
+                }
+                self.inner.send_event(event).await
+            })
+        }
+        fn fetch_events(
+            &self,
+            filter: Filter,
+            timeout: Duration,
+        ) -> DkgBoxFuture<'_, Result<Vec<Event>>> {
+            self.inner.fetch_events(filter, timeout)
+        }
+    }
+
+    struct CancelAtConfirming<'c>(&'c AtomicBool);
+    impl DkgProgress for CancelAtConfirming<'_> {
+        fn phase(&self, phase: DkgPhase) {
+            if matches!(phase, DkgPhase::Confirming { .. }) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Others may have finished once our confirmation was sent, even if no relay
+    /// acknowledged it, and cannot have before that.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_says_whether_others_may_have_finished() {
+        let keys = mesh_keys(2);
+        let roster = mesh_roster(&keys, 2, [0x64; 32]);
+        let bus = MeshBus::default();
+        let to = Duration::from_secs(20);
+        let (after, before) = (AtomicBool::new(false), AtomicBool::new(false));
+        let t1 = CancelOnConfirm {
+            inner: MeshTransport { bus: bus.clone() },
+            cancel: &after,
+        };
+        let t2 = MeshTransport { bus };
+        let sink = CancelAtConfirming(&before);
+        let mut s1 = SoftwareDkgSession::init(2, 2, 1).unwrap();
+        let mut s2 = SoftwareDkgSession::init(2, 2, 2).unwrap();
+        let (r1, r2) = tokio::join!(
+            run_software_dkg(
+                &mut s1,
+                &t1,
+                &keys[0],
+                &roster,
+                "g",
+                1,
+                to,
+                &after,
+                &NoopProgress
+            ),
+            run_software_dkg(&mut s2, &t2, &keys[1], &roster, "g", 2, to, &before, &sink),
+        );
+        assert_eq!(
+            failure(r1),
+            DkgFailure::Canceled {
+                others_may_have_finished: true
+            }
+        );
+        assert_eq!(
+            failure(r2),
+            DkgFailure::Canceled {
+                others_may_have_finished: false
+            }
+        );
     }
 
     /// Once a participant holds every confirmation and a relay accepted its
@@ -3090,10 +3269,14 @@ mod tests {
             run_party_with(&bus, &keys[0], &roster, 1, Random),
             run_party_with(&bus, &keys[1], &roster, 2, Legacy),
         );
-        for r in [r1, r2] {
-            let e = r.err().expect("must abort").to_string();
-            assert!(e.contains("legacy wallet chaincode"), "{e}");
-        }
+        assert_eq!(
+            failure(r1),
+            DkgFailure::PeerChoseLegacyChaincode { participant: 2 }
+        );
+        assert_eq!(
+            failure(r2),
+            DkgFailure::OnlyWeChoseLegacyChaincode { participant: 1 }
+        );
         assert!(started.elapsed() < Duration::from_secs(30));
 
         let bus = MeshBus::default();
@@ -3134,13 +3317,14 @@ mod tests {
 
         let bus = MeshBus::default();
         bus.preload(old(&keys[1], during_run));
-        let e = run_party(&bus, &keys[0], &roster, "g", 1, to)
-            .await
-            .err()
-            .expect("must abort")
-            .to_string();
-        assert!(e.contains("participant 2 runs DKG version 1"), "{e}");
-        assert!(!e.contains("Timeout"), "{e}");
+        assert_eq!(
+            failure(run_party(&bus, &keys[0], &roster, "g", 1, to).await),
+            DkgFailure::VersionMismatch {
+                participant: 2,
+                theirs: 1,
+                ours: keep_core::frost::dkg::SOFTWARE_DKG_VERSION,
+            }
+        );
 
         for harmless in [
             old(&make_identity_keys(9), during_run),
@@ -3155,19 +3339,32 @@ mod tests {
             r1.unwrap();
             r2.unwrap();
         }
+
+        // With nothing newer from that participant, the timeout says why.
+        let bus = MeshBus::default();
+        bus.preload(old(&keys[1], just_before));
+        let to = Duration::from_secs(2);
+        match failure(run_party(&bus, &keys[0], &roster, "g", 1, to).await) {
+            DkgFailure::TimedOut {
+                missing, refused, ..
+            } => {
+                assert_eq!(missing, vec![2]);
+                assert!(refused[&2].contains("runs DKG version 1"), "{refused:?}");
+            }
+            other => panic!("expected a timeout, got {other:?}"),
+        }
     }
 
-    /// A timeout names why a silent participant's package was refused, and does
-    /// not blame one whose good package arrived after a refused one.
-    #[test]
-    fn a_timeout_names_only_a_refusal_that_still_stands() {
-        let none = timeout_waiting_for("peer round1 packages", &BTreeMap::new());
-        assert!(!none.to_string().contains("refused"), "{none}");
-        let one = [(2u16, "participant 2 runs DKG version 1".to_string())].into();
-        let e = timeout_waiting_for("peer round1 packages", &one).to_string();
-        assert!(e.contains("participant 2 runs DKG version 1"), "{e}");
+    fn failure(result: Result<DkgOutcome>) -> DkgFailure {
+        match result {
+            Err(KeepError::FrostErr(FrostError::DkgFailed { failure, .. })) => failure,
+            Err(other) => panic!("expected a DkgFailure, got {other:?}"),
+            Ok(_) => panic!("expected a DkgFailure"),
+        }
     }
 
+    /// A replayed package that was refused is forgotten once that participant's
+    /// own arrives, and the timeout names only who is still missing.
     #[tokio::test(start_paused = true)]
     async fn a_timeout_does_not_blame_a_participant_that_was_accepted() {
         let keys = mesh_keys(3);
@@ -3191,9 +3388,16 @@ mod tests {
             run_party(&bus, &keys[0], &roster, "g", 1, to),
             run_party(&bus, &keys[1], &roster, "g", 2, to),
         );
-        let e = r1.err().expect("participant 3 never joins").to_string();
-        assert!(e.contains("waiting for peer round1 packages"), "{e}");
-        assert!(!e.contains("participant 2"), "{e}");
+        assert_eq!(
+            failure(r1),
+            DkgFailure::TimedOut {
+                waiting_for: "peer round1 packages",
+                missing: vec![3],
+                refused: BTreeMap::new(),
+                send_incomplete: false,
+                others_may_have_finished: false,
+            }
+        );
     }
 
     /// Phase 5(a): a round-2 share is per-recipient encrypted to the recipient's
@@ -3259,8 +3463,14 @@ mod tests {
             run_party(&bus, &keys[1], &roster_b, "g", 2, to),
         );
         // Neither side may believe it finalized a live group the other joined.
-        assert!(r1.is_err(), "party 1 must abort on a divergent transcript");
-        assert!(r2.is_err(), "party 2 must abort on a divergent transcript");
+        for r in [r1, r2] {
+            match failure(r) {
+                DkgFailure::AbortedAfterConfirming { reason } => {
+                    assert!(reason.contains("different DKG transcript"), "{reason}")
+                }
+                other => panic!("expected a transcript abort, got {other:?}"),
+            }
+        }
     }
 
     /// Phase 5(c): a round-2 event authored by a key that is not on the roster
@@ -3360,7 +3570,7 @@ mod tests {
                 Err(e) => errors.push(e.to_string()),
             }
         }
-        assert!(errors.iter().any(|e| e.contains("cancelled")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("canceled")), "{errors:?}");
     }
 
     /// `count` distinct events of `kind` on channel `group` from one off-roster
@@ -3549,14 +3759,17 @@ mod tests {
         for (kind, waiting) in [
             (DKG_KIND_ROUND1, "waiting for peer round1 packages"),
             (DKG_KIND_ROUND2, "waiting for peer round2 shares"),
-            (DKG_KIND_CONFIRM, "waiting for peer group-key confirmations"),
+            (
+                DKG_KIND_CONFIRM,
+                "waiting for peer group-key confirmations (possible relay equivocation)",
+            ),
         ] {
-            let keys = mesh_keys(2);
+            let keys = mesh_keys(3);
             let roster = mesh_roster(&keys, 2, [0x63; 32]);
             let bus = MeshBus::default();
             let to = Duration::from_secs(5);
             let silent = async {
-                let mut session = SoftwareDkgSession::init(2, 2, 2).unwrap();
+                let mut session = SoftwareDkgSession::init(2, 3, 2).unwrap();
                 let transport = SilentIn {
                     inner: MeshTransport { bus: bus.clone() },
                     kind: Kind::Custom(kind),
@@ -3575,14 +3788,27 @@ mod tests {
                 .await
             };
             let result = tokio::select! {
-                (r1, _) = async { tokio::join!(run_party(&bus, &keys[0], &roster, "g", 1, to), silent) } => r1,
+                (r1, _, _) = async { tokio::join!(
+                    run_party(&bus, &keys[0], &roster, "g", 1, to),
+                    silent,
+                    run_party(&bus, &keys[2], &roster, "g", 3, to),
+                ) } => r1,
                 () = wall_clock_hang_guard() => panic!("{waiting}: the round never timed out"),
             };
-            let err = match result {
-                Ok(_) => panic!("{waiting}: completed without the silent peer"),
-                Err(e) => e.to_string(),
-            };
-            assert!(err.contains(waiting), "{waiting}: {err}");
+            match failure(result) {
+                DkgFailure::TimedOut {
+                    waiting_for,
+                    missing,
+                    others_may_have_finished,
+                    ..
+                } => {
+                    assert!(waiting.ends_with(waiting_for), "{waiting}: {waiting_for}");
+                    assert_eq!(missing, vec![2], "{waiting}");
+                    // Only once our confirmation is out can the peer finish.
+                    assert_eq!(others_may_have_finished, kind == DKG_KIND_CONFIRM);
+                }
+                other => panic!("{waiting}: {other:?}"),
+            }
         }
     }
 }

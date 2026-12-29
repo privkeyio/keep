@@ -3,6 +3,14 @@
 
 use thiserror::Error;
 
+fn others_may_hold_group(may: bool) -> &'static str {
+    if may {
+        ". Other devices may have saved the group, so check them before starting again"
+    } else {
+        ""
+    }
+}
+
 #[derive(Debug, Error, uniffi::Error)]
 pub enum KeepMobileError {
     #[error("Not initialized - call initialize() first")]
@@ -101,6 +109,68 @@ pub enum KeepMobileError {
     /// An import found another share of the same group already stored.
     #[error("Another share of this group is already stored")]
     GroupShareAlreadyStored,
+
+    /// A DKG participant's device runs a version of Keep that cannot run a DKG
+    /// with this one. Every device needs updating before starting again.
+    #[error("Participant {participant} runs another version of Keep; update every device")]
+    DkgVersionMismatch { participant: u16 },
+
+    /// A DKG participant chose the legacy wallet chaincode, which this device
+    /// cannot join. The group must be started again without that option.
+    #[error("Participant {participant} started a group this device cannot join")]
+    DkgLegacyChaincode { participant: u16 },
+
+    /// A DKG round did not complete in time. `missing` lists the participants
+    /// nothing was accepted from, and `refused` those of them a package was
+    /// refused from: an invalid one, one from another version of Keep, or a copy
+    /// from an earlier run. With `send_incomplete`, no relay accepted something
+    /// this device had to send, so the others may be waiting for it.
+    /// With `others_may_have_finished`, other devices may have stored the group
+    /// although this one holds no share of it. Otherwise no device stored
+    /// anything.
+    #[error(
+        "{}{}",
+        match (missing.is_empty(), send_incomplete) {
+            (true, _) => "No relay accepted everything this device sent",
+            (false, false) => "The other devices did not all answer in time",
+            (false, true) => {
+                "The other devices did not all answer in time, and no relay accepted everything \
+                 this device sent"
+            }
+        },
+        others_may_hold_group(*others_may_have_finished)
+    )]
+    DkgTimedOut {
+        missing: Vec<u16>,
+        refused: Vec<u16>,
+        send_incomplete: bool,
+        others_may_have_finished: bool,
+    },
+
+    /// `frost_cancel_dkg` ended the run. `others_may_have_finished` is as in
+    /// `DkgTimedOut`.
+    #[error("Group creation was canceled{}", others_may_hold_group(*others_may_have_finished))]
+    DkgCanceled { others_may_have_finished: bool },
+
+    /// A DKG failed after this device confirmed it, so other devices may have
+    /// stored the group although this one could not finish saving its share.
+    #[error(
+        "Group creation failed on this device: {msg}{}",
+        others_may_hold_group(true)
+    )]
+    DkgAbortedAfterConfirming { msg: String },
+
+    /// No relay of a DKG could be reached. The run did not start, so it can be
+    /// retried with the same roster.
+    #[error("No relay could be reached")]
+    DkgNoRelayReachable,
+
+    /// A DKG relay passed the check before the run but no secure connection to
+    /// one could then be made: the network dropped, or a relay's certificate or
+    /// pin was refused. Nothing was sent, but this device's key for the run is
+    /// spent, so a retry needs `frost_dkg_begin` and a new roster.
+    #[error("No secure connection to a relay could be made")]
+    DkgRelayConnectionFailed,
 
     /// A bunker config listed more authorized clients than the signer holds.
     #[error("At most {max} clients can be authorized")]
@@ -235,6 +305,48 @@ impl From<keep_frost_net::FrostNetError> for KeepMobileError {
 
 impl From<keep_core::error::KeepError> for KeepMobileError {
     fn from(e: keep_core::error::KeepError) -> Self {
+        use keep_core::error::{DkgFailure, FrostError, KeepError};
+        if let KeepError::FrostErr(FrostError::DkgFailed { failure, .. }) = &e {
+            match failure {
+                DkgFailure::VersionMismatch { participant, .. } => {
+                    return KeepMobileError::DkgVersionMismatch {
+                        participant: *participant,
+                    }
+                }
+                DkgFailure::PeerChoseLegacyChaincode { participant } => {
+                    return KeepMobileError::DkgLegacyChaincode {
+                        participant: *participant,
+                    }
+                }
+                DkgFailure::TimedOut {
+                    missing,
+                    refused,
+                    send_incomplete,
+                    others_may_have_finished,
+                    ..
+                } => {
+                    return KeepMobileError::DkgTimedOut {
+                        missing: missing.clone(),
+                        refused: refused.keys().copied().collect(),
+                        send_incomplete: *send_incomplete,
+                        others_may_have_finished: *others_may_have_finished,
+                    }
+                }
+                DkgFailure::Canceled {
+                    others_may_have_finished,
+                } => {
+                    return KeepMobileError::DkgCanceled {
+                        others_may_have_finished: *others_may_have_finished,
+                    }
+                }
+                DkgFailure::AbortedAfterConfirming { reason } => {
+                    return KeepMobileError::DkgAbortedAfterConfirming {
+                        msg: reason.clone(),
+                    }
+                }
+                _ => {}
+            }
+        }
         KeepMobileError::FrostError { msg: e.to_string() }
     }
 }
@@ -250,6 +362,58 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for KeepMobileError {
 #[cfg(test)]
 mod tests {
     use super::KeepMobileError;
+
+    #[test]
+    fn dkg_failures_keep_their_type_and_details() {
+        use keep_core::error::{DkgFailure, FrostError, KeepError};
+        let mobile = |f| KeepMobileError::from(KeepError::FrostErr(FrostError::dkg_failed(f)));
+        assert!(matches!(
+            mobile(DkgFailure::VersionMismatch {
+                participant: 2,
+                theirs: 1,
+                ours: 2
+            }),
+            KeepMobileError::DkgVersionMismatch { participant: 2 }
+        ));
+        assert!(matches!(
+            mobile(DkgFailure::PeerChoseLegacyChaincode { participant: 3 }),
+            KeepMobileError::DkgLegacyChaincode { participant: 3 }
+        ));
+        for flag in [false, true] {
+            assert!(matches!(
+                mobile(DkgFailure::TimedOut {
+                    waiting_for: "x",
+                    missing: vec![2, 3],
+                    refused: [(3, "bad".to_string())].into(),
+                    send_incomplete: !flag,
+                    others_may_have_finished: flag,
+                }),
+                KeepMobileError::DkgTimedOut { missing, refused, send_incomplete, others_may_have_finished }
+                    if missing == [2, 3] && refused == [3] && send_incomplete != flag && others_may_have_finished == flag
+            ));
+            assert!(matches!(
+                mobile(DkgFailure::Canceled {
+                    others_may_have_finished: flag
+                }),
+                KeepMobileError::DkgCanceled { others_may_have_finished }
+                    if others_may_have_finished == flag
+            ));
+        }
+        assert!(matches!(
+            mobile(DkgFailure::AbortedAfterConfirming { reason: "why".into() }),
+            KeepMobileError::DkgAbortedAfterConfirming { msg } if msg == "why"
+        ));
+        for flag in [false, true] {
+            let e = KeepMobileError::DkgCanceled {
+                others_may_have_finished: flag,
+            };
+            assert_eq!(e.to_string().contains("may have saved the group"), flag);
+        }
+        assert!(matches!(
+            KeepMobileError::from(KeepError::FrostErr(FrostError::dkg("other"))),
+            KeepMobileError::FrostError { .. }
+        ));
+    }
 
     #[test]
     fn duplicate_and_limit_refusals_display_their_message() {

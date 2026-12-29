@@ -2541,10 +2541,10 @@ impl KeepMobile {
         // reads.
         let (relays, pinning) = {
             let _cert = self.cert_pin_lock.lock().unwrap_or_else(|p| p.into_inner());
-            let relays = self
-                .runtime
-                .block_on(self.verify_and_pin_relays(&config.relays, proxy))?;
-            (relays, self.live_pinning()?)
+            let relays =
+                self.runtime
+                    .block_on(self.check_relay_pins(&config.relays, proxy, false))?;
+            (relays.require_any_confirmed()?, self.live_pinning()?)
         };
 
         // Preflight has passed and the ceremony is about to start, so consume the
@@ -2592,62 +2592,13 @@ impl KeepMobile {
             // stored. A storage failure here still emits `Failed` and never
             // `Complete`, so the group never looks ready without a stored share.
             Ok(result) => {
-                // Stash the finalized share durably before import so a storage
-                // failure here doesn't silently drop a share the peers already
-                // treat as live, AND make it recoverable (§8): the ceremony
-                // passphrase is ephemeral, so it is stashed inside the auth-gated
-                // secret and the blob's at-rest protection is bound to the device
-                // vault, not the passphrase. `recover_dkg_share` then needs only a
-                // vault unlock. Write the auth-gated secret first, then the
-                // non-sensitive marker: the marker is what gates recovery, so a
-                // half-write that leaves a secret without a marker is the safe
-                // failure (invisible, overwritten by the next run) rather than a
-                // marker pointing at a secret that never landed. Best-effort — if
-                // the stash write fails the import below still gets its chance.
-                let secret = persistence::PendingDkgSecret {
-                    schema_version: persistence::DKG_STASH_SCHEMA_VERSION,
-                    share_export: Zeroizing::new(result.share_export.clone()),
-                    vault_passphrase: Some(passphrase.clone()),
-                };
-                let marker = persistence::PendingDkgMarker {
-                    schema_version: persistence::DKG_STASH_SCHEMA_VERSION,
-                    name: name.clone(),
-                    group_pubkey_hex: result.group_pubkey.clone(),
-                    vault_protected: true,
-                };
-                if let Err(e) = persistence::persist_pending_dkg_secret(
-                    &self.storage,
-                    DKG_PENDING_SECRET_KEY,
-                    &secret,
-                ) {
-                    tracing::warn!("failed to stash pending DKG secret before import: {e}");
-                } else if let Err(e) = persistence::persist_pending_dkg_marker(
-                    &self.storage,
-                    DKG_PENDING_MARKER_KEY,
-                    &marker,
-                ) {
-                    tracing::warn!("failed to stash pending DKG marker before import: {e}");
-                }
-
-                match self.import_share(result.share_export, passphrase.to_string(), name) {
+                let group_pubkey = result.group_pubkey.clone();
+                match self.store_finished_dkg(result, &passphrase, name) {
                     Ok(info) => {
-                        // Import confirmed; clear the stash (best-effort — a stale
-                        // stash is recovered idempotently, never lost).
-                        if let Err(e) = persistence::delete_pending_dkg_stash(
-                            &self.storage,
-                            DKG_PENDING_MARKER_KEY,
-                            DKG_PENDING_SECRET_KEY,
-                        ) {
-                            tracing::warn!("failed to clear pending DKG stash after import: {e}");
-                        }
-                        progress.on_progress(DkgProgressUpdate::Complete {
-                            group_pubkey: result.group_pubkey,
-                        });
+                        progress.on_progress(DkgProgressUpdate::Complete { group_pubkey });
                         Ok(info)
                     }
                     Err(e) => {
-                        // Stash retained: `recover_dkg_share` can finish the
-                        // import on next launch. Never emit `Complete`.
                         progress.on_progress(DkgProgressUpdate::Failed {
                             reason: e.to_string(),
                         });
@@ -5439,6 +5390,41 @@ fn backup_info(decrypted: &keep_core::backup::DecryptedBackup, file_size: usize)
     }
 }
 
+/// What a relay pin check admitted.
+struct CheckedRelays {
+    verified: Vec<String>,
+    /// No relay could be connected to, as opposed to one skipped for its pin or
+    /// refused for its certificate.
+    none_reachable: bool,
+    /// A probe completed for one of `verified`, rather than only finding a pin
+    /// on record for it.
+    any_confirmed: bool,
+}
+
+impl CheckedRelays {
+    fn require_any(self) -> Result<Vec<String>, KeepMobileError> {
+        if self.verified.is_empty() {
+            return Err(keep_frost_net::FrostNetError::Transport(
+                "No relays passed TLS certificate verification".into(),
+            )
+            .into());
+        }
+        Ok(self.verified)
+    }
+
+    /// For a DKG, whose key is spent once it starts: refuses a set in which every
+    /// relay is unreachable or shows a certificate that is refused.
+    fn require_any_confirmed(mut self) -> Result<Vec<String>, KeepMobileError> {
+        if self.none_reachable {
+            return Err(KeepMobileError::DkgNoRelayReachable);
+        }
+        if !self.any_confirmed {
+            self.verified.clear();
+        }
+        self.require_any()
+    }
+}
+
 fn decode_hex(hex_str: &str, label: &str) -> Result<Vec<u8>, KeepMobileError> {
     hex::decode(hex_str).map_err(|e| KeepMobileError::BackupError {
         msg: format!("hex decode {label}: {e}"),
@@ -7698,6 +7684,71 @@ impl KeepMobile {
         ))
     }
 
+    /// Store the share of a DKG every participant has confirmed. A failed import
+    /// leaves the share for `recover_dkg_share`, or fails as
+    /// `DkgAbortedAfterConfirming` when it could not be stashed either.
+    fn store_finished_dkg(
+        &self,
+        result: DkgResult,
+        passphrase: &Zeroizing<String>,
+        name: String,
+    ) -> Result<ShareInfo, KeepMobileError> {
+        // Stash the finalized share durably before import so a storage
+        // failure here doesn't silently drop a share the peers already
+        // treat as live, AND make it recoverable (§8): the ceremony
+        // passphrase is ephemeral, so it is stashed inside the auth-gated
+        // secret and the blob's at-rest protection is bound to the device
+        // vault, not the passphrase. `recover_dkg_share` then needs only a
+        // vault unlock. Write the auth-gated secret first, then the
+        // non-sensitive marker: the marker is what gates recovery, so a
+        // half-write that leaves a secret without a marker is the safe
+        // failure (invisible, overwritten by the next run) rather than a
+        // marker pointing at a secret that never landed. Best-effort — if
+        // the stash write fails the import below still gets its chance.
+        let secret = persistence::PendingDkgSecret {
+            schema_version: persistence::DKG_STASH_SCHEMA_VERSION,
+            share_export: Zeroizing::new(result.share_export.clone()),
+            vault_passphrase: Some(passphrase.clone()),
+        };
+        let marker = persistence::PendingDkgMarker {
+            schema_version: persistence::DKG_STASH_SCHEMA_VERSION,
+            name: name.clone(),
+            group_pubkey_hex: result.group_pubkey.clone(),
+            vault_protected: true,
+        };
+        let stashed =
+            persistence::persist_pending_dkg_secret(&self.storage, DKG_PENDING_SECRET_KEY, &secret)
+                .and_then(|()| {
+                    persistence::persist_pending_dkg_marker(
+                        &self.storage,
+                        DKG_PENDING_MARKER_KEY,
+                        &marker,
+                    )
+                })
+                .inspect_err(|e| {
+                    tracing::warn!("failed to stash pending DKG share before import: {e}")
+                })
+                .is_ok();
+
+        match self.import_share(result.share_export, passphrase.to_string(), name) {
+            Ok(info) => {
+                // Import confirmed; clear the stash (best-effort — a stale
+                // stash is recovered idempotently, never lost).
+                if let Err(e) = persistence::delete_pending_dkg_stash(
+                    &self.storage,
+                    DKG_PENDING_MARKER_KEY,
+                    DKG_PENDING_SECRET_KEY,
+                ) {
+                    tracing::warn!("failed to clear pending DKG stash after import: {e}");
+                }
+                Ok(info)
+            }
+            // `recover_dkg_share` can finish the import on next launch.
+            Err(e) if stashed => Err(e),
+            Err(e) => Err(KeepMobileError::DkgAbortedAfterConfirming { msg: e.to_string() }),
+        }
+    }
+
     /// Verify each relay's TLS certificate against the stored pins (trust-on-
     /// first-use, or strict when configured), persist any newly learned pins,
     /// and return the subset that passed. Fails closed if none pass.
@@ -7735,6 +7786,17 @@ impl KeepMobile {
         proxy: Option<std::net::SocketAddr>,
         confirmed_only: bool,
     ) -> Result<Vec<String>, KeepMobileError> {
+        self.check_relay_pins(relays, proxy, confirmed_only)
+            .await?
+            .require_any()
+    }
+
+    async fn check_relay_pins(
+        &self,
+        relays: &[String],
+        proxy: Option<std::net::SocketAddr>,
+        confirmed_only: bool,
+    ) -> Result<CheckedRelays, KeepMobileError> {
         // Every relay is checked before any is dialed: the probe connects and
         // saves a pin, so a URL refused later would already have reached the
         // host it names.
@@ -7761,6 +7823,7 @@ impl KeepMobile {
         let mut pins_changed = false;
         let mut learned = Vec::new();
         let mut confirmed = std::collections::HashSet::new();
+        let mut unreachable = 0;
         for relay in relays {
             // The user removed this host's pin: whatever key it shows now is
             // not learned, nor dialed, until they stage one or release it.
@@ -7808,6 +7871,13 @@ impl KeepMobile {
                     return Err(e.into());
                 }
                 Err(e) => {
+                    if matches!(
+                        e,
+                        keep_frost_net::FrostNetError::RelayUnreachable(_)
+                            | keep_frost_net::FrostNetError::Timeout(_)
+                    ) {
+                        unreachable += 1;
+                    }
                     tracing::warn!(relay = %relay, error = %e, "TLS certificate verification failed, skipping relay");
                 }
             }
@@ -7837,14 +7907,15 @@ impl KeepMobile {
             .cloned()
             .collect();
 
-        if verified_relays.is_empty() {
-            return Err(keep_frost_net::FrostNetError::Transport(
-                "No relays passed TLS certificate verification".into(),
-            )
-            .into());
-        }
-
-        Ok(verified_relays)
+        // A `ws://` relay has no certificate to confirm.
+        let any_confirmed = verified_relays
+            .iter()
+            .any(|r| confirmed.contains(r.as_str()) || !r.starts_with("wss://"));
+        Ok(CheckedRelays {
+            verified: verified_relays,
+            none_reachable: unreachable > 0 && unreachable == relays.len(),
+            any_confirmed,
+        })
     }
 
     fn do_initialize(
@@ -15648,6 +15719,7 @@ mod dkg_pending_share_tests {
         data: StdMutex<HashMap<String, Vec<u8>>>,
         active: StdMutex<Option<String>>,
         fail_shares: AtomicBool,
+        fail_all: AtomicBool,
     }
 
     impl SecureStorage for FailingShareStorage {
@@ -15673,7 +15745,9 @@ mod dkg_pending_share_tests {
             data: Vec<u8>,
             _: ShareMetadataInfo,
         ) -> Result<(), KeepMobileError> {
-            if !key.starts_with("__keep_") && self.fail_shares.load(Ordering::Relaxed) {
+            if self.fail_all.load(Ordering::Relaxed)
+                || !key.starts_with("__keep_") && self.fail_shares.load(Ordering::Relaxed)
+            {
                 return Err(KeepMobileError::StorageError {
                     msg: "simulated full store".into(),
                 });
@@ -15866,20 +15940,27 @@ mod dkg_pending_share_tests {
         let name = "ceremony-share";
         let export = share_export(passphrase, name);
 
-        // Reproduce `frost_run_dkg`'s post-ceremony path: stash first, then let
-        // the import fail the way a full store would.
+        let store = || {
+            let result = DkgResult {
+                group_pubkey: "deadbeef".into(),
+                share_export: export.clone(),
+            };
+            mobile.store_finished_dkg(result, &Zeroizing::new(passphrase.into()), name.into())
+        };
+
+        // Neither the stash nor the import could be written: the share is gone,
+        // and the other devices hold the group.
+        storage.fail_all.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            store(),
+            Err(KeepMobileError::DkgAbortedAfterConfirming { .. })
+        ));
+        assert!(mobile.pending_dkg_share().unwrap().is_none());
+        storage.fail_all.store(false, Ordering::Relaxed);
+
+        // Only the import fails, the way a full store would make it.
         storage.fail_shares.store(true, Ordering::Relaxed);
-        stash_passphrase_protected(
-            &(storage.clone() as Arc<dyn SecureStorage>),
-            &export,
-            name,
-            "deadbeef",
-        );
-        let import = mobile.import_share(export, passphrase.into(), name.into());
-        assert!(
-            import.is_err(),
-            "import must fail under the simulated full store"
-        );
+        assert!(matches!(store(), Err(KeepMobileError::StorageError { .. })));
 
         // The share is not lost: it is surfaced as pending for recovery.
         let pending = mobile
@@ -16189,6 +16270,114 @@ mod dkg_pending_share_tests {
             listener.accept().map_err(|e| e.kind()).err(),
             Some(std::io::ErrorKind::WouldBlock),
             "nothing is dialed when the set is over the cap"
+        );
+    }
+
+    // Relays that cannot be connected to are named as that. One skipped for its
+    // pin is not, so the user is not sent to check their connection.
+    #[test]
+    fn run_dkg_says_when_no_relay_could_be_reached() {
+        let storage = Arc::new(FailingShareStorage::default());
+        let mobile = KeepMobile::new(storage as Arc<dyn SecureStorage>).unwrap();
+
+        struct NoopProgress;
+        impl dkg::DkgProgressCallback for NoopProgress {
+            fn on_progress(&self, _: DkgProgressUpdate) {}
+        }
+
+        // A proxy port nothing listens on, so every dial is refused.
+        mobile
+            .save_proxy_config(ProxyConfigInfo {
+                enabled: true,
+                port: 1,
+            })
+            .unwrap();
+        mobile.frost_dkg_begin("group-a".into()).unwrap();
+        let run = || {
+            let config = DkgConfig {
+                group_name: "group-a".into(),
+                threshold: 2,
+                participants: 3,
+                our_index: 1,
+                relays: vec![
+                    "wss://relay.example.com".into(),
+                    "wss://relay2.example.com".into(),
+                ],
+                roster: Vec::new(),
+            };
+            mobile
+                .frost_run_dkg(
+                    config,
+                    "group-a-share".into(),
+                    "pass".into(),
+                    30,
+                    Arc::new(NoopProgress),
+                )
+                .expect_err("no relay is reachable")
+        };
+        let err = run();
+        assert!(
+            matches!(err, KeepMobileError::DkgNoRelayReachable),
+            "{err:?}"
+        );
+        assert!(mobile.dkg_subkeys.lock().unwrap().contains_key("group-a"));
+
+        // A pin on record from an earlier run does not make a relay reachable.
+        let mut store = persistence::load_pin_store(&mobile.storage).unwrap();
+        store.pins.add_pin("relay.example.com".into(), [7; 32]);
+        persistence::persist_pin_store(&mobile.storage, &store).unwrap();
+        let err = run();
+        assert!(
+            matches!(err, KeepMobileError::DkgNoRelayReachable),
+            "{err:?}"
+        );
+
+        // Relays that answer with a TLS session that is refused are reachable,
+        // and the pin on record does not let the run start.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in proxy.incoming() {
+                let mut stream = stream.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&[5, 0]);
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1]);
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&[0xff; 64]);
+                let _ = stream.read(&mut buf);
+            }
+        });
+        mobile
+            .save_proxy_config(ProxyConfigInfo {
+                enabled: true,
+                port,
+            })
+            .unwrap();
+        let err = run();
+        assert!(
+            matches!(&err, KeepMobileError::NetworkError { msg } if msg.contains("certificate")),
+            "{err:?}"
+        );
+        assert!(mobile.dkg_subkeys.lock().unwrap().contains_key("group-a"));
+
+        // Nor is a relay skipped for its pin reported as unreachable.
+        let mut store = persistence::load_pin_store(&mobile.storage).unwrap();
+        store.pins = Default::default();
+        store.holds.hosts.insert("relay.example.com".into());
+        persistence::persist_pin_store(&mobile.storage, &store).unwrap();
+        mobile
+            .save_proxy_config(ProxyConfigInfo {
+                enabled: true,
+                port: 1,
+            })
+            .unwrap();
+        let err = run();
+        assert!(
+            matches!(err, KeepMobileError::NetworkError { .. }),
+            "{err:?}"
         );
     }
 
