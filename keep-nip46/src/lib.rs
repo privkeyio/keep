@@ -19,7 +19,8 @@ pub mod types;
 
 pub use audit::{AuditAction, AuditEntry, AuditLog};
 pub use bunker::{
-    generate_bunker_url, parse_bunker_url, parse_nostrconnect_uri, NostrConnectRequest,
+    generate_bunker_url, parse_bunker_url, parse_nostrconnect_uri, replace_bunker_secret,
+    NostrConnectRequest,
 };
 pub use client::{
     contains_control_chars, validate_metadata_field, DeviceInfo, DeviceKind, Nip46Client,
@@ -36,5 +37,9 @@ pub use permissions::{
     AppPermission, ApprovalDecision, Permission, PermissionDuration, PermissionManager,
 };
 pub use rate_limit::{RateLimitConfig, RateLimiter};
-pub use server::{JoinedRelays, PreGrantedApp, Rejoined, Server, ServerConfig, ServerRelays};
-pub use types::{ApprovalRequest, ClientListing, LogEvent, ServerCallbacks, NIP98_HTTP_AUTH};
+pub use server::{
+    BunkerUrlRenewed, JoinedRelays, PreGrantedApp, Rejoined, Server, ServerConfig, ServerRelays,
+};
+pub use types::{
+    ApprovalRequest, ClientListing, LogEvent, PairingCommit, ServerCallbacks, NIP98_HTTP_AUTH,
+};

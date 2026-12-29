@@ -675,6 +675,10 @@ pub fn spawn_network_frost(
                     // not wire ServerConfig.kill_switch because its polarity is
                     // inverted relative to `signing_enabled`.
                     expected_secret: Some(cfg.bunker_secret),
+                    // The secret is stored in the vault and its URL read once
+                    // at start, so neither would carry a replacement. It stays
+                    // reusable until both do.
+                    reusable_secret: true,
                     ..ServerConfig::default()
                 },
             )
@@ -783,6 +787,7 @@ pub fn spawn_single_key(
                     // Same secret-in-URL handshake as the network path so
                     // clients can authenticate.
                     expected_secret: Some(bunker_secret),
+                    reusable_secret: true,
                     ..ServerConfig::default()
                 },
             )

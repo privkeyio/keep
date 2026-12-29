@@ -767,7 +767,10 @@ pub struct BunkerConfigInfo {
     /// that carries one is refused with `BunkerConfigChanged` once anything
     /// was written since. A save from an older read therefore neither drops
     /// nor brings back a client, nor undoes a newer `enabled`. A save without
-    /// one replaces the config as given.
+    /// one replaces the config as given, except that it may not take off a
+    /// client the stored list holds: that is refused with
+    /// `BunkerConfigChanged`, since the core may have listed the client in a
+    /// pairing that spent the URL it was given.
     #[uniffi(default = None)]
     pub revision: Option<u64>,
     /// The account, as lowercase group hex, this was read for. A save that
@@ -4447,6 +4450,9 @@ impl KeepMobile {
     /// selected, and with `BunkerConfigChanged` when `config.account` names
     /// another account than the active one.
     pub fn save_bunker_config(&self, config: BunkerConfigInfo) -> Result<(), KeepMobileError> {
+        // Kept as one entry per key, the form a pairing counts and adds to.
+        let mut config = config;
+        config.authorized_clients = nip46::distinct_clients(&config.authorized_clients);
         // A listed client is always admitted only while the list fits the
         // engine's app table.
         if config.authorized_clients.len() > keep_nip46::PermissionManager::MAX_CONNECTED_APPS {
@@ -4487,6 +4493,25 @@ impl KeepMobile {
                 .iter()
                 .filter_map(|c| nostr_sdk::PublicKey::parse(c).ok())
                 .collect();
+            if config.revision.is_none() && !was_listed.is_subset(&listed) {
+                return Err(KeepMobileError::BunkerConfigChanged);
+            }
+            // Only a pairing or an accept lists a client together with its
+            // grant, so one listed here has none. A grant stored for it, as a
+            // pairing refused after its grant was written leaves, is dropped
+            // under the relay config lock in this section, so listing the
+            // client never restores it.
+            let added: std::collections::HashSet<&nostr_sdk::PublicKey> =
+                listed.difference(&was_listed).collect();
+            if !added.is_empty() {
+                let _relays = self
+                    .relay_config_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.retain_bunker_permissions_locked(&group, |pk| {
+                    !pk.is_some_and(|pk| added.contains(pk))
+                })?;
+            }
             stored.enabled = config.enabled;
             stored.authorized_clients = config.authorized_clients;
             stored.client_list_revision = stored.client_list_revision.wrapping_add(1);
@@ -7167,20 +7192,8 @@ impl KeepMobile {
         group: &str,
         scope: &str,
     ) -> Vec<keep_core::relay::StoredBunkerPermission> {
-        let key = relay_config_key(Some(group));
-        match persistence::load_relay_config(&self.storage, &key) {
-            Ok(Some(c)) if c.bunker_permissions_scope.as_deref() == Some(scope) => {
-                c.bunker_permissions
-            }
-            Ok(Some(c)) => {
-                if !c.bunker_permissions.is_empty() {
-                    tracing::info!(
-                        "not restoring bunker grants made under other bunker credentials or another share"
-                    );
-                }
-                Vec::new()
-            }
-            Ok(None) => Vec::new(),
+        match self.try_load_bunker_permissions(group, scope) {
+            Ok(grants) => grants,
             // A real load error (decrypt/deserialize failure, corruption, or
             // tampering) is NOT the same as "no config yet". Seeding empty
             // grants is fail-safe (more prompting), but the next grant's persist
@@ -7197,6 +7210,27 @@ impl KeepMobile {
         }
     }
 
+    /// [`Self::load_bunker_permissions`], with a load error returned.
+    pub(crate) fn try_load_bunker_permissions(
+        &self,
+        group: &str,
+        scope: &str,
+    ) -> Result<Vec<keep_core::relay::StoredBunkerPermission>, KeepMobileError> {
+        let key = relay_config_key(Some(group));
+        Ok(match persistence::load_relay_config(&self.storage, &key)? {
+            Some(c) if c.bunker_permissions_scope.as_deref() == Some(scope) => c.bunker_permissions,
+            Some(c) => {
+                if !c.bunker_permissions.is_empty() {
+                    tracing::info!(
+                        "not restoring bunker grants made under other bunker credentials or another share"
+                    );
+                }
+                Vec::new()
+            }
+            None => Vec::new(),
+        })
+    }
+
     /// Replace the persisted NIP-46 bunker permission grants with `grants`, made
     /// under `scope` (see `load_bunker_permissions`), preserving the relay
     /// lists. Called from the engine's `persist_permissions` callback after
@@ -7211,7 +7245,6 @@ impl KeepMobile {
         scope: &str,
         serving: impl FnOnce() -> bool,
     ) -> Result<(), KeepMobileError> {
-        let key = relay_config_key(Some(group));
         let _guard = self
             .relay_config_lock
             .lock()
@@ -7220,6 +7253,18 @@ impl KeepMobile {
             tracing::debug!("not persisting bunker grants from a stopped server");
             return Ok(());
         }
+        self.persist_bunker_permissions_locked(group, grants, scope)
+    }
+
+    /// [`Self::persist_bunker_permissions`] for a caller holding
+    /// `relay_config_lock` that checked the server still serves.
+    pub(crate) fn persist_bunker_permissions_locked(
+        &self,
+        group: &str,
+        grants: Vec<keep_core::relay::StoredBunkerPermission>,
+        scope: &str,
+    ) -> Result<(), KeepMobileError> {
+        let key = relay_config_key(Some(group));
         let mut stored = match persistence::load_relay_config(&self.storage, &key) {
             Ok(Some(c)) => c,
             Ok(None) => unsaved_relay_config(),
@@ -7251,11 +7296,21 @@ impl KeepMobile {
         group: &str,
         keep: impl Fn(Option<&nostr_sdk::PublicKey>) -> bool,
     ) -> Result<(), KeepMobileError> {
-        let key = relay_config_key(Some(group));
         let _guard = self
             .relay_config_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.retain_bunker_permissions_locked(group, keep)
+    }
+
+    /// [`Self::retain_bunker_permissions`] for a caller holding
+    /// `relay_config_lock`.
+    pub(crate) fn retain_bunker_permissions_locked(
+        &self,
+        group: &str,
+        keep: impl Fn(Option<&nostr_sdk::PublicKey>) -> bool,
+    ) -> Result<(), KeepMobileError> {
+        let key = relay_config_key(Some(group));
         let mut stored = match persistence::load_relay_config(&self.storage, &key) {
             Ok(Some(c)) => c,
             Ok(None) => return Ok(()),

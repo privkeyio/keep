@@ -755,6 +755,9 @@ impl ServerCallbacks for RecordingRefuser {
         self.0.lock().unwrap().push(request.method);
         ApprovalResult::rejected()
     }
+    fn persist_connect_secret(&self, _used: &str, _fresh: &str) -> bool {
+        true
+    }
 }
 
 // A client holding the connect secret names the kinds it wants signed on
@@ -1052,6 +1055,19 @@ async fn test_e2e_keyring_bunker_with_transport_key_signs_valid_events() {
     cb.client.disconnect().await;
 }
 
+/// Approves every request and keeps each renewed connect secret, as an
+/// embedder with a record of it does.
+struct KeepsSecret;
+impl ServerCallbacks for KeepsSecret {
+    fn on_log(&self, _event: LogEvent) {}
+    fn request_approval(&self, _request: ApprovalRequest) -> ApprovalResult {
+        ApprovalResult::approved_once()
+    }
+    fn persist_connect_secret(&self, _used: &str, _fresh: &str) -> bool {
+        true
+    }
+}
+
 /// A server on `relay_url` serving under `transport`, returning its pubkey,
 /// handler and the task running it.
 async fn serve_on(
@@ -1068,7 +1084,7 @@ async fn serve_on(
         None,
         Some(transport),
         &[relay_url.to_string()],
-        None,
+        Some(Arc::new(KeepsSecret)),
         ServerConfig {
             expected_secret: Some("replay-secret".into()),
             ..Default::default()
@@ -1193,6 +1209,35 @@ async fn test_e2e_requests_dated_outside_the_run_are_not_handled() {
     assert!(
         handler.list_clients().await.is_empty(),
         "a connect dated outside the bunker's run does not register the client"
+    );
+
+    let current = serde_json::json!({
+        "id": "current",
+        "method": "connect",
+        "params": [server_pubkey.to_hex(), "replay-secret"],
+    });
+    client
+        .send_event(&dated_request(
+            &client_keys,
+            &server_pubkey,
+            &current,
+            Timestamp::now(),
+        ))
+        .await
+        .unwrap();
+    assert!(await_nip46_response(
+        &mut notifications,
+        &client_keys,
+        &server_pubkey,
+        "current",
+        Duration::from_secs(10),
+    )
+    .await
+    .is_some());
+    assert_eq!(
+        handler.list_clients().await.len(),
+        1,
+        "the same connect dated within the run registers the client"
     );
 
     task.abort();
@@ -1377,4 +1422,43 @@ async fn test_e2e_an_open_prompt_does_not_stall_another_app() {
     for (_, client, _) in apps {
         client.disconnect().await;
     }
+}
+
+// A headless bunker keeps no callbacks: once an app uses up its connect
+// secret, the embedder is told the URL a second app pairs with.
+#[tokio::test]
+async fn test_headless_bunker_reports_the_url_after_its_secret_is_used() {
+    let mock_relay = common::start_mock_relay().await;
+    let relay_url = mock_relay.url().await.to_string();
+    let (keyring, _) = setup_keyring();
+    let renewed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&renewed);
+    let server = Server::new_with_config(
+        keyring,
+        None,
+        None,
+        std::slice::from_ref(&relay_url),
+        None,
+        ServerConfig {
+            auto_approve: true,
+            on_bunker_url_renewed: Some(Arc::new(move |url: &str| {
+                seen.lock().unwrap().push(url.to_owned())
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("server creation");
+    let first_url = server.bunker_url();
+    let secret = extract_bunker_secret(&first_url).expect("bunker secret");
+
+    server
+        .handler()
+        .handle_connect(Keys::generate().public_key(), None, Some(secret), None)
+        .await
+        .unwrap();
+
+    let renewed = renewed.lock().unwrap().clone();
+    assert_eq!(renewed, vec![server.bunker_url()]);
+    assert_ne!(renewed[0], first_url);
 }
