@@ -25,7 +25,7 @@ use nostr_sdk::prelude::*;
 use zeroize::Zeroizing;
 
 use keep_core::frost::dkg::SoftwareDkgSession;
-use keep_core::frost::{ShareExport, ShareMetadata, SharePackage};
+use keep_core::frost::{ShareExport, SharePackage};
 use keep_frost_net::dkg::{
     frost_group_id, run_software_dkg, ClientTransport, DkgPhase, DkgProgress, DkgRoster,
 };
@@ -263,14 +263,9 @@ fn export_share(
     // C1/§3: persist the per-group signing subkey alongside the share, matching
     // the CLI path (frost_store_dkg_share). Without it a restored share cannot
     // sign this party's per-group events.
-    let metadata = ShareMetadata::new(
-        result.our_index,
-        config.threshold,
-        config.participants,
-        result.group_pubkey,
-        name.to_string(),
-    )
-    .with_group_subkey_secret(*subkey_secret);
+    let metadata = result
+        .share_metadata(config.threshold, config.participants, name.to_string())
+        .with_group_subkey_secret(*subkey_secret);
     let share_package =
         SharePackage::new(metadata, &result.key_package, &result.public_key_package)?;
     let passphrase = Zeroizing::new(passphrase.to_string());
@@ -560,6 +555,33 @@ mod tests {
         let mut dup = roster.clone();
         dup[2].pubkey = ks[0].public_key().to_hex();
         assert!(verify_roster("test", 2, 3, &dup, &ks[0].public_key().to_hex()).is_err());
+    }
+
+    /// The export the app stores carries the group's wallet chaincode, or the
+    /// phone would derive a different wallet than its co-signers.
+    #[test]
+    fn a_dkg_share_export_carries_the_wallet_chaincode() {
+        let mut a = SoftwareDkgSession::init(2, 2, 1).unwrap();
+        let mut b = SoftwareDkgSession::init(2, 2, 2).unwrap();
+        let (a1, b1) = (a.round1().unwrap(), b.round1().unwrap());
+        a.round1_peer(&b1).unwrap();
+        b.round1_peer(&a1).unwrap();
+        a.round2().unwrap();
+        a.receive_share(&b.round2().unwrap()[0].1).unwrap();
+        let result = a.finalize().unwrap();
+
+        let ks = [subkey(1), subkey(2)];
+        let config = config_with(2, 2, 1, roster_of(&ks));
+        let text = export_share(&result, &config, "g", "passphrase", &[7; 32]).unwrap();
+        let share = ShareExport::parse(&text)
+            .unwrap()
+            .to_share("passphrase", "g")
+            .unwrap();
+        assert!(share.metadata.wallet_chaincode.is_some());
+        assert_eq!(
+            share.metadata.wallet_chaincode.as_ref(),
+            result.wallet_chaincode.as_deref()
+        );
     }
 
     #[test]

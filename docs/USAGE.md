@@ -530,6 +530,8 @@ A matching group id shows the participants agree, not that the roster is right: 
 
 The roster stays off the relay by default because a published one is a lasting public record of the group name, the threshold, the participant count and every subkey. With `group-create --publish` the coordinator announces it as a kind 31101 event instead, and participants leave out `--participant-subkey` and `--name` so `dkg` fetches it; use a relay that stores kind 31101 events. Either way the DKG rounds pass through the relay as ephemeral events signed by the per-group subkeys, never by an identity key. Whoever watches the relay during the ceremony still sees the subkeys, the threshold, the participant count, the group public key and each participant's network address, so use a relay you trust if that link matters. Device protocol 2 has no on-device DKG: run the DKG in software, then move the share to the device with `keep frost hardware import`.
 
+The participants also agree on a random wallet chaincode during the DKG, so knowing the group's Nostr public key is not enough to find its Bitcoin addresses. The device firmware does not store a chaincode yet, so a group whose wallet a hardware signer will sign for needs `--legacy-chaincode` on every participant's `dkg` command, which makes the wallet's addresses derivable from the group's public key. If only some participants pass it, the DKG stops and says so. The phone app has no such option, so a phone cannot take part in a DKG with `--legacy-chaincode`. Update Keep on every device before a DKG: versions before random chaincodes cannot run one together with newer versions.
+
 All participants must run the command within 5 minutes. On completion, each device stores its share and outputs the group public key.
 
 ---

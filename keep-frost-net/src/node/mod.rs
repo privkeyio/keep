@@ -3984,13 +3984,7 @@ mod tests {
             .iter_mut()
             .map(|s| {
                 let r = s.finalize().unwrap();
-                let metadata = keep_core::frost::ShareMetadata::new(
-                    r.our_index,
-                    threshold,
-                    total,
-                    r.group_pubkey,
-                    "admission-test".into(),
-                );
+                let metadata = r.share_metadata(threshold, total, "admission-test".into());
                 SharePackage::new(metadata, &r.key_package, &r.public_key_package).unwrap()
             })
             .collect()

@@ -13,6 +13,10 @@ use keep_frost_net::dkg::{
 
 use crate::output::Output;
 
+const LEGACY_CHAINCODE_HINT: &str =
+    "If a keep-esp32 hardware signer will sign for this group's wallet, every participant must add \
+     --legacy-chaincode, and phones cannot take part.";
+
 /// Renders the shared coordinator's [`DkgPhase`] updates through the CLI's
 /// `Output`, so the round coordination lives in keep-frost-net while the console
 /// UX stays here.
@@ -103,6 +107,7 @@ pub fn cmd_frost_network_dkg(
     participant_subkeys: &[String],
     relay: &str,
     hardware: Option<&str>,
+    wallet_chaincode: keep_core::frost::WalletChaincode,
     vault_path: Option<&std::path::Path>,
 ) -> Result<()> {
     // §3/#674: both paths require a vault path to load the per-group signing
@@ -120,7 +125,9 @@ pub fn cmd_frost_network_dkg(
         Some(_) => Err(KeepError::InvalidInput(
             "hardware DKG is not available: keep-esp32 device protocol 2 has no \
              on-device DKG. Run the software DKG (omit --hardware), then move the \
-             share to the device with `keep frost hardware import`."
+             share to the device with `keep frost hardware import`. A group whose \
+             wallet the device will sign for needs --legacy-chaincode on every \
+             participant."
                 .into(),
         )),
         None => cmd_frost_network_dkg_software(
@@ -133,6 +140,7 @@ pub fn cmd_frost_network_dkg(
             roster_name,
             participant_subkeys,
             relay,
+            wallet_chaincode,
             vault_path,
         ),
     }
@@ -141,7 +149,7 @@ pub fn cmd_frost_network_dkg(
 /// Run software DKG (#454): every step of the FROST-secp256k1-tr protocol
 /// happens in this process, and the finalized share is persisted to
 /// `vault_path` encrypted under the vault's data key. Peers speak a
-/// software-only wire format keyed on `software_dkg_version = 1`; hardware
+/// software-only wire format keyed on `software_dkg_version`; hardware
 /// peers do not decode it (and vice versa), so a mixed group DKG fails
 /// obviously instead of silently mis-mixing.
 #[allow(clippy::too_many_arguments)]
@@ -156,10 +164,11 @@ fn cmd_frost_network_dkg_software(
     roster_name: Option<&str>,
     participant_subkeys: &[String],
     relay: &str,
+    wallet_chaincode: keep_core::frost::WalletChaincode,
     vault_path: &std::path::Path,
 ) -> Result<()> {
     use keep_core::frost::dkg::SoftwareDkgSession;
-    use keep_core::frost::{ShareExport, ShareMetadata, SharePackage};
+    use keep_core::frost::{ShareExport, SharePackage};
     use secrecy::ExposeSecret;
 
     out.newline();
@@ -177,7 +186,8 @@ fn cmd_frost_network_dkg_software(
 
     let mut session =
         SoftwareDkgSession::init(threshold as u16, participants as u16, our_index as u16)
-            .map_err(|e| KeepError::FrostErr(FrostError::invalid_config(e.to_string())))?;
+            .map_err(|e| KeepError::FrostErr(FrostError::invalid_config(e.to_string())))?
+            .with_wallet_chaincode(wallet_chaincode);
 
     // `group` names this device's subkey and is stored as the share name at
     // finalize, so validate it as-is rather than failing after every network
@@ -327,13 +337,8 @@ fn cmd_frost_network_dkg_software(
         // for it, so recovery via `keep frost import` relies on the enrolled
         // per-group subkey secret still living in the vault's subkey store. It
         // does — this failure drops only the share row, never the enrollment.
-        let metadata = ShareMetadata::new(
-            result.our_index,
-            threshold as u16,
-            participants as u16,
-            result.group_pubkey,
-            group.to_string(),
-        );
+        let metadata =
+            result.share_metadata(threshold as u16, participants as u16, group.to_string());
         // Stash as JSON, not the size-limited bech32 form: a file has no length
         // bound, and JSON carries the full public-key package so a recovered
         // share matches what the vault store would have persisted rather than
@@ -594,6 +599,7 @@ pub fn cmd_frost_network_group_create(
             hex::encode(group_id),
             shell_quote(relay)
         ));
+        out.info(LEGACY_CHAINCODE_HINT);
         out.info(
             "Re-run with --publish only if participants should fetch the roster from the relay.",
         );
@@ -687,6 +693,7 @@ pub fn cmd_frost_network_group_create(
             hex::encode(group_id),
             shell_quote(relay)
         ));
+        out.info(LEGACY_CHAINCODE_HINT);
 
         Ok::<_, KeepError>(())
     })?;
