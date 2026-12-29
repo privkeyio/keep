@@ -17,8 +17,9 @@
 //!   standing DENY -> sign policy -> standing permission. An expired app, an
 //!   unreadable permission store or an explicit per-app DENY rejects before the
 //!   sign policy can approve, and an explicit per-app ASK keeps the sign policy
-//!   from auto-approving. The relay-auth whitelist only ever refuses: it rejects
-//!   a relay that is not on it and approves nothing.
+//!   from auto-approving. Under `Manual` a standing ALLOW is asked as well,
+//!   except for the public key. The relay-auth whitelist only ever refuses: it
+//!   rejects a relay that is not on it and approves nothing.
 //!
 //! The function is pure: the Android layer gathers the platform inputs (verified
 //! caller, lock flag, the stateful front-door and opt-in rate-limit
@@ -95,7 +96,8 @@ pub struct Nip55DecisionInputs {
     /// The user's resolved 3-value sign-policy selection (per-app override ->
     /// global -> Manual default): Manual / Basic / Auto. `Basic` is a stricter
     /// auto-approval tier than `Auto`, auto-approving only requests the risk model
-    /// rates as needing no extra authentication.
+    /// rates as needing no extra authentication. `Manual` asks for every request
+    /// but the public key, whatever permission is stored.
     pub policy_selection: SignPolicySelection,
     /// Whether the caller is opted in to auto-signing.
     pub is_opted_in: bool,
@@ -434,8 +436,16 @@ pub(crate) fn evaluate_nip55_request(
     //
     // A relay auth whose relay cannot be read has no relay to scope a grant
     // to, so every such event would share one. It is always asked.
+    //
+    // `Manual` promises the approval screen whatever was saved, so an ALLOW is
+    // asked too. The public key is the exception: it signs and reveals nothing
+    // else, and clients read it in the background to find the account.
+    let manual_asks = inputs.policy_selection == SignPolicySelection::Manual
+        && inputs.request_type != Nip55RequestType::GetPublicKey;
     match decision {
-        Some(Nip55PermissionDecision::Allow) if is_relay_auth && relay_host.is_none() => {
+        Some(Nip55PermissionDecision::Allow)
+            if manual_asks || (is_relay_auth && relay_host.is_none()) =>
+        {
             let risk = assess_signing_risk(ctx, recent_count, inputs.current_hour);
             Nip55Outcome::RequireUi {
                 required_auth: risk.required_auth.clone(),
@@ -463,9 +473,10 @@ mod tests {
 
     const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
-    // Baseline: a benign non-sensitive SignEvent that clears gates 0-7 (Manual
-    // policy -> FallToUi) and reaches gate 8 with no standing decision, i.e.
-    // RequireUi. Individual tests mutate one field to exercise one gate.
+    // Baseline: a benign non-sensitive SignEvent that clears gates 0-7 (Basic
+    // policy, not opted in -> FallToUi) and reaches gate 8 with no standing
+    // decision, i.e. RequireUi. Individual tests mutate one field to exercise one
+    // gate.
     fn base() -> Nip55DecisionInputs {
         Nip55DecisionInputs {
             package_name: "com.example.client".to_string(),
@@ -477,7 +488,7 @@ mod tests {
             velocity_check: Nip55VelocityCheck::Allowed,
             relay_whitelist: vec![],
             relay_whitelist_read_failed: false,
-            policy_selection: SignPolicySelection::Manual,
+            policy_selection: SignPolicySelection::Basic,
             is_opted_in: false,
             opt_in_rate_check: None,
             has_signed_kind_before: true,
@@ -993,6 +1004,123 @@ mod tests {
         i.policy_selection = SignPolicySelection::Manual;
         i.opt_in_rate_check = Some(allowed());
         assert!(is_require_ui(&evaluate_nip55_request(i, false)));
+    }
+
+    const EVERY_OPERATION_BUT_THE_PUBLIC_KEY: [Nip55RequestType; 8] = [
+        Nip55RequestType::SignEvent,
+        Nip55RequestType::Nip04Encrypt,
+        Nip55RequestType::Nip04Decrypt,
+        Nip55RequestType::Nip44Encrypt,
+        Nip55RequestType::Nip44Decrypt,
+        Nip55RequestType::Nip44V3Encrypt,
+        Nip55RequestType::Nip44V3Decrypt,
+        Nip55RequestType::DecryptZapEvent,
+    ];
+
+    // Each request auto-approves on the same ALLOW under Basic, so what asks
+    // under Manual is the policy and nothing else about the request.
+    #[test]
+    fn manual_policy_asks_despite_a_stored_allow() {
+        for request_type in EVERY_OPERATION_BUT_THE_PUBLIC_KEY {
+            for opted_in in [false, true] {
+                let mut i = base();
+                i.request_type = request_type.clone();
+                i.v3_kind = Some(1);
+                i.is_opted_in = opted_in;
+                i.opt_in_rate_check = opted_in.then(allowed);
+                i.stored_exact_permission = Some(perm("allow"));
+                assert_eq!(
+                    evaluate_nip55_request(i.clone(), false),
+                    Nip55Outcome::AutoApprove,
+                    "{request_type:?} {opted_in}"
+                );
+                i.policy_selection = SignPolicySelection::Manual;
+                assert!(
+                    is_require_ui(&evaluate_nip55_request(i, false)),
+                    "{request_type:?} {opted_in}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn manual_policy_asks_despite_a_generic_allow() {
+        let mut i = base();
+        i.stored_generic_permission = Some(perm("allow"));
+        assert_eq!(
+            evaluate_nip55_request(i.clone(), false),
+            Nip55Outcome::AutoApprove
+        );
+        i.policy_selection = SignPolicySelection::Manual;
+        assert!(is_require_ui(&evaluate_nip55_request(i, false)));
+    }
+
+    #[test]
+    fn manual_policy_asks_for_a_whitelisted_relay_with_an_allow() {
+        let mut i = base();
+        i.policy_selection = SignPolicySelection::Manual;
+        i.event_json = relay_auth_event("relay.allowed.com");
+        i.relay_whitelist = vec!["relay.allowed.com".to_string()];
+        i.stored_exact_permission = Some(perm("allow"));
+        assert!(is_require_ui(&evaluate_nip55_request(i, false)));
+    }
+
+    #[test]
+    fn manual_policy_still_rejects_a_stored_deny() {
+        for request_type in EVERY_OPERATION_BUT_THE_PUBLIC_KEY
+            .into_iter()
+            .chain([Nip55RequestType::GetPublicKey])
+        {
+            let mut i = base();
+            i.policy_selection = SignPolicySelection::Manual;
+            i.request_type = request_type;
+            i.v3_kind = Some(1);
+            i.stored_exact_permission = Some(perm("deny"));
+            assert_eq!(reject_reason(&evaluate_nip55_request(i, false)), "deny");
+        }
+    }
+
+    // The refusals before the sign policy stay refusals, not prompts.
+    #[test]
+    fn manual_policy_keeps_the_earlier_refusals() {
+        let mut manual = base();
+        manual.policy_selection = SignPolicySelection::Manual;
+        manual.stored_exact_permission = Some(perm("allow"));
+        assert!(matches!(
+            evaluate_nip55_request(manual.clone(), true),
+            Nip55Outcome::Error { .. }
+        ));
+
+        let mut expired = manual.clone();
+        expired.app_expired = Some(true);
+        let mut unknown_expiry = manual.clone();
+        unknown_expiry.app_expired = None;
+        let mut unreadable = manual.clone();
+        unreadable.permission_lookup_ok = false;
+        let mut off_whitelist = manual;
+        off_whitelist.event_json = relay_auth_event("relay.other.com");
+        off_whitelist.relay_whitelist = vec!["relay.allowed.com".to_string()];
+        for (inputs, reason) in [
+            (expired, "deny_expired"),
+            (unknown_expiry, "deny_timeout"),
+            (unreadable, "lookup_timeout"),
+            (off_whitelist, "deny_relay_whitelist"),
+        ] {
+            assert_eq!(
+                reject_reason(&evaluate_nip55_request(inputs, false)),
+                reason
+            );
+        }
+    }
+
+    #[test]
+    fn manual_policy_keeps_a_stored_allow_for_the_public_key() {
+        let mut i = base();
+        i.policy_selection = SignPolicySelection::Manual;
+        i.request_type = Nip55RequestType::GetPublicKey;
+        assert!(is_require_ui(&evaluate_nip55_request(i.clone(), false)));
+        i.stored_exact_permission = Some(perm("allow"));
+        assert_eq!(evaluate_nip55_request(i, false), Nip55Outcome::AutoApprove);
     }
 
     // Gate 7 must score against `inputs.current_hour` (the caller's LOCAL hour),
