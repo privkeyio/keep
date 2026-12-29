@@ -819,6 +819,11 @@ pub(crate) enum WalletCommands {
             help = "Allow a descriptor whose external (receive) and internal (change) outputs are the same address. keep's FROST descriptors derive distinct receive (/0/*) and change (/1/*) addresses, so they do not need this."
         )]
         allow_address_reuse: bool,
+        #[arg(
+            long,
+            help = "Derive the wallet of a group created with --legacy-chaincode from its public key, for a vault that holds none of the group's shares. Refused for a group whose stored shares carry their own chaincode."
+        )]
+        legacy_chaincode: bool,
     },
     /// Delete a stored wallet descriptor
     Delete {
@@ -1043,6 +1048,12 @@ pub(crate) enum FrostCommands {
             help = "Write the minisign public key for the group to this path (Ed25519 only)"
         )]
         pubkey_out: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with = "ed25519",
+            help = "Derive the wallet from the group's public key instead of a random chaincode. Anyone who knows the group's Nostr public key can see every address and transaction of this wallet. Needed only for a group that will include a keep-esp32 hardware signer until its firmware stores a chaincode."
+        )]
+        legacy_chaincode: bool,
     },
     Split {
         #[arg(short, long)]
@@ -1056,6 +1067,11 @@ pub(crate) enum FrostCommands {
             help = "Retain the original single-key Nostr key after splitting (default: delete it so threshold security is actually in effect)"
         )]
         keep_original: bool,
+        #[arg(
+            long,
+            help = "Derive the wallet of a new group from the group's public key instead of a random chaincode. Anyone who knows the group's Nostr public key can see every address and transaction of this wallet. Needed only for a group that will include a keep-esp32 hardware signer until its firmware stores a chaincode. It picks the chain of a new group only: a group this vault already holds shares or a wallet of stays on its chain, and a group with its own chaincode cannot be converted to the legacy one. Pass it as well to restore a legacy wallet this vault knows nothing of, such as splitting the original key of a legacy group with no share or wallet descriptor of it stored here, or the new shares get a random chaincode and a different wallet."
+        )]
+        legacy_chaincode: bool,
     },
     List,
     Export {
@@ -1697,6 +1713,25 @@ pub(crate) enum BitcoinCommands {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn split_legacy_chaincode_help_names_its_reach() {
+        let mut cli = Cli::command();
+        let split = cli
+            .find_subcommand_mut("frost")
+            .unwrap()
+            .find_subcommand_mut("split")
+            .unwrap();
+        let help = split
+            .get_arguments()
+            .find(|a| a.get_id() == "legacy_chaincode")
+            .and_then(|a| a.get_help())
+            .unwrap()
+            .to_string();
+        assert!(help.contains("new group only"), "{help}");
+        assert!(help.contains("cannot be converted"), "{help}");
+        assert!(help.contains("knows nothing of"), "{help}");
+    }
 
     /// The admin commands and the bridge expect the gateway's own user, the
     /// one its systemd unit runs it as.

@@ -535,7 +535,12 @@ impl App {
                             if let Some(nsec) = nsec {
                                 let pubkey =
                                     keep.import_nsec(nsec.trim(), &name).map_err(friendly_err)?;
-                                if let Err(e) = keep.frost_split(&name, threshold, total) {
+                                if let Err(e) = keep.frost_split(
+                                    &name,
+                                    threshold,
+                                    total,
+                                    keep_core::frost::WalletChaincode::Random,
+                                ) {
                                     let split_err = friendly_err(e);
                                     if let Err(del_err) = keep.delete_key(&pubkey) {
                                         return Err(format!(
@@ -546,8 +551,13 @@ impl App {
                                     return Err(split_err);
                                 }
                             } else {
-                                keep.frost_generate(threshold, total, &name)
-                                    .map_err(friendly_err)?;
+                                keep.frost_generate(
+                                    threshold,
+                                    total,
+                                    &name,
+                                    keep_core::frost::WalletChaincode::Random,
+                                )
+                                .map_err(friendly_err)?;
                             }
                             collect_shares(keep).map(|shares| {
                                 shares.into_iter().filter(|s| s.name == name).collect()

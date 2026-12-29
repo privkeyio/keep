@@ -7,7 +7,7 @@ use secrecy::ExposeSecret;
 use tracing::debug;
 
 use keep_core::error::{KeepError, Result};
-use keep_core::frost::ShareExport;
+use keep_core::frost::{ShareExport, WalletChaincode};
 use keep_core::keys::bytes_to_npub;
 use keep_core::Keep;
 
@@ -60,6 +60,7 @@ fn resolve_group_pubkey(
     Ok(share.metadata.group_pubkey)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip(out), fields(path = %path.display()))]
 pub fn cmd_frost_generate(
     out: &Output,
@@ -69,6 +70,7 @@ pub fn cmd_frost_generate(
     name: &str,
     ed25519: bool,
     pubkey_out: Option<&Path>,
+    wallet_chaincode: WalletChaincode,
 ) -> Result<()> {
     debug!(
         threshold,
@@ -107,7 +109,7 @@ pub fn cmd_frost_generate(
     let shares = if ed25519 {
         keep.frost_generate_ed25519(threshold, total_shares, name)?
     } else {
-        keep.frost_generate(threshold, total_shares, name)?
+        keep.frost_generate(threshold, total_shares, name, wallet_chaincode)?
     };
     spinner.finish();
 
@@ -161,6 +163,7 @@ pub fn cmd_frost_split(
     threshold: u16,
     total_shares: u16,
     keep_original: bool,
+    wallet_chaincode: WalletChaincode,
 ) -> Result<()> {
     debug!(
         key_name,
@@ -175,7 +178,7 @@ pub fn cmd_frost_split(
     spinner.finish();
 
     let spinner = out.spinner("Splitting key into FROST shares...");
-    let shares = keep.frost_split(key_name, threshold, total_shares)?;
+    let shares = keep.frost_split(key_name, threshold, total_shares, wallet_chaincode)?;
     spinner.finish();
 
     if shares.is_empty() {

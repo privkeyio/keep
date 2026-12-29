@@ -28,7 +28,8 @@ fn spawn_run(node: Arc<KfpNode>) -> tokio::task::JoinHandle<()> {
 
 #[tokio::test]
 async fn derivation_path_signing_completes_over_memory_transport() {
-    let dealer = TrustedDealer::new(ThresholdConfig::two_of_three());
+    let dealer = TrustedDealer::new(ThresholdConfig::two_of_three())
+        .with_wallet_chaincode(keep_core::frost::WalletChaincode::Legacy);
     let (mut shares, _pkg) = dealer.generate("mem-bip32-signing").unwrap();
     let group_pubkey: [u8; 32] = *shares[0].group_pubkey();
     let share1 = shares.remove(0);

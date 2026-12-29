@@ -412,6 +412,26 @@ impl KfpNode {
 
         let created_at = Timestamp::now().as_secs();
         let session_id = derive_descriptor_session_id(&self.group_pubkey, &policy, created_at);
+
+        // The proposal is held to the rules every peer checks it by, so a
+        // policy peers refuse (one without a recovery tier, whose descriptor
+        // would be a key-only wallet) never opens a session here.
+        let mut payload = DescriptorProposePayload::new(
+            session_id,
+            self.group_pubkey,
+            created_at,
+            network,
+            policy.clone(),
+            own_xpub,
+            own_fingerprint,
+        );
+        if let Some(t) = timeout_secs {
+            payload = payload.with_timeout(t);
+        }
+        let msg = KfpMessage::DescriptorPropose(payload);
+        msg.validate()
+            .map_err(|e| FrostNetError::Session(format!("Invalid descriptor proposal: {e}")))?;
+
         let expected_contributors = participant_indices(&policy);
         let we_are_contributor = expected_contributors.contains(&our_index);
 
@@ -457,20 +477,6 @@ impl KfpNode {
             sessions.persist_session(&session_id);
         }
 
-        let mut payload = DescriptorProposePayload::new(
-            session_id,
-            self.group_pubkey,
-            created_at,
-            network,
-            policy,
-            own_xpub,
-            own_fingerprint,
-        );
-        if let Some(t) = timeout_secs {
-            payload = payload.with_timeout(t);
-        }
-
-        let msg = KfpMessage::DescriptorPropose(payload);
         let json = msg.to_json()?;
 
         let target_peers: Vec<PublicKey> = {

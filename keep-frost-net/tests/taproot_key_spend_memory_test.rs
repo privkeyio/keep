@@ -52,7 +52,8 @@ async fn group_with_window(
     policy: keep_frost_net::KeySpendPolicy,
     window_total: bitcoin::Amount,
 ) -> Group {
-    let dealer = TrustedDealer::new(ThresholdConfig::two_of_three());
+    let dealer = TrustedDealer::new(ThresholdConfig::two_of_three())
+        .with_wallet_chaincode(keep_core::frost::WalletChaincode::Legacy);
     let (shares, _) = dealer.generate("mem-taproot-spend").unwrap();
     let group_pubkey = *shares[0].group_pubkey();
     let bus = MemoryBus::new();

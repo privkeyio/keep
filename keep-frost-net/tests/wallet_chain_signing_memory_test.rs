@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keep_core::frost::taproot::{verify_key_path_signature, TaprootTweak};
-use keep_core::frost::{ThresholdConfig, TrustedDealer};
+use keep_core::frost::{ThresholdConfig, TrustedDealer, WalletChaincode};
 use keep_core::frost_bip32::legacy_chaincode;
 use keep_core::wallet::WalletDescriptor;
 use keep_frost_net::test_support::{bip86_wallet_version, MemoryBus};
@@ -24,24 +24,39 @@ const OTHER_CHAIN: [u8; 32] = [7u8; 32];
 
 struct Group {
     group_pubkey: [u8; 32],
+    /// The chaincode stored with the shares, `None` for a legacy group.
+    own_chain: Option<[u8; 32]>,
     requester: Arc<KfpNode>,
 }
 
-/// A 2-of-3 group whose node 3 requests and whose two co-signers approve the
-/// test payload's spend. The requester stores wallet versions on the
-/// chaincodes `requester_chains` returns for the legacy chaincode, and each
+/// A 2-of-3 legacy group whose node 3 requests and whose two co-signers
+/// approve the test payload's spend. The requester stores wallet versions on
+/// the chaincodes `requester_chains` returns for the legacy chaincode, and each
 /// co-signer on those `co_signer_chains` returns.
 async fn group(
     requester_chains: fn([u8; 32]) -> Vec<[u8; 32]>,
     co_signer_chains: fn([u8; 32]) -> Vec<[u8; 32]>,
 ) -> Group {
-    group_of(ThresholdConfig::two_of_three(), move |i, legacy| {
-        if i == 2 {
-            requester_chains(legacy)
-        } else {
-            co_signer_chains(legacy)
-        }
-    })
+    group_with(WalletChaincode::Legacy, requester_chains, co_signer_chains).await
+}
+
+/// [`group`] with shares on `wallet_chaincode`.
+async fn group_with(
+    wallet_chaincode: WalletChaincode,
+    requester_chains: fn([u8; 32]) -> Vec<[u8; 32]>,
+    co_signer_chains: fn([u8; 32]) -> Vec<[u8; 32]>,
+) -> Group {
+    group_of_with(
+        ThresholdConfig::two_of_three(),
+        wallet_chaincode,
+        move |i, legacy| {
+            if i == 2 {
+                requester_chains(legacy)
+            } else {
+                co_signer_chains(legacy)
+            }
+        },
+    )
     .await
 }
 
@@ -52,9 +67,19 @@ async fn group_of(
     config: ThresholdConfig,
     chains: impl Fn(usize, [u8; 32]) -> Vec<[u8; 32]>,
 ) -> Group {
-    let dealer = TrustedDealer::new(config);
+    group_of_with(config, WalletChaincode::Legacy, chains).await
+}
+
+/// [`group_of`] with shares on `wallet_chaincode`.
+async fn group_of_with(
+    config: ThresholdConfig,
+    wallet_chaincode: WalletChaincode,
+    chains: impl Fn(usize, [u8; 32]) -> Vec<[u8; 32]>,
+) -> Group {
+    let dealer = TrustedDealer::new(config).with_wallet_chaincode(wallet_chaincode);
     let (shares, _) = dealer.generate("mem-wallet-chain").unwrap();
     let group_pubkey = *shares[0].group_pubkey();
+    let own_chain = shares[0].metadata.wallet_chaincode;
     let legacy = legacy_chaincode(&group_pubkey);
     let bus = MemoryBus::new();
     let requester = shares.len() - 1;
@@ -116,6 +141,7 @@ async fn group_of(
     .expect("the requester must discover every co-signer");
     Group {
         group_pubkey,
+        own_chain,
         requester: Arc::clone(&nodes[requester]),
     }
 }
@@ -244,6 +270,54 @@ async fn a_co_signer_refuses_the_legacy_chain_after_the_group_moved() {
 
     let (spent, sighash, sig) = spend(&g, &OTHER_CHAIN, &path, 1).await;
     verify_key_path_signature(&sig.expect("signed on the stored chain"), &sighash, &spent).unwrap();
+}
+
+/// A group born with its own chaincode signs on it with no stored version,
+/// and its co-signers refuse a legacy-chain request even from a requester
+/// that stores a version on the legacy chain.
+#[tokio::test]
+async fn a_random_group_co_signer_refuses_the_legacy_chain() {
+    let g = group_with(
+        WalletChaincode::Random,
+        |legacy| vec![legacy],
+        |_| Vec::new(),
+    )
+    .await;
+    let own = g.own_chain.expect("a random group");
+    let path = [0u32, 4];
+    let (spent, sighash, sig) = spend(&g, &own, &path, 0).await;
+    verify_key_path_signature(
+        &sig.expect("signed on the group's own chain"),
+        &sighash,
+        &spent,
+    )
+    .unwrap();
+
+    let legacy = legacy_chaincode(&g.group_pubkey);
+    let (_, _, refused) = spend(&g, &legacy, &path, 1).await;
+    let e = refused
+        .expect_err("a random group's co-signers never sign the legacy chain")
+        .to_string();
+    assert!(
+        e.contains("wallet chain not available on this co-signer"),
+        "{e}"
+    );
+}
+
+/// A random group's requester with no stored version refuses the legacy
+/// chain itself before asking anyone.
+#[tokio::test]
+async fn a_random_group_requester_refuses_the_legacy_chain() {
+    let g = group_with(
+        WalletChaincode::Random,
+        |_| Vec::new(),
+        |legacy| vec![legacy],
+    )
+    .await;
+    let legacy = legacy_chaincode(&g.group_pubkey);
+    let (_, _, refused) = spend(&g, &legacy, &[0, 6], 0).await;
+    let e = refused.expect_err("the requester is not on the legacy chain");
+    assert!(e.to_string().contains("not on the legacy chain"), "{e}");
 }
 
 /// In a 2-of-5 group where one co-signer of four knows the requested chain,

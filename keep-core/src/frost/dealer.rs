@@ -4,6 +4,7 @@
 //! Trusted dealer key generation for FROST.
 use frost::keys::{IdentifierList, KeyPackage, PublicKeyPackage};
 use frost_secp256k1_tr as frost;
+use zeroize::Zeroizing;
 
 use crate::error::{KeepError, Result};
 
@@ -56,6 +57,28 @@ impl ThresholdConfig {
     }
 }
 
+/// The BIP-32 chaincode a new group's wallet derives its addresses under.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalletChaincode {
+    /// A chaincode drawn at random and stored with every share, so the
+    /// group's public key alone does not reveal its wallet.
+    #[default]
+    Random,
+    /// The chaincode derived from the group's public key
+    /// ([`crate::frost_bip32::legacy_chaincode`]). Anyone who knows the group's
+    /// public key can derive every address of its wallet.
+    Legacy,
+}
+
+impl WalletChaincode {
+    fn draw(self) -> Result<Option<Zeroizing<[u8; 32]>>> {
+        match self {
+            Self::Random => Ok(Some(Zeroizing::new(crate::crypto::try_random_bytes()?))),
+            Self::Legacy => Ok(None),
+        }
+    }
+}
+
 /// **WARNING: Testing/development only. Do not use in production.**
 ///
 /// The trusted dealer approach generates the full private key on a single machine during
@@ -67,12 +90,22 @@ impl ThresholdConfig {
 /// or exists on any single device.
 pub struct TrustedDealer {
     config: ThresholdConfig,
+    wallet_chaincode: WalletChaincode,
 }
 
 impl TrustedDealer {
-    /// Create a new trusted dealer.
+    /// Create a new trusted dealer whose groups get a random wallet chaincode.
     pub fn new(config: ThresholdConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            wallet_chaincode: WalletChaincode::default(),
+        }
+    }
+
+    /// Choose the wallet chaincode of the groups this dealer creates.
+    pub fn with_wallet_chaincode(mut self, wallet_chaincode: WalletChaincode) -> Self {
+        self.wallet_chaincode = wallet_chaincode;
+        self
     }
 
     /// Generate a new threshold key and split into shares.
@@ -93,6 +126,7 @@ impl TrustedDealer {
         .map_err(|e| KeepError::Frost(format!("Key generation failed: {e}")))?;
 
         let group_pubkey = extract_group_pubkey(&pubkey_pkg)?;
+        let chaincode = self.wallet_chaincode.draw()?;
 
         let packages: Result<Vec<SharePackage>> = shares
             .into_iter()
@@ -103,13 +137,14 @@ impl TrustedDealer {
 
                 let identifier = (idx + 1) as u16;
 
-                let metadata = ShareMetadata::new(
+                let mut metadata = ShareMetadata::new(
                     identifier,
                     self.config.threshold,
                     self.config.total_shares,
                     group_pubkey,
                     name.to_string(),
                 );
+                metadata.wallet_chaincode = chaincode.as_deref().copied();
 
                 SharePackage::new(metadata, &key_package, &pubkey_pkg)
             })
@@ -142,6 +177,7 @@ impl TrustedDealer {
         .map_err(|e| KeepError::Frost(format!("Key split failed: {e}")))?;
 
         let group_pubkey = extract_group_pubkey(&pubkey_pkg)?;
+        let chaincode = self.wallet_chaincode.draw()?;
 
         let packages: Result<Vec<SharePackage>> = shares
             .into_iter()
@@ -152,13 +188,14 @@ impl TrustedDealer {
 
                 let identifier = (idx + 1) as u16;
 
-                let metadata = ShareMetadata::new(
+                let mut metadata = ShareMetadata::new(
                     identifier,
                     self.config.threshold,
                     self.config.total_shares,
                     group_pubkey,
                     name.to_string(),
                 );
+                metadata.wallet_chaincode = chaincode.as_deref().copied();
 
                 SharePackage::new(metadata, &key_package, &pubkey_pkg)
             })
@@ -229,6 +266,46 @@ mod tests {
         expected_bytes.copy_from_slice(&expected_slice[1..33]);
 
         assert_eq!(shares[0].group_pubkey(), &expected_bytes);
+    }
+
+    #[test]
+    fn every_share_of_a_group_gets_the_same_random_chaincode() {
+        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three());
+        let secret: [u8; 32] = crate::crypto::random_bytes();
+        let groups = [
+            dealer.generate("a").unwrap().0,
+            dealer.generate("b").unwrap().0,
+            dealer.split_existing(&secret, "c").unwrap().0,
+        ];
+        let chaincodes: Vec<[u8; 32]> = groups
+            .iter()
+            .map(|shares| {
+                let chaincode = shares[0].metadata.wallet_chaincode.unwrap();
+                assert_ne!(
+                    chaincode,
+                    crate::frost_bip32::legacy_chaincode(shares[0].group_pubkey())
+                );
+                for share in shares {
+                    assert_eq!(share.metadata.wallet_chaincode, Some(chaincode));
+                }
+                chaincode
+            })
+            .collect();
+        assert_ne!(chaincodes[0], chaincodes[1]);
+        assert_ne!(chaincodes[0], chaincodes[2]);
+        assert_ne!(chaincodes[1], chaincodes[2]);
+    }
+
+    #[test]
+    fn the_legacy_option_stores_no_chaincode() {
+        let dealer = TrustedDealer::new(ThresholdConfig::two_of_three())
+            .with_wallet_chaincode(WalletChaincode::Legacy);
+        let secret: [u8; 32] = crate::crypto::random_bytes();
+        let generated = dealer.generate("a").unwrap().0;
+        let split = dealer.split_existing(&secret, "b").unwrap().0;
+        for share in generated.iter().chain(&split) {
+            assert_eq!(share.metadata.wallet_chaincode, None);
+        }
     }
 
     #[test]

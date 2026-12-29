@@ -1415,8 +1415,9 @@ async fn test_request_descriptor_fails_with_no_peers() {
         version: 1,
     };
 
+    let (xpub, fingerprint) = node1.derive_account_xpub("signet").unwrap();
     let result = node1
-        .request_descriptor(policy, "signet", "tpub_test", "aabbccdd")
+        .request_descriptor(policy, "signet", &xpub, &fingerprint)
         .await;
 
     assert!(result.is_err());
@@ -4089,7 +4090,8 @@ async fn test_full_signing_flow_at_derivation_path() {
     let relay = mock_relay.url().await.to_string();
 
     let config = ThresholdConfig::two_of_three();
-    let dealer = TrustedDealer::new(config);
+    let dealer =
+        TrustedDealer::new(config).with_wallet_chaincode(keep_core::frost::WalletChaincode::Legacy);
     let (mut shares, _pubkey_pkg) = dealer.generate("test-bip32-signing").unwrap();
     let group_pubkey: [u8; 32] = *shares[0].group_pubkey();
 

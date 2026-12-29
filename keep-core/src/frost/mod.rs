@@ -29,7 +29,7 @@ pub(crate) use checked_rng::{frozen_positions, pair_looks_random, MAX_FROZEN_POS
 #[cfg(test)]
 pub(crate) use checked_rng::{hamming_distance, MIN_HAMMING};
 pub use coordinator::Coordinator;
-pub use dealer::{ThresholdConfig, TrustedDealer};
+pub use dealer::{ThresholdConfig, TrustedDealer, WalletChaincode};
 pub use recover::recover_nsec;
 pub use refresh::refresh_shares;
 pub use share::{Ciphersuite, ShareImportWarning, ShareMetadata, SharePackage, StoredShare};

@@ -615,7 +615,9 @@ impl PinnedShare {
         match self.wallet_chaincode {
             Some(chaincode) if chaincode != legacy_chaincode(&group) => Err(anyhow!(
                 "share {}'s wallet uses its own chain code, which the device does not \
-                 derive with: keep refuses a derived key for it",
+                 derive with, so keep refuses a derived key for it. A group whose hardware \
+                 signer signs derived keys needs to be created with --legacy-chaincode until \
+                 the device firmware stores a chaincode",
                 self.index
             )),
             _ => Ok(()),
@@ -918,6 +920,7 @@ pub(crate) mod testing {
     pub(crate) fn group(odd: bool) -> Vec<SharePackage> {
         loop {
             let (shares, pubkeys) = TrustedDealer::new(ThresholdConfig::two_of_three())
+                .with_wallet_chaincode(keep_core::frost::WalletChaincode::Legacy)
                 .generate("hw")
                 .unwrap();
             if (pubkeys.verifying_key().serialize().unwrap()[0] == 0x03) == odd {
@@ -1509,6 +1512,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("own chain code"), "{spend:?}: {e}");
+            assert!(e.contains("--legacy-chaincode"), "{spend:?}: {e}");
             let package = SigningPackage::new(BTreeMap::new(), &[0; 32]);
             let share = SignatureShare::deserialize(&[1; 32]).unwrap();
             let e = pinned

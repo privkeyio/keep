@@ -112,8 +112,9 @@ fn group_fingerprint(group: &[u8; 32]) -> Result<Fingerprint> {
 }
 
 /// The chaincode of `descriptor` when it is a BIP-86 wallet of `group`: a ranged
-/// key-only `tr(<group xpub>/0/*)` under an origin a signer maps back to the
-/// group, whose first address is the group's under the xpub's chaincode.
+/// key-only `tr(<group xpub>/0/*)` or `tr(<group xpub>/<0;1>/*)` under an
+/// origin a signer maps back to the group, whose first address on each chain
+/// is the group's under the xpub's chaincode.
 /// `None` for any other descriptor.
 pub fn bip86_wallet_chaincode(
     group: &[u8; 32],
@@ -132,26 +133,41 @@ pub fn bip86_wallet_chaincode(
         return None;
     }
     let chaincode = descriptor_chaincode(group, body).ok()??;
-    let key = taproot::internal_key(group, &chaincode, &[0, 0]).ok()?;
-    let first = TaprootTweak::default().script_pubkey(&key).ok()?;
-    (descriptor_address_at_index(body, network, 0)
-        .ok()?
-        .script_pubkey()
-        == first)
-        .then_some(chaincode)
+    // A multipath `<0;1>` descriptor names the receive then the change chain,
+    // so each of its single-path descriptors must start on its own chain.
+    let chains: &[u32] = if parsed.is_multipath() { &[0, 1] } else { &[0] };
+    if !crate::descriptor::multipath_has_two_branches(&parsed) {
+        return None;
+    }
+    let singles = parsed.into_single_descriptors().ok()?;
+    if singles.len() != chains.len() {
+        return None;
+    }
+    for (single, chain) in singles.iter().zip(chains) {
+        let key = taproot::internal_key(group, &chaincode, &[*chain, 0]).ok()?;
+        let first = TaprootTweak::default().script_pubkey(&key).ok()?;
+        let address = single.at_derivation_index(0).ok()?.address(network).ok()?;
+        if address.script_pubkey() != first {
+            return None;
+        }
+    }
+    Some(chaincode)
 }
 
 /// The chaincodes of `group`'s wallet chains over its stored descriptor
 /// `versions`: the chaincode of each BIP-86 version, on whatever network it is
 /// stored for (a chaincode and the outputs under it do not depend on the
-/// network), or the legacy chaincode while no version is BIP-86. Versions of
-/// other groups are ignored. A version whose network does not parse is skipped
-/// with a warning, and when it leaves no BIP-86 version the chains are
-/// unavailable rather than the legacy one, since the skipped version could
-/// have been on another chain.
+/// network), then `own`, the chaincode stored with the group's shares. The
+/// legacy chaincode is added only when no version is BIP-86 and the shares
+/// carry none, so a group born with its own chaincode never falls back to the
+/// legacy chain. Versions of other groups are ignored. A version whose network
+/// does not parse is skipped with a warning, and when it leaves no BIP-86
+/// version the chains are unavailable rather than a fallback, since the
+/// skipped version could have been on another chain.
 pub fn group_wallet_chaincodes(
     group: &[u8; 32],
     versions: &[keep_core::wallet::WalletDescriptor],
+    own: Option<&[u8; 32]>,
 ) -> Result<Zeroizing<Vec<[u8; 32]>>> {
     let mut chaincodes = Zeroizing::new(Vec::new());
     let mut skipped = 0usize;
@@ -172,14 +188,19 @@ pub fn group_wallet_chaincodes(
             }
         }
     }
-    if chaincodes.is_empty() {
-        if skipped > 0 {
-            return Err(BitcoinError::Descriptor(format!(
-                "the group's wallet chains are unavailable: {skipped} stored version(s) \
-                 name a network that does not parse and none of the rest is a BIP-86 wallet"
-            )));
+    if chaincodes.is_empty() && skipped > 0 {
+        return Err(BitcoinError::Descriptor(format!(
+            "the group's wallet chains are unavailable: {skipped} stored version(s) \
+             name a network that does not parse and none of the rest is a BIP-86 wallet"
+        )));
+    }
+    match own {
+        Some(own) if !chaincodes.contains(own) => chaincodes.push(*own),
+        Some(_) => {}
+        None if chaincodes.is_empty() => {
+            chaincodes.push(keep_core::frost_bip32::legacy_chaincode(group))
         }
-        chaincodes.push(keep_core::frost_bip32::legacy_chaincode(group));
+        None => {}
     }
     Ok(chaincodes)
 }
@@ -301,9 +322,15 @@ impl FrostWallet {
                     "the descriptor's chaincode is not the wallet's".into(),
                 ));
             }
-            if descriptor_address_at_index(external_descriptor, self.network, 0)?.script_pubkey()
-                != self.bip86_script(&chaincode, &[0, 0])?
-            {
+            // A multipath `<0;1>` descriptor has no single address, so each of
+            // its branches is checked against its own chain.
+            let ours = if parsed.is_multipath() {
+                bip86_wallet_chaincode(&self.group, body, self.network) == Some(chaincode)
+            } else {
+                descriptor_address_at_index(external_descriptor, self.network, 0)?.script_pubkey()
+                    == self.bip86_script(&chaincode, &[0, 0])?
+            };
+            if !ours {
                 return Err(BitcoinError::Descriptor(
                     "the descriptor is not this group's wallet".into(),
                 ));
@@ -1060,6 +1087,55 @@ mod tests {
     }
 
     #[test]
+    fn a_multipath_version_is_the_groups_wallet() {
+        let (_, group) = new_group();
+        let (_, other) = new_group();
+        let chaincode = [7u8; 32];
+        let multipath = |group: &[u8; 32]| {
+            DescriptorExport::from_frost_wallet(group, &chaincode, None, NET)
+                .unwrap()
+                .external_descriptor()
+                .split('#')
+                .next()
+                .unwrap()
+                .replace("/0/*", "/<0;1>/*")
+        };
+        let ours = multipath(&group);
+        assert!(ours.contains("/<0;1>/*"), "{ours}");
+        let mut wallet = FrostWallet::new(group, chaincode, &ours, NET).unwrap();
+        assert_eq!(wallet.change_chain, Some(chaincode));
+        wallet.add_older(&ours).unwrap();
+        let single = DescriptorExport::from_frost_wallet(&group, &chaincode, None, NET).unwrap();
+        FrostWallet::new(group, chaincode, single.external_descriptor(), NET).unwrap();
+
+        assert!(FrostWallet::new(group, chaincode, &multipath(&other), NET).is_err());
+        assert!(wallet.add_older(&multipath(&other)).is_err());
+        assert!(FrostWallet::new(group, chaincode, &ours.replace("<0;1>", "<1;0>"), NET).is_err());
+    }
+
+    /// A multipath key names exactly the receive and change chains, so one
+    /// with more branches is refused before it is expanded into a descriptor
+    /// per branch, which grows with the square of the branch count.
+    #[test]
+    fn a_multipath_key_with_more_than_two_branches_is_refused_unexpanded() {
+        let (_, group) = new_group();
+        let chaincode = [7u8; 32];
+        let single = DescriptorExport::from_frost_wallet(&group, &chaincode, None, NET).unwrap();
+        let body = single.external_descriptor().split('#').next().unwrap();
+        let branches = (0..20_000).map(|i| i.to_string()).collect::<Vec<_>>();
+        let wide = body.replace("/0/*", &format!("/<{}>/*", branches.join(";")));
+        let started = std::time::Instant::now();
+        assert_eq!(bip86_wallet_chaincode(&group, &wide, NET), None);
+        assert!(FrostWallet::new(group, chaincode, &wide, NET).is_err());
+        assert!(crate::descriptor::change_script_at_index(&wide, NET, 0).is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn the_wallet_derives_its_outputs_under_its_own_chaincode() {
         let (shares, group) = new_group();
         let chaincode = [7u8; 32];
@@ -1539,7 +1615,9 @@ mod tests {
         let (_, other) = new_group();
         let legacy = legacy_chaincode(&group);
         let chains = |versions: &[WalletDescriptor]| {
-            group_wallet_chaincodes(&group, versions).unwrap().to_vec()
+            group_wallet_chaincodes(&group, versions, None)
+                .unwrap()
+                .to_vec()
         };
         let other_bip86 = bip86_descriptor(&group, &OTHER_CHAINCODE);
         assert_eq!(chains(&[]), vec![legacy]);
@@ -1571,11 +1649,13 @@ mod tests {
         // A version on a network that does not parse is skipped, and when it
         // leaves no BIP-86 version the chains are unavailable, not the legacy one.
         let unknown = stored(&group, other_bip86.clone(), "nowhere", 1);
-        let e = group_wallet_chaincodes(&group, std::slice::from_ref(&unknown))
+        let e = group_wallet_chaincodes(&group, std::slice::from_ref(&unknown), None)
             .unwrap_err()
             .to_string();
         assert!(e.contains("unavailable"), "{e}");
-        assert!(group_wallet_chaincodes(&group, &[unknown.clone(), recovery.clone()]).is_err());
+        assert!(
+            group_wallet_chaincodes(&group, &[unknown.clone(), recovery.clone()], None).is_err()
+        );
         assert_eq!(
             chains(&[
                 unknown,
@@ -1583,6 +1663,155 @@ mod tests {
             ]),
             vec![legacy]
         );
+    }
+
+    /// A group whose shares carry their own chaincode knows that chain and
+    /// each stored BIP-86 version's, and the legacy one only through a stored
+    /// version on it.
+    #[test]
+    fn a_group_with_its_own_chaincode_never_falls_back_to_the_legacy_chain() {
+        let (_, group) = new_group();
+        let legacy = legacy_chaincode(&group);
+        let own = [5u8; 32];
+        let chains = |versions: &[WalletDescriptor]| {
+            group_wallet_chaincodes(&group, versions, Some(&own))
+                .unwrap()
+                .to_vec()
+        };
+        assert_eq!(chains(&[]), vec![own]);
+        let recovery = stored(&group, recovery_descriptor(&group, 21), "regtest", 1);
+        assert_eq!(chains(std::slice::from_ref(&recovery)), vec![own]);
+        let on_own = stored(&group, bip86_descriptor(&group, &own), "regtest", 2);
+        assert_eq!(chains(&[recovery.clone(), on_own.clone()]), vec![own]);
+        let other = stored(
+            &group,
+            bip86_descriptor(&group, &OTHER_CHAINCODE),
+            "regtest",
+            3,
+        );
+        assert_eq!(chains(&[on_own, other]), vec![own, OTHER_CHAINCODE]);
+        let on_legacy = stored(&group, bip86_descriptor(&group, &legacy), "regtest", 1);
+        assert_eq!(chains(&[on_legacy]), vec![legacy, own]);
+        let unknown = stored(&group, bip86_descriptor(&group, &own), "nowhere", 1);
+        assert!(group_wallet_chaincodes(&group, &[unknown, recovery], Some(&own)).is_err());
+    }
+
+    /// keep-core's BIP-86 wallet tests, which cannot parse descriptors, agree
+    /// with [`bip86_wallet_chaincode`] on the descriptors a group stores,
+    /// key origin, chain and network included.
+    #[test]
+    fn keep_core_recognizes_exactly_the_legacy_bip86_wallets() {
+        use keep_core::frost_bip32::is_legacy_bip86_wallet;
+        let (_, group) = new_group();
+        let (_, other) = new_group();
+        let legacy = legacy_chaincode(&group);
+        let fingerprint = DescriptorExport::pubkey_fingerprint(&group);
+        let xpub = DescriptorExport::frost_group_xpub(&group, &legacy, NET).unwrap();
+        let mut cases = vec![
+            bip86_descriptor(&group, &OTHER_CHAINCODE),
+            recovery_descriptor(&group, 21),
+            format!("tr({xpub}/0/*,pk({xpub}/1/*))"),
+            format!("tr({xpub}/0/0)"),
+            format!("tr({xpub}/0/*)"),
+            format!("tr([{fingerprint}]{xpub}/0/*)"),
+            format!("tr([deadbeef/86'/1'/0']{xpub}/0/*)"),
+            format!("tr([deadbeef/86'/0'/0']{xpub}/0/*)"),
+            format!("tr([deadbeef]{xpub}/0/*)"),
+            format!("tr([{fingerprint}/86'/2'/0']{xpub}/0/*)"),
+            format!("tr([{fingerprint}/86'/1'/1']{xpub}/0/*)"),
+            format!("tr([{fingerprint}/84'/1'/0']{xpub}/0/*)"),
+            format!("tr([{fingerprint}/86h/1h/0h]{xpub}/0/*)"),
+            format!("tr([{fingerprint}/86'/1']{xpub}/0/*)"),
+            format!("tr({xpub}/<0;1>/*)"),
+            format!("tr([{fingerprint}/86'/1'/0']{xpub}/<0;1>/*)"),
+            format!("tr([deadbeef/86'/1'/0']{xpub}/<0;1>/*)"),
+            format!("tr({xpub}/<1;0>/*)"),
+            format!("tr({xpub}/<0;2>/*)"),
+            format!("tr({xpub}/<0;1;2>/*)"),
+            format!("tr({xpub}/<0;1>/0)"),
+            format!("tr({xpub}/00/*)"),
+            format!("tr([{fingerprint}]{xpub}/<00;01>/*)"),
+            format!("tr({xpub}/<01;00>/*)"),
+            format!("tr({xpub}/0h/*)"),
+            format!("tr({xpub}/0/*h)"),
+            format!("tr({xpub}/5/0/*)"),
+            format!("tr([{fingerprint}/]{xpub}/0/*)"),
+            format!(" tr({xpub}/0/*)"),
+            format!("tr({xpub}/0/*) "),
+        ];
+        for equivalent in [
+            format!("tr({xpub}/00/*)"),
+            format!("tr([{fingerprint}]{xpub}/<00;01>/*)"),
+        ] {
+            assert!(
+                is_legacy_bip86_wallet(&group, &equivalent, "regtest"),
+                "{equivalent}"
+            );
+        }
+        let multipath = format!("tr([{fingerprint}/86'/1'/0']{xpub}/<0;1>/*)");
+        assert!(is_legacy_bip86_wallet(&group, &multipath, "regtest"));
+        assert_eq!(
+            bip86_wallet_chaincode(&group, &multipath, NET),
+            Some(legacy)
+        );
+        for network in [NET, Network::Bitcoin] {
+            let desc = DescriptorExport::from_frost_wallet(&group, &legacy, None, network).unwrap();
+            cases.push(desc.external_descriptor().to_string());
+            cases.push(desc.internal_descriptor().unwrap());
+            let name = network.to_string();
+            assert!(is_legacy_bip86_wallet(
+                &group,
+                desc.external_descriptor(),
+                &name
+            ));
+            assert!(!is_legacy_bip86_wallet(
+                &other,
+                desc.external_descriptor(),
+                &name
+            ));
+        }
+        let regtest = DescriptorExport::from_frost_wallet(&group, &legacy, None, NET).unwrap();
+        assert!(!is_legacy_bip86_wallet(
+            &group,
+            regtest.external_descriptor(),
+            "bitcoin"
+        ));
+        assert!(is_legacy_bip86_wallet(
+            &group,
+            regtest.external_descriptor(),
+            "Signet"
+        ));
+        assert!(!is_legacy_bip86_wallet(
+            &group,
+            regtest.external_descriptor(),
+            "nowhere"
+        ));
+        let other_xpub = DescriptorExport::frost_group_xpub(&group, &OTHER_CHAINCODE, NET).unwrap();
+        cases.extend([
+            format!("tr({other_xpub}/<0;1>/*)"),
+            format!("tr([{fingerprint}/86'/1'/0']{other_xpub}/0/*)"),
+            format!("tr([deadbeef/86'/1'/0']{other_xpub}/0/*)"),
+            format!("tr({other_xpub}/1/*)"),
+        ]);
+        for network in [NET, Network::Bitcoin] {
+            for desc in &cases {
+                let chaincode = bip86_wallet_chaincode(&group, desc, network);
+                assert_eq!(
+                    is_legacy_bip86_wallet(&group, desc, &network.to_string()),
+                    chaincode == Some(legacy),
+                    "{network} {desc}"
+                );
+                assert_eq!(
+                    keep_core::frost_bip32::bip86_wallet_chaincode(
+                        &group,
+                        desc,
+                        &network.to_string()
+                    ),
+                    chaincode,
+                    "{network} {desc}"
+                );
+            }
+        }
     }
 
     #[test]

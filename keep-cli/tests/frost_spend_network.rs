@@ -13,7 +13,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
-use common::{frost_wallet_psbt, npub_in, read_psbt, signed_key_path_inputs, write_psbt};
+use common::{
+    frost_wallet_psbt, group_chaincode, npub_in, read_psbt, signed_key_path_inputs, write_psbt,
+};
 use tempfile::TempDir;
 
 const PASSWORD: &str = "testpass123";
@@ -111,13 +113,17 @@ struct Group {
     cosigner: PathBuf,
     npub: String,
     group: [u8; 32],
+    chaincode: [u8; 32],
 }
 
 impl Group {
-    fn new(dir: &Path) -> Self {
+    /// A 2-of-3 group on its own random wallet chaincode, or on the legacy one
+    /// when `legacy` is set.
+    fn new(dir: &Path, legacy: bool) -> Self {
         let (requester, cosigner) = (dir.join("requester"), dir.join("cosigner"));
         run(keep(&requester).arg("init"));
-        let generated = run(keep(&requester).args([
+        let mut generate = keep(&requester);
+        generate.args([
             "frost",
             "generate",
             "--threshold",
@@ -126,9 +132,18 @@ impl Group {
             "3",
             "--name",
             "g",
-        ]));
+        ]);
+        if legacy {
+            generate.arg("--legacy-chaincode");
+        }
+        let generated = run(&mut generate);
         let npub = npub_in(&generated);
         let group = keep_core::keys::npub_to_bytes(&npub).unwrap();
+        let chaincode = group_chaincode(&requester, PASSWORD, &group);
+        assert_eq!(
+            chaincode == keep_core::frost_bip32::legacy_chaincode(&group),
+            legacy
+        );
         run(keep(&requester).args([
             "wallet",
             "descriptor",
@@ -156,6 +171,7 @@ impl Group {
             cosigner,
             npub,
             group,
+            chaincode,
         }
     }
 }
@@ -203,10 +219,11 @@ async fn wallet_sign_spends_with_a_co_signer_that_opts_in() {
         cosigner,
         npub,
         group,
-    } = Group::new(dir.path());
+        chaincode,
+    } = Group::new(dir.path(), false);
 
     let psbt_file = dir.path().join("spend.psbt");
-    let spend = frost_wallet_psbt(&group, 1, &[[0, 2], [1, 4]]);
+    let spend = frost_wallet_psbt(&group, &chaincode, 1, &[[0, 2], [1, 4]]);
     let (destinations, consumed, fee) = exact_policy(&spend);
     write_psbt(&psbt_file, &spend);
     let sign = |output: &Path| {
@@ -280,7 +297,8 @@ fn two_chain_psbt(group: &[u8; 32], chaincode: &[u8; 32]) -> bitcoin::Psbt {
     use keep_core::frost::taproot::{internal_key, TaprootTweak};
     use std::str::FromStr;
 
-    let mut psbt = frost_wallet_psbt(group, 1, &[[0, 2], [0, 2]]);
+    let legacy = keep_core::frost_bip32::legacy_chaincode(group);
+    let mut psbt = frost_wallet_psbt(group, &legacy, 1, &[[0, 2], [0, 2]]);
     let key = internal_key(group, chaincode, &[0, 2]).unwrap();
     let xonly = bitcoin::XOnlyPublicKey::from_slice(&key).unwrap();
     let fp =
@@ -296,10 +314,11 @@ fn two_chain_psbt(group: &[u8; 32], chaincode: &[u8; 32]) -> bitcoin::Psbt {
     psbt
 }
 
-/// A group whose latest stored version is on another chaincode signs a PSBT
-/// spending both that chain and the legacy one over the network. A co-signer
-/// without the other chain stored refuses it and says why, and once it stores
-/// the version it co-signs both inputs.
+/// A group moving off the legacy chain, its shares on their own chaincode and
+/// its stored versions on the legacy chain then on its own, signs a PSBT
+/// spending both chains over the network. A co-signer without the legacy
+/// version stored refuses it and says why, and once it stores the versions it
+/// co-signs both inputs.
 #[tokio::test(flavor = "multi_thread")]
 async fn wallet_sign_spends_every_stored_chain_over_the_network() {
     keep_frost_net::install_default_crypto_provider();
@@ -311,29 +330,31 @@ async fn wallet_sign_spends_every_stored_chain_over_the_network() {
         cosigner,
         npub,
         group,
-    } = Group::new(dir.path());
+        chaincode,
+    } = Group::new(dir.path(), false);
 
-    let chaincode = [7u8; 32];
     let (v1, v2) = {
         let mut keep = keep_core::Keep::open(&requester).unwrap();
         keep.unlock(PASSWORD).unwrap();
-        let v1 = keep.get_wallet_descriptor(&group).unwrap().unwrap();
+        let own = keep.get_wallet_descriptor(&group).unwrap().unwrap();
+        keep.delete_wallet_descriptor(&group).unwrap();
         keep.lock();
         let export = keep_bitcoin::DescriptorExport::from_frost_wallet(
             &group,
-            &chaincode,
+            &keep_core::frost_bip32::legacy_chaincode(&group),
             None,
             keep_bitcoin::Network::Regtest,
         )
         .unwrap();
-        let mut v2 = v1.clone();
-        v2.external_descriptor = export.descriptor.clone();
-        v2.internal_descriptor = export.internal_descriptor().unwrap();
+        let mut v1 = own.clone();
+        v1.external_descriptor = export.descriptor.clone();
+        v1.internal_descriptor = export.internal_descriptor().unwrap();
+        let mut v2 = own;
         v2.version = v1.version + 1;
         (v1, v2)
     };
+    store_version(&requester, &v1);
     store_version(&requester, &v2);
-    store_version(&cosigner, &v1);
 
     let psbt_file = dir.path().join("two-chains.psbt");
     let spend = two_chain_psbt(&group, &chaincode);
@@ -377,6 +398,7 @@ async fn wallet_sign_spends_every_stored_chain_over_the_network() {
         assert!(!refused.exists());
     }
 
+    store_version(&cosigner, &v1);
     store_version(&cosigner, &v2);
     let _co_signer = CoSigner::start(&cosigner, &npub, &relay_url, policy);
     let signed = dir.path().join("signed.psbt");
@@ -404,7 +426,8 @@ async fn signer_answers_the_external_signer_protocol() {
         cosigner,
         npub,
         group,
-    } = Group::new(dir.path());
+        chaincode,
+    } = Group::new(dir.path(), false);
     let signer = |extra: &[&str]| {
         let mut cmd = keep(&requester);
         cmd.args([
@@ -473,7 +496,7 @@ async fn signer_answers_the_external_signer_protocol() {
         );
     }
 
-    let spend = frost_wallet_psbt(&group, 1, &[[0, 2], [1, 4]]);
+    let spend = frost_wallet_psbt(&group, &chaincode, 1, &[[0, 2], [1, 4]]);
     let (destinations, consumed, fee) = exact_policy(&spend);
     let send_signtx = |mut cmd: Command| {
         let mut child = cmd
