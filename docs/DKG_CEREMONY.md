@@ -238,11 +238,12 @@ string as the confirmed value:
 
 ```text
 transcript = SHA256(
-  "keep-frost-dkg-transcript-v1"
+  "keep-frost-dkg-transcript-v2"
   ‖ frost_group_id                                   (32)   // name,thr,parts,roster
   ‖ threshold_be (2) ‖ participants_be (2)
   ‖ for j in 1..=n:  index_be(2) ‖ pk_j (32)                // roster, ordered
   ‖ for j in 1..=n:  SHA256(round1_pkg_bytes_j)             // commitment per round-1 pkg
+  ‖ 0x01 ‖ for j in 1..=n:  chaincode_commitment_j   (32)   // or 0x00, legacy chaincode
   ‖ group_pubkey                                     (32)
 )
 ```
@@ -250,6 +251,23 @@ transcript = SHA256(
 Round-2 bytes are excluded (secret, per-recipient). Including the round-1 package
 commitments is what defeats same-key equivocation. Binding `frost_group_id`
 folds in the whole authenticated roster.
+
+**Wallet chaincode.** Participant `j` draws 32 random bytes `r_j`, broadcasts
+`chaincode_commitment_j = SHA256("keep-frost-dkg-chaincode-commit-v1" ‖ j_be(2) ‖ r_j)`
+with its round-1 package, and sends `r_j` inside each encrypted round-2 package.
+A round-2 package whose `r_j` does not open the commitment is refused, which also
+refuses one replayed from an earlier run. The group's BIP-32 chaincode is
+
+```text
+SHA256("keep-frost-dkg-chaincode-v1" ‖ group_pubkey ‖ n_be(2) ‖ for j in 1..=n: j_be(2) ‖ r_j)
+```
+
+so nobody chooses it and nobody outside the group can derive it. Agreeing on the
+commitments in the transcript is agreeing on the chaincode, and the transcript,
+which is public, reveals nothing about it. A run with `--legacy-chaincode` sends
+no commitment. Participants that disagree on that choice, or on the wire version,
+end the run with the reason. A package signed before the run started never ends
+it, since anyone can republish one.
 
 **Optional private channel (`session_secret`'s only surviving job, if kept).**
 The CLI uses the plaintext group name as the `d` tag (enumerable). Mobile may

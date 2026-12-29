@@ -153,11 +153,13 @@ pub fn accept_group_key_confirmation(
 ///
 /// ```text
 /// transcript = SHA256(
-///   "keep-frost-dkg-transcript-v1"
+///   "keep-frost-dkg-transcript-v2"
 ///   ‖ group_id                                   (32)
 ///   ‖ threshold_be (2) ‖ participants_be (2)
 ///   ‖ for j in 1..=n:  index_be(2) ‖ pk_j (32)          // roster, ordered
 ///   ‖ for j in 1..=n:  SHA256(round1_pkg_bytes_j)       // commitment per round-1 pkg
+///   ‖ 0x01 ‖ for j in 1..=n:  chaincode_commitment_j (32)
+///     or 0x00 for a group on the legacy wallet chaincode
 ///   ‖ group_pubkey                               (32)
 /// )
 /// ```
@@ -165,19 +167,24 @@ pub fn accept_group_key_confirmation(
 /// `round1_pkgs_by_index` carries the raw FROST round-1 package bytes (the
 /// `package.serialize()` output, before any hex/JSON framing) for every
 /// participant, ours included. Fails closed if any index in `1..=participants`
-/// is absent from either the roster or the round-1 map, so a transcript can
-/// never be computed over a partial set.
+/// is absent from the roster, the round-1 map or the chaincode commitments, so a
+/// transcript can never be computed over a partial set.
+///
+/// `chaincode_commitments` are the round-1 commitments the revealed chaincode
+/// parts were checked against. Agreeing on them is agreeing on the wallet
+/// chaincode, without publishing anything derived from it.
 pub fn dkg_transcript(
     group_id: &[u8; 32],
     threshold: u8,
     participants: u8,
     roster_by_index: &BTreeMap<u16, PublicKey>,
     round1_pkgs_by_index: &BTreeMap<u16, Vec<u8>>,
+    chaincode_commitments: Option<&BTreeMap<u16, [u8; 32]>>,
     group_pubkey: &[u8; 32],
 ) -> Result<[u8; 32]> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(b"keep-frost-dkg-transcript-v1");
+    hasher.update(b"keep-frost-dkg-transcript-v2");
     hasher.update(group_id);
     hasher.update((threshold as u16).to_be_bytes());
     hasher.update((participants as u16).to_be_bytes());
@@ -197,6 +204,16 @@ pub fn dkg_transcript(
             )))
         })?;
         hasher.update(Sha256::digest(pkg));
+    }
+    hasher.update([chaincode_commitments.is_some() as u8]);
+    if let Some(commitments) = chaincode_commitments {
+        for idx in 1..=participants as u16 {
+            hasher.update(commitments.get(&idx).ok_or_else(|| {
+                KeepError::FrostErr(FrostError::dkg(format!(
+                    "transcript: missing chaincode commitment for participant index {idx}"
+                )))
+            })?);
+        }
     }
     hasher.update(group_pubkey);
     Ok(hasher.finalize().into())
@@ -990,6 +1007,16 @@ fn is_software_v1(ev: &Event) -> bool {
     })
 }
 
+/// The timeout of a round still missing packages, with why one was refused.
+/// `refused` holds the reason by sender, for senders with none accepted.
+fn timeout_waiting_for(what: &str, refused: &BTreeMap<u16, String>) -> KeepError {
+    let reason = refused
+        .values()
+        .next()
+        .map_or_else(String::new, |r| format!(" (refused one: {r})"));
+    KeepError::NetworkErr(NetworkError::timeout(format!("waiting for {what}{reason}")))
+}
+
 /// Read a `u16` value from the first tag named `key`.
 fn u16_tag(ev: &Event, key: &str) -> Option<u16> {
     ev.tags.iter().find_map(|t| {
@@ -1033,6 +1060,7 @@ pub async fn run_software_dkg(
 ) -> Result<DkgOutcome> {
     let cancelled = || KeepError::Runtime("DKG cancelled by caller".to_string());
     let our_pubkey = keys.public_key();
+    let started_at = Timestamp::now();
     let expected_peers = (roster.participants as u32).saturating_sub(1);
     let total = expected_peers as u16;
 
@@ -1091,6 +1119,7 @@ pub async fn run_software_dkg(
     // A round ends only once a relay has accepted our own event too, or a
     // peer still waiting on it would stall after we move on.
     let mut round1_sent = false;
+    let mut refused: BTreeMap<u16, String> = BTreeMap::new();
     // Subscribe before our first send so no copy sent to us after it is
     // missed, and finish with FinalSends (see there).
     transport
@@ -1122,9 +1151,7 @@ pub async fn run_software_dkg(
             continue;
         }
         if start.elapsed() > timeout {
-            return Err(KeepError::NetworkErr(NetworkError::timeout(
-                "waiting for peer round1 packages",
-            )));
+            return Err(timeout_waiting_for("peer round1 packages", &refused));
         }
         let events = transport
             .fetch_events(round1_filter.clone(), Duration::from_secs(5))
@@ -1157,6 +1184,30 @@ pub async fn run_software_dkg(
             if participant_pubkeys.contains_key(&wire.sender_index) {
                 continue;
             }
+            // The participant itself runs a DKG that cannot match ours, so
+            // waiting out the round cannot help. Keep sending ours a little
+            // longer, as after a completed round, so that they see it too.
+            // Anyone can republish a package recorded in an earlier run, so one
+            // from before this run never ends it. A peer whose clock is behind
+            // gets there with a later copy.
+            if let Err(e) = session.check_round1_settings(&wire) {
+                if ev.created_at < started_at {
+                    refused.insert(wire.sender_index, e.to_string());
+                    continue;
+                }
+                let mut final_sends = FinalSends::default();
+                loop {
+                    let resend = build_signed(DKG_KIND_ROUND1, &round1_content, &[])?;
+                    let accepted = transport.send_event(&resend).await.is_ok();
+                    if cancel.load(Ordering::Relaxed)
+                        || start.elapsed() > timeout
+                        || final_sends.done(accepted).await
+                    {
+                        break;
+                    }
+                }
+                return Err(KeepError::FrostErr(FrostError::dkg(e.to_string())));
+            }
             let peer_pkg = match hex::decode(&wire.package_hex) {
                 Ok(bytes) => bytes,
                 Err(_) => continue,
@@ -1164,6 +1215,7 @@ pub async fn run_software_dkg(
             match session.round1_peer(&wire) {
                 Ok(_) => {
                     participant_pubkeys.insert(wire.sender_index, ev.pubkey);
+                    refused.remove(&wire.sender_index);
                     round1_pkgs.insert(wire.sender_index, peer_pkg);
                     round1_done += 1;
                     progress.phase(DkgPhase::Round1 {
@@ -1171,11 +1223,14 @@ pub async fn run_software_dkg(
                         total,
                     });
                 }
-                Err(e) => tracing::warn!(
-                    index = wire.sender_index,
-                    error = %e,
-                    "Rejected round 1 package"
-                ),
+                Err(e) => {
+                    tracing::warn!(
+                        index = wire.sender_index,
+                        error = %e,
+                        "Rejected round 1 package"
+                    );
+                    refused.insert(wire.sender_index, e.to_string());
+                }
             }
         }
         if round1_done < expected_peers || !round1_sent {
@@ -1215,8 +1270,10 @@ pub async fn run_software_dkg(
         .kind(Kind::Custom(DKG_KIND_ROUND2))
         .custom_tag(SingleLetterTag::lowercase(Alphabet::D), group.to_string());
     let mut round2_done = 0u32;
+    let mut round2_received: HashSet<u16> = HashSet::new();
     let mut seen_round2: HashSet<EventId> = HashSet::new();
     let mut round2_sent: HashSet<u16> = HashSet::new();
+    let mut refused: BTreeMap<u16, String> = BTreeMap::new();
     // Subscribe first and finish with FinalSends, as in round 1.
     transport
         .fetch_events(round2_filter.clone(), Duration::ZERO)
@@ -1253,9 +1310,7 @@ pub async fn run_software_dkg(
             continue;
         }
         if start.elapsed() > timeout {
-            return Err(KeepError::NetworkErr(NetworkError::timeout(
-                "waiting for peer round2 shares",
-            )));
+            return Err(timeout_waiting_for("peer round2 shares", &refused));
         }
         let events = transport
             .fetch_events(round2_filter.clone(), Duration::from_secs(5))
@@ -1305,16 +1360,24 @@ pub async fn run_software_dkg(
             match session.receive_share(&wire) {
                 Ok(_) => {
                     round2_done += 1;
+                    round2_received.insert(wire.sender_index);
+                    refused.remove(&wire.sender_index);
                     progress.phase(DkgPhase::Round2 {
                         received: round2_done as u16,
                         total,
                     });
                 }
-                Err(e) => tracing::warn!(
-                    index = wire.sender_index,
-                    error = %e,
-                    "Rejected round 2 share"
-                ),
+                Err(e) => {
+                    tracing::warn!(
+                        index = wire.sender_index,
+                        error = %e,
+                        "Rejected round 2 share"
+                    );
+                    // A resent copy of an accepted share is not worth naming.
+                    if !round2_received.contains(&wire.sender_index) {
+                        refused.insert(wire.sender_index, e.to_string());
+                    }
+                }
             }
         }
         if round2_done < expected_peers || round2_sent.len() < round2_outbound.len() {
@@ -1343,6 +1406,7 @@ pub async fn run_software_dkg(
         roster.participants,
         &roster.by_index,
         &round1_pkgs,
+        result.chaincode_commitments.as_ref(),
         &result.group_pubkey,
     )?;
     let our_transcript_hex = hex::encode(our_transcript);
@@ -2088,11 +2152,13 @@ mod tests {
         assert!(seen.is_empty());
     }
 
-    /// `(group_id, roster_by_index, round1_pkgs_by_index, group_pubkey)`.
+    /// `(group_id, roster_by_index, round1_pkgs_by_index, chaincode_commitments,
+    /// group_pubkey)`.
     type TranscriptFixture = (
         [u8; 32],
         BTreeMap<u16, PublicKey>,
         BTreeMap<u16, Vec<u8>>,
+        BTreeMap<u16, [u8; 32]>,
         [u8; 32],
     );
 
@@ -2105,20 +2171,30 @@ mod tests {
         let mut pkgs = BTreeMap::new();
         pkgs.insert(1u16, vec![0xaa; 40]);
         pkgs.insert(2u16, vec![0xbb; 40]);
-        ([7u8; 32], roster, pkgs, [9u8; 32])
+        let commitments = [(1u16, [0xc1; 32]), (2u16, [0xc2; 32])].into();
+        ([7u8; 32], roster, pkgs, commitments, [9u8; 32])
     }
 
     /// §5: the transcript pins its exact bytes against an independent inline
     /// reference. If the field order or framing drifts, this fails.
     #[test]
     fn dkg_transcript_matches_reference() {
-        let (group_id, roster, pkgs, group_pubkey) = transcript_fixture();
-        let got = dkg_transcript(&group_id, 2, 2, &roster, &pkgs, &group_pubkey).unwrap();
+        let (group_id, roster, pkgs, commits, group_pubkey) = transcript_fixture();
+        let got = dkg_transcript(
+            &group_id,
+            2,
+            2,
+            &roster,
+            &pkgs,
+            Some(&commits),
+            &group_pubkey,
+        )
+        .unwrap();
 
         let expected = {
             use sha2::{Digest, Sha256};
             let mut h = Sha256::new();
-            h.update(b"keep-frost-dkg-transcript-v1");
+            h.update(b"keep-frost-dkg-transcript-v2");
             h.update(group_id);
             h.update(2u16.to_be_bytes());
             h.update(2u16.to_be_bytes());
@@ -2129,6 +2205,9 @@ mod tests {
             for idx in 1..=2u16 {
                 h.update(Sha256::digest(pkgs.get(&idx).unwrap()));
             }
+            h.update([1u8]);
+            h.update([0xc1; 32]);
+            h.update([0xc2; 32]);
             h.update(group_pubkey);
             <[u8; 32]>::from(h.finalize())
         };
@@ -2139,13 +2218,52 @@ mod tests {
     /// This is the same-key equivocation the bare group-key compare missed.
     #[test]
     fn dkg_transcript_detects_same_key_round1_divergence() {
-        let (group_id, roster, pkgs, group_pubkey) = transcript_fixture();
-        let base = dkg_transcript(&group_id, 2, 2, &roster, &pkgs, &group_pubkey).unwrap();
+        let (group_id, roster, pkgs, commits, group_pubkey) = transcript_fixture();
+        let base = dkg_transcript(
+            &group_id,
+            2,
+            2,
+            &roster,
+            &pkgs,
+            Some(&commits),
+            &group_pubkey,
+        )
+        .unwrap();
 
         let mut other = pkgs.clone();
         other.insert(2u16, vec![0xcc; 40]);
-        let divergent = dkg_transcript(&group_id, 2, 2, &roster, &other, &group_pubkey).unwrap();
+        let divergent = dkg_transcript(
+            &group_id,
+            2,
+            2,
+            &roster,
+            &other,
+            Some(&commits),
+            &group_pubkey,
+        )
+        .unwrap();
         assert_ne!(base, divergent);
+    }
+
+    /// A relay that shows two participants different chaincode commitments must
+    /// split their transcripts, and so must a legacy choice. A partial set
+    /// fails closed.
+    #[test]
+    fn dkg_transcript_binds_every_chaincode_commitment() {
+        let (group_id, roster, pkgs, commits, group_pubkey) = transcript_fixture();
+        let of = |commits: Option<&BTreeMap<u16, [u8; 32]>>| {
+            dkg_transcript(&group_id, 2, 2, &roster, &pkgs, commits, &group_pubkey)
+        };
+        let base = of(Some(&commits)).unwrap();
+        assert_ne!(base, of(None).unwrap());
+        for idx in [1u16, 2] {
+            let mut other = commits.clone();
+            other.insert(idx, [0xdd; 32]);
+            assert_ne!(base, of(Some(&other)).unwrap());
+            let mut short = commits.clone();
+            short.remove(&idx);
+            assert!(of(Some(&short)).is_err());
+        }
     }
 
     /// Build a 2-of-2 roster and a matching certificate whose two confirmations
@@ -2317,10 +2435,19 @@ mod tests {
     /// hashing over a partial set.
     #[test]
     fn dkg_transcript_fails_on_missing_round1_package() {
-        let (group_id, roster, pkgs, group_pubkey) = transcript_fixture();
+        let (group_id, roster, pkgs, commits, group_pubkey) = transcript_fixture();
         let mut short = pkgs.clone();
         short.remove(&2);
-        assert!(dkg_transcript(&group_id, 2, 2, &roster, &short, &group_pubkey).is_err());
+        assert!(dkg_transcript(
+            &group_id,
+            2,
+            2,
+            &roster,
+            &short,
+            Some(&commits),
+            &group_pubkey
+        )
+        .is_err());
     }
 
     // ---- Phase 5: in-memory pipeline over a fake DkgTransport (keep-xaj) ----
@@ -2884,11 +3011,189 @@ mod tests {
 
         assert_eq!(o1.result.group_pubkey, o2.result.group_pubkey);
         assert_eq!(o1.certificate.transcript, o2.certificate.transcript);
+        assert!(o1.result.wallet_chaincode.is_some());
+        assert_eq!(o1.result.wallet_chaincode, o2.result.wallet_chaincode);
         // Each side collected both signatures over the identical transcript, so
         // either certificate is transferable to a peer that never confirmed.
         o1.certificate.verify(&roster).unwrap();
         o2.certificate.verify(&roster).unwrap();
         assert_eq!(o1.certificate.confirmations.len(), 2);
+    }
+
+    /// Nothing broadcast in the clear holds a chaincode part or the chaincode,
+    /// so knowing the group's public key and every event is not enough to
+    /// derive the wallet.
+    #[tokio::test(start_paused = true)]
+    async fn no_event_shows_the_wallet_chaincode_or_its_parts() {
+        let keys = mesh_keys(2);
+        let roster = mesh_roster(&keys, 2, [0x5f; 32]);
+        let bus = MeshBus::default();
+        let to = Duration::from_secs(300);
+        let (r1, r2) = tokio::join!(
+            run_party(&bus, &keys[0], &roster, "g", 1, to),
+            run_party(&bus, &keys[1], &roster, "g", 2, to),
+        );
+        let chaincode = hex::encode(r1.unwrap().result.wallet_chaincode.unwrap().as_slice());
+        r2.unwrap();
+
+        let events = bus.events.lock().unwrap();
+        let mut secrets = vec![chaincode];
+        for ev in events
+            .iter()
+            .filter(|ev| ev.kind == Kind::Custom(DKG_KIND_ROUND2))
+        {
+            let to = u16_tag(ev, "recipient_index").unwrap() as usize - 1;
+            let plain = nip44::decrypt(keys[to].secret_key(), &ev.pubkey, &ev.content).unwrap();
+            let wire: SoftwareRound2Wire = serde_json::from_str(&plain).unwrap();
+            secrets.push(wire.chaincode_part_hex.clone().unwrap());
+        }
+        for ev in events.iter() {
+            let json = ev.as_json();
+            assert!(secrets.iter().all(|s| !json.contains(s)), "{json}");
+        }
+    }
+
+    async fn run_party_with(
+        bus: &MeshBus,
+        keys: &Keys,
+        roster: &DkgRoster,
+        our_index: u16,
+        wallet_chaincode: keep_core::frost::WalletChaincode,
+    ) -> Result<DkgOutcome> {
+        let mut session = SoftwareDkgSession::init(2, roster.participants as u16, our_index)
+            .unwrap()
+            .with_wallet_chaincode(wallet_chaincode);
+        run_software_dkg(
+            &mut session,
+            &MeshTransport { bus: bus.clone() },
+            keys,
+            roster,
+            "g",
+            our_index,
+            Duration::from_secs(20),
+            &AtomicBool::new(false),
+            &NoopProgress,
+        )
+        .await
+    }
+
+    /// One participant asking for the legacy chaincode ends the run for both,
+    /// each with the reason, well before the round would time out.
+    #[tokio::test(start_paused = true)]
+    async fn disagreeing_on_the_wallet_chaincode_aborts_both_sides_at_once() {
+        use keep_core::frost::WalletChaincode::{Legacy, Random};
+        let keys = mesh_keys(2);
+        let roster = mesh_roster(&keys, 2, [0x60; 32]);
+        let bus = MeshBus::default();
+        let started = tokio::time::Instant::now();
+        let (r1, r2) = tokio::join!(
+            run_party_with(&bus, &keys[0], &roster, 1, Random),
+            run_party_with(&bus, &keys[1], &roster, 2, Legacy),
+        );
+        for r in [r1, r2] {
+            let e = r.err().expect("must abort").to_string();
+            assert!(e.contains("legacy wallet chaincode"), "{e}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(30));
+
+        let bus = MeshBus::default();
+        let (r1, r2) = tokio::join!(
+            run_party_with(&bus, &keys[0], &roster, 1, Legacy),
+            run_party_with(&bus, &keys[1], &roster, 2, Legacy),
+        );
+        for r in [r1, r2] {
+            assert!(r.unwrap().result.wallet_chaincode.is_none());
+        }
+    }
+
+    /// A rostered peer on an older version ends the run with a message naming
+    /// it. The same package from outside the roster, or replayed from an
+    /// earlier run, changes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_rostered_peers_current_version_mismatch_aborts() {
+        let keys = mesh_keys(2);
+        let roster = mesh_roster(&keys, 2, [0x61; 32]);
+        let old = |author: &Keys, sent: Timestamp| {
+            EventBuilder::new(
+                Kind::Custom(DKG_KIND_ROUND1),
+                r#"{"software_dkg_version":1,"sender_index":2,"package_hex":"00"}"#,
+            )
+            .tag(Tag::custom(TagKind::custom("d"), vec!["g".to_string()]))
+            .tag(Tag::custom(
+                TagKind::custom("dkg_mode"),
+                vec![DKG_MODE_SOFTWARE_V1.to_string()],
+            ))
+            .custom_created_at(sent)
+            .sign_with_keys(author)
+            .unwrap()
+        };
+        // Sent while the run is under way, whenever the clock ticks over.
+        let during_run = Timestamp::now() + Duration::from_secs(60);
+        let just_before = Timestamp::now() - Duration::from_secs(1);
+        let to = Duration::from_secs(20);
+
+        let bus = MeshBus::default();
+        bus.preload(old(&keys[1], during_run));
+        let e = run_party(&bus, &keys[0], &roster, "g", 1, to)
+            .await
+            .err()
+            .expect("must abort")
+            .to_string();
+        assert!(e.contains("participant 2 runs DKG version 1"), "{e}");
+        assert!(!e.contains("Timeout"), "{e}");
+
+        for harmless in [
+            old(&make_identity_keys(9), during_run),
+            old(&keys[1], just_before),
+        ] {
+            let bus = MeshBus::default();
+            bus.preload(harmless);
+            let (r1, r2) = tokio::join!(
+                run_party(&bus, &keys[0], &roster, "g", 1, to),
+                run_party(&bus, &keys[1], &roster, "g", 2, to),
+            );
+            r1.unwrap();
+            r2.unwrap();
+        }
+    }
+
+    /// A timeout names why a silent participant's package was refused, and does
+    /// not blame one whose good package arrived after a refused one.
+    #[test]
+    fn a_timeout_names_only_a_refusal_that_still_stands() {
+        let none = timeout_waiting_for("peer round1 packages", &BTreeMap::new());
+        assert!(!none.to_string().contains("refused"), "{none}");
+        let one = [(2u16, "participant 2 runs DKG version 1".to_string())].into();
+        let e = timeout_waiting_for("peer round1 packages", &one).to_string();
+        assert!(e.contains("participant 2 runs DKG version 1"), "{e}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_does_not_blame_a_participant_that_was_accepted() {
+        let keys = mesh_keys(3);
+        let roster = mesh_roster(&keys, 2, [0x62; 32]);
+        let bus = MeshBus::default();
+        let replayed = EventBuilder::new(
+            Kind::Custom(DKG_KIND_ROUND1),
+            r#"{"software_dkg_version":1,"sender_index":2,"package_hex":"00"}"#,
+        )
+        .tag(Tag::custom(TagKind::custom("d"), vec!["g".to_string()]))
+        .tag(Tag::custom(
+            TagKind::custom("dkg_mode"),
+            vec![DKG_MODE_SOFTWARE_V1.to_string()],
+        ))
+        .custom_created_at(Timestamp::now() - Duration::from_secs(30))
+        .sign_with_keys(&keys[1])
+        .unwrap();
+        bus.preload(replayed);
+        let to = Duration::from_secs(2);
+        let (r1, _) = tokio::join!(
+            run_party(&bus, &keys[0], &roster, "g", 1, to),
+            run_party(&bus, &keys[1], &roster, "g", 2, to),
+        );
+        let e = r1.err().expect("participant 3 never joins").to_string();
+        assert!(e.contains("waiting for peer round1 packages"), "{e}");
+        assert!(!e.contains("participant 2"), "{e}");
     }
 
     /// Phase 5(a): a round-2 share is per-recipient encrypted to the recipient's

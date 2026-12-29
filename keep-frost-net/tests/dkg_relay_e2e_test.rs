@@ -55,7 +55,8 @@ fn build_roster(n: u8, threshold: u8) -> (Vec<Keys>, DkgRoster) {
     )
 }
 
-/// Drive one participant through a full DKG against `relay_url`.
+/// Drive one participant through a full DKG against `relay_url`. Returns the
+/// group public key and the wallet chaincode.
 async fn run_participant(
     relay_url: String,
     keys: Keys,
@@ -63,7 +64,7 @@ async fn run_participant(
     group: String,
     our_index: u16,
     start_delay: Duration,
-) -> keep_core::error::Result<[u8; 32]> {
+) -> keep_core::error::Result<([u8; 32], [u8; 32])> {
     if !start_delay.is_zero() {
         tokio::time::sleep(start_delay).await;
     }
@@ -95,7 +96,11 @@ async fn run_participant(
     // The certificate must be complete for the roster, not merely observed
     // agreement: this is the CertEq property a timed-out peer relies on.
     outcome.certificate.verify(&roster)?;
-    Ok(outcome.result.group_pubkey)
+    let chaincode = outcome.result.wallet_chaincode.as_deref().copied();
+    Ok((
+        outcome.result.group_pubkey,
+        chaincode.expect("a DKG group has its own wallet chaincode"),
+    ))
 }
 
 /// All three participants start together and must converge on one group key,
@@ -144,7 +149,7 @@ async fn three_party_dkg_completes_over_a_real_relay() {
 
     assert!(
         group_keys.windows(2).all(|w| w[0] == w[1]),
-        "participants disagreed on the group pubkey: {group_keys:?}"
+        "participants disagreed on the group pubkey or chaincode: {group_keys:?}"
     );
 }
 
@@ -195,6 +200,6 @@ async fn late_joiner_is_not_starved_by_unstored_ephemeral_events() {
 
     assert!(
         group_keys.windows(2).all(|w| w[0] == w[1]),
-        "late joiner converged on a different group pubkey: {group_keys:?}"
+        "late joiner converged on a different group pubkey or chaincode: {group_keys:?}"
     );
 }

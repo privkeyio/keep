@@ -2017,13 +2017,7 @@ impl Keep {
             ));
         }
 
-        let mut metadata = crate::frost::ShareMetadata::new(
-            result.our_index,
-            threshold,
-            total_shares,
-            result.group_pubkey,
-            name.to_string(),
-        );
+        let mut metadata = result.share_metadata(threshold, total_shares, name.to_string());
         if let Some(subkey_secret) = group_subkey_secret {
             metadata = metadata.with_group_subkey_secret(subkey_secret);
         }
@@ -6464,6 +6458,11 @@ mod tests {
             assert_eq!(share.metadata.threshold, threshold);
             assert_eq!(share.metadata.total_shares, participants);
             assert_eq!(share.metadata.name, "dkg-group");
+            assert_eq!(
+                share.metadata.wallet_chaincode.as_ref(),
+                results[0].wallet_chaincode.as_deref()
+            );
+            assert!(share.metadata.wallet_chaincode.is_some());
         }
         let indices: std::collections::BTreeSet<u16> =
             shares.iter().map(|s| s.metadata.identifier).collect();

@@ -71,7 +71,7 @@ pub enum WalletChaincode {
 }
 
 impl WalletChaincode {
-    fn draw(self) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    pub(super) fn draw(self) -> Result<Option<Zeroizing<[u8; 32]>>> {
         match self {
             Self::Random => Ok(Some(Zeroizing::new(crate::crypto::try_random_bytes()?))),
             Self::Legacy => Ok(None),

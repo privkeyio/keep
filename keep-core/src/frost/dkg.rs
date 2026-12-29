@@ -35,6 +35,18 @@
 //! materially worse than hardware DKG. Operators of high-value groups
 //! should still prefer hardware; software is here to unblock everyone else
 //! and to give CI a real DKG path.
+//!
+//! ## Wallet chaincode
+//!
+//! Unless the group is set to [`WalletChaincode::Legacy`], every participant
+//! draws 32 random bytes, commits to them in round 1 and reveals them inside
+//! the encrypted round-2 packages. The group's chaincode hashes all of them, so
+//! no participant can choose it, and an observer who knows the group's public
+//! key and saw every broadcast cannot derive it. A share that does not open its
+//! sender's commitment is refused, which also refuses a share replayed from an
+//! earlier run. The caller must have all participants agree
+//! on [`SoftwareDkgResult::chaincode_commitments`], or a relay could give two
+//! of them different commitments and so different chaincodes.
 
 use std::collections::BTreeMap;
 
@@ -43,13 +55,19 @@ use frost_secp256k1_tr::{
     keys::{KeyPackage, PublicKeyPackage},
     Identifier,
 };
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::dealer::WalletChaincode;
+use super::share::ShareMetadata;
 use crate::error::{KeepError, Result};
 
 /// Wire discriminator. Bumped when the serialized package layout changes so
 /// old peers reject the newer packages loudly rather than mis-decoding.
-pub const SOFTWARE_DKG_VERSION: u8 = 1;
+pub const SOFTWARE_DKG_VERSION: u8 = 2;
+
+const CHAINCODE_COMMIT_DOMAIN: &[u8] = b"keep-frost-dkg-chaincode-commit-v1";
+const CHAINCODE_DOMAIN: &[u8] = b"keep-frost-dkg-chaincode-v1";
 
 /// One participant's software DKG state machine. Same six-step public
 /// interface `keep-cli` drives against the hardware signer, so the CLI
@@ -63,8 +81,12 @@ pub struct SoftwareDkgSession {
     max_signers: u16,
     min_signers: u16,
     our_index: u16,
+    wallet_chaincode: WalletChaincode,
     state: DkgState,
 }
+
+/// One participant's random input to the group's wallet chaincode.
+type Contribution = Zeroizing<[u8; 32]>;
 
 enum DkgState {
     Init,
@@ -72,11 +94,15 @@ enum DkgState {
         secret: round1::SecretPackage,
         our_round1: round1::Package,
         peer_round1: BTreeMap<Identifier, round1::Package>,
+        contribution: Option<Contribution>,
+        commitments: BTreeMap<u16, [u8; 32]>,
     },
     AwaitingRound2 {
         secret: round2::SecretPackage,
         round1: BTreeMap<Identifier, round1::Package>,
         peer_round2: BTreeMap<Identifier, round2::Package>,
+        contributions: BTreeMap<u16, Contribution>,
+        commitments: BTreeMap<u16, [u8; 32]>,
     },
     Finalized,
 }
@@ -94,6 +120,10 @@ pub struct SoftwareRound1Wire {
     /// Hex-encoded `frost_secp256k1_tr::keys::dkg::round1::Package::serialize`
     /// output.
     pub package_hex: String,
+    /// Hex-encoded commitment to the sender's part of the wallet chaincode.
+    /// Absent when the sender runs the DKG with [`WalletChaincode::Legacy`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chaincode_commitment_hex: Option<String>,
 }
 
 /// Wire-format round2 share, one per recipient. Encrypted per-recipient at
@@ -110,6 +140,10 @@ pub struct SoftwareRound2Wire {
     pub sender_index: u16,
     /// Hex-encoded `round2::Package` for the specific recipient. Secret.
     pub package_hex: String,
+    /// Hex-encoded opening of the sender's round-1 chaincode commitment. Known
+    /// to the group's participants only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chaincode_part_hex: Option<String>,
 }
 
 impl std::fmt::Debug for SoftwareRound2Wire {
@@ -118,6 +152,7 @@ impl std::fmt::Debug for SoftwareRound2Wire {
             .field("software_dkg_version", &self.software_dkg_version)
             .field("sender_index", &self.sender_index)
             .field("package_hex", &"<redacted>")
+            .field("chaincode_part_hex", &"<redacted>")
             .finish()
     }
 }
@@ -129,6 +164,7 @@ impl Drop for SoftwareRound2Wire {
         // we produce in `round2()` and the one serde deserializes on receive.
         use zeroize::Zeroize;
         self.package_hex.zeroize();
+        self.chaincode_part_hex.zeroize();
     }
 }
 
@@ -145,6 +181,60 @@ pub struct SoftwareDkgResult {
     pub group_pubkey: [u8; 32],
     /// This participant's 1-indexed share number.
     pub our_index: u16,
+    /// The chaincode of the group's wallet, the same for every participant.
+    /// `None` for a group on the legacy chaincode.
+    pub wallet_chaincode: Option<Zeroizing<[u8; 32]>>,
+    /// Every participant's round-1 chaincode commitment by index, this one's
+    /// included. Participants must confirm they hold the same set before using
+    /// [`Self::wallet_chaincode`]. `None` for a group on the legacy chaincode.
+    pub chaincode_commitments: Option<BTreeMap<u16, [u8; 32]>>,
+}
+
+impl SoftwareDkgResult {
+    /// Metadata for storing this result as a share, with the group's wallet
+    /// chaincode.
+    pub fn share_metadata(&self, threshold: u16, total_shares: u16, name: String) -> ShareMetadata {
+        let mut metadata = ShareMetadata::new(
+            self.our_index,
+            threshold,
+            total_shares,
+            self.group_pubkey,
+            name,
+        );
+        metadata.wallet_chaincode = self.wallet_chaincode.as_deref().copied();
+        metadata
+    }
+}
+
+fn chaincode_commitment(index: u16, contribution: &[u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(CHAINCODE_COMMIT_DOMAIN)
+        .chain_update(index.to_be_bytes())
+        .chain_update(contribution)
+        .finalize()
+        .into()
+}
+
+fn combined_chaincode(
+    group_pubkey: &[u8; 32],
+    contributions: &BTreeMap<u16, Contribution>,
+) -> Zeroizing<[u8; 32]> {
+    let mut hasher = Sha256::new()
+        .chain_update(CHAINCODE_DOMAIN)
+        .chain_update(group_pubkey)
+        .chain_update((contributions.len() as u16).to_be_bytes());
+    for (index, contribution) in contributions {
+        hasher.update(index.to_be_bytes());
+        hasher.update(contribution.as_slice());
+    }
+    Zeroizing::new(hasher.finalize().into())
+}
+
+fn decode_32(hex_str: &str, what: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(hex_str, bytes.as_mut_slice())
+        .map_err(|e| KeepError::Frost(format!("decode {what}: {e}")))?;
+    Ok(bytes)
 }
 
 impl SoftwareDkgSession {
@@ -174,8 +264,48 @@ impl SoftwareDkgSession {
             max_signers: participants,
             min_signers: threshold,
             our_index,
+            wallet_chaincode: WalletChaincode::default(),
             state: DkgState::Init,
         })
+    }
+
+    /// Choose the wallet chaincode of the group. Every participant must choose
+    /// the same, or [`Self::check_round1_settings`] refuses the others.
+    pub fn with_wallet_chaincode(mut self, wallet_chaincode: WalletChaincode) -> Self {
+        self.wallet_chaincode = wallet_chaincode;
+        self
+    }
+
+    /// Refuse a peer whose round-1 package shows a DKG this session cannot
+    /// complete with: another wire version or another wallet chaincode choice.
+    /// Nothing the peer sends later can fix either, so a caller that knows the
+    /// package is really the peer's can end the run.
+    pub fn check_round1_settings(&self, wire: &SoftwareRound1Wire) -> Result<()> {
+        if wire.software_dkg_version != SOFTWARE_DKG_VERSION {
+            return Err(KeepError::Frost(format!(
+                "participant {} runs DKG version {} and this device runs version {}; update \
+                 Keep on every device and start again",
+                wire.sender_index, wire.software_dkg_version, SOFTWARE_DKG_VERSION
+            )));
+        }
+        match (
+            self.wallet_chaincode,
+            wire.chaincode_commitment_hex.is_some(),
+        ) {
+            (WalletChaincode::Random, true) | (WalletChaincode::Legacy, false) => Ok(()),
+            (WalletChaincode::Random, false) => Err(KeepError::Frost(format!(
+                "participant {} started this DKG with the legacy wallet chaincode, which shows \
+                 the wallet to anyone who knows the group's public key; every participant must \
+                 start again without it",
+                wire.sender_index
+            ))),
+            (WalletChaincode::Legacy, true) => Err(KeepError::Frost(format!(
+                "this device started the DKG with the legacy wallet chaincode and participant {} \
+                 did not; start again without it, or with it on every device if no phone takes \
+                 part",
+                wire.sender_index
+            ))),
+        }
     }
 
     /// Run frost-core's `part1` and return the round1 wire package this
@@ -199,15 +329,23 @@ impl SoftwareDkgSession {
         let package_bytes = package
             .serialize()
             .map_err(|e| KeepError::Frost(format!("serialize round1 package: {e}")))?;
+        let contribution = self.wallet_chaincode.draw()?;
+        let commitments: BTreeMap<u16, [u8; 32]> = contribution
+            .iter()
+            .map(|c| (self.our_index, chaincode_commitment(self.our_index, c)))
+            .collect();
         let wire = SoftwareRound1Wire {
             software_dkg_version: SOFTWARE_DKG_VERSION,
             sender_index: self.our_index,
             package_hex: hex::encode(&package_bytes),
+            chaincode_commitment_hex: commitments.get(&self.our_index).map(hex::encode),
         };
         self.state = DkgState::AwaitingRound1 {
             secret,
             our_round1: package,
             peer_round1: BTreeMap::new(),
+            contribution,
+            commitments,
         };
         Ok(wire)
     }
@@ -216,20 +354,19 @@ impl SoftwareDkgSession {
     /// self-echo, and a version mismatch. Returns `true` if this call
     /// completed the round1 set (`peers = participants - 1`).
     pub fn round1_peer(&mut self, wire: &SoftwareRound1Wire) -> Result<bool> {
-        let peer_round1 = match &mut self.state {
-            DkgState::AwaitingRound1 { peer_round1, .. } => peer_round1,
+        self.check_round1_settings(wire)?;
+        let (peer_round1, commitments) = match &mut self.state {
+            DkgState::AwaitingRound1 {
+                peer_round1,
+                commitments,
+                ..
+            } => (peer_round1, commitments),
             _ => {
                 return Err(KeepError::Frost(
                     "SoftwareDkgSession::round1_peer called out of order".into(),
                 ));
             }
         };
-        if wire.software_dkg_version != SOFTWARE_DKG_VERSION {
-            return Err(KeepError::Frost(format!(
-                "peer round1 package uses unsupported software_dkg_version {}, expected {}",
-                wire.software_dkg_version, SOFTWARE_DKG_VERSION
-            )));
-        }
         if wire.sender_index == self.our_index {
             return Err(KeepError::Frost(
                 "peer round1 package echoes our own share index; refusing to self-mix".into(),
@@ -257,6 +394,10 @@ impl SoftwareDkgSession {
             .map_err(|e| KeepError::Frost(format!("decode round1 package hex: {e}")))?;
         let package = round1::Package::deserialize(&bytes)
             .map_err(|e| KeepError::Frost(format!("deserialize round1 package: {e}")))?;
+        if let Some(commitment) = &wire.chaincode_commitment_hex {
+            let commitment = decode_32(commitment, "chaincode commitment")?;
+            commitments.insert(wire.sender_index, *commitment);
+        }
         peer_round1.insert(peer_id, package);
         Ok(peer_round1.len() as u16 + 1 == self.max_signers)
     }
@@ -265,14 +406,16 @@ impl SoftwareDkgSession {
     /// packages. Refuses to run until every peer's round1 package has
     /// landed.
     pub fn round2(&mut self) -> Result<Vec<(u16, SoftwareRound2Wire)>> {
-        let (secret, our_round1, peer_round1) =
+        let (secret, our_round1, peer_round1, contribution, commitments) =
             match std::mem::replace(&mut self.state, DkgState::Finalized) {
                 DkgState::AwaitingRound1 {
                     secret,
                     our_round1,
                     peer_round1,
+                    contribution,
+                    commitments,
                 } if (peer_round1.len() as u16) + 1 == self.max_signers => {
-                    (secret, our_round1, peer_round1)
+                    (secret, our_round1, peer_round1, contribution, commitments)
                 }
                 other => {
                     // Restore the pre-call state on an out-of-order call so the
@@ -309,6 +452,7 @@ impl SoftwareDkgSession {
                     software_dkg_version: SOFTWARE_DKG_VERSION,
                     sender_index: self.our_index,
                     package_hex: hex::encode(&bytes),
+                    chaincode_part_hex: contribution.as_ref().map(|c| hex::encode(c.as_slice())),
                 },
             ));
         }
@@ -321,6 +465,11 @@ impl SoftwareDkgSession {
             secret: round2_secret,
             round1: round1_all,
             peer_round2: BTreeMap::new(),
+            contributions: contribution
+                .map(|c| (self.our_index, c))
+                .into_iter()
+                .collect(),
+            commitments,
         };
         Ok(wires)
     }
@@ -329,8 +478,13 @@ impl SoftwareDkgSession {
     /// duplicate checks as `round1_peer`. Returns `true` if this call
     /// completed the round2 set.
     pub fn receive_share(&mut self, wire: &SoftwareRound2Wire) -> Result<bool> {
-        let peer_round2 = match &mut self.state {
-            DkgState::AwaitingRound2 { peer_round2, .. } => peer_round2,
+        let (peer_round2, contributions, commitments) = match &mut self.state {
+            DkgState::AwaitingRound2 {
+                peer_round2,
+                contributions,
+                commitments,
+                ..
+            } => (peer_round2, contributions, &*commitments),
             _ => {
                 return Err(KeepError::Frost(
                     "SoftwareDkgSession::receive_share called out of order".into(),
@@ -372,6 +526,32 @@ impl SoftwareDkgSession {
         );
         let package = round2::Package::deserialize(&bytes)
             .map_err(|e| KeepError::Frost(format!("deserialize round2 share: {e}")))?;
+        let part = match (
+            commitments.get(&wire.sender_index),
+            &wire.chaincode_part_hex,
+        ) {
+            (Some(commitment), Some(part)) => {
+                let part = decode_32(part, "chaincode part")?;
+                if chaincode_commitment(wire.sender_index, &part) != *commitment {
+                    return Err(KeepError::Frost(format!(
+                        "peer {} revealed a chaincode part that does not open its round 1 \
+                         commitment",
+                        wire.sender_index
+                    )));
+                }
+                Some(part)
+            }
+            (None, None) => None,
+            _ => {
+                return Err(KeepError::Frost(format!(
+                    "peer {} sent a chaincode part in one round but not the other",
+                    wire.sender_index
+                )))
+            }
+        };
+        if let Some(part) = part {
+            contributions.insert(wire.sender_index, part);
+        }
         peer_round2.insert(peer_id, package);
         Ok(peer_round2.len() as u16 + 1 == self.max_signers)
     }
@@ -380,22 +560,25 @@ impl SoftwareDkgSession {
     /// arrived. On success the session state is consumed; further method
     /// calls return an error.
     pub fn finalize(&mut self) -> Result<SoftwareDkgResult> {
-        let (secret, round1, round2) = match std::mem::replace(&mut self.state, DkgState::Finalized)
-        {
-            DkgState::AwaitingRound2 {
-                secret,
-                round1,
-                peer_round2,
-            } if (peer_round2.len() as u16) + 1 == self.max_signers => {
-                (secret, round1, peer_round2)
-            }
-            other => {
-                self.state = other;
-                return Err(KeepError::Frost(
-                    "SoftwareDkgSession::finalize called before every peer's round2 arrived".into(),
-                ));
-            }
-        };
+        let (secret, round1, round2, contributions, commitments) =
+            match std::mem::replace(&mut self.state, DkgState::Finalized) {
+                DkgState::AwaitingRound2 {
+                    secret,
+                    round1,
+                    peer_round2,
+                    contributions,
+                    commitments,
+                } if (peer_round2.len() as u16) + 1 == self.max_signers => {
+                    (secret, round1, peer_round2, contributions, commitments)
+                }
+                other => {
+                    self.state = other;
+                    return Err(KeepError::Frost(
+                        "SoftwareDkgSession::finalize called before every peer's round2 arrived"
+                            .into(),
+                    ));
+                }
+            };
 
         // part3 wants round1 packages from peers only (not our own), so strip
         // our identifier out before handing the map in.
@@ -409,11 +592,28 @@ impl SoftwareDkgSession {
         // the trusted-dealer path so both handle the 32- and 33-byte encodings.
         let group_pubkey = super::dealer::extract_group_pubkey(&public_key_package)?;
 
+        let (wallet_chaincode, chaincode_commitments) = match self.wallet_chaincode {
+            WalletChaincode::Legacy => (None, None),
+            WalletChaincode::Random => {
+                if contributions.len() != self.max_signers as usize {
+                    return Err(KeepError::Frost(
+                        "DKG is missing a participant's chaincode part".into(),
+                    ));
+                }
+                (
+                    Some(combined_chaincode(&group_pubkey, &contributions)),
+                    Some(commitments),
+                )
+            }
+        };
+
         Ok(SoftwareDkgResult {
             key_package,
             public_key_package,
             group_pubkey,
             our_index: self.our_index,
+            wallet_chaincode,
+            chaincode_commitments,
         })
     }
 
@@ -469,8 +669,26 @@ pub(crate) mod tests {
 
     /// Every participant's `SharePackage` from a full in-memory software DKG.
     pub(crate) fn software_dkg_shares(threshold: u16, participants: u16) -> Vec<SharePackage> {
+        software_dkg_results(threshold, participants, WalletChaincode::Random)
+            .iter()
+            .map(|r| {
+                let metadata = r.share_metadata(threshold, participants, "dkg-test".into());
+                SharePackage::new(metadata, &r.key_package, &r.public_key_package).unwrap()
+            })
+            .collect()
+    }
+
+    fn software_dkg_results(
+        threshold: u16,
+        participants: u16,
+        wallet_chaincode: WalletChaincode,
+    ) -> Vec<SoftwareDkgResult> {
         let mut sessions: Vec<SoftwareDkgSession> = (1..=participants)
-            .map(|idx| SoftwareDkgSession::init(threshold, participants, idx).unwrap())
+            .map(|idx| {
+                SoftwareDkgSession::init(threshold, participants, idx)
+                    .unwrap()
+                    .with_wallet_chaincode(wallet_chaincode)
+            })
             .collect();
 
         // Round 1: every session emits a wire package.
@@ -509,18 +727,173 @@ pub(crate) mod tests {
         }
 
         results
-            .iter()
-            .map(|r| {
-                let metadata = crate::frost::ShareMetadata::new(
-                    r.our_index,
-                    threshold,
-                    participants,
-                    r.group_pubkey,
-                    "dkg-test".into(),
+    }
+
+    /// Every participant ends with the same chaincode, which is not the one
+    /// anyone can derive from the group's public key, and each group draws its
+    /// own.
+    #[test]
+    fn every_participant_gets_the_same_random_wallet_chaincode() {
+        for (threshold, participants) in [(2, 2), (2, 3), (3, 5)] {
+            let results = software_dkg_results(threshold, participants, WalletChaincode::Random);
+            let chaincode = results[0].wallet_chaincode.clone().unwrap();
+            assert_ne!(
+                *chaincode,
+                crate::frost_bip32::legacy_chaincode(&results[0].group_pubkey)
+            );
+            let commitments = results[0].chaincode_commitments.clone().unwrap();
+            assert_eq!(commitments.len(), participants as usize);
+            for r in &results {
+                assert_eq!(r.wallet_chaincode.as_ref(), Some(&chaincode));
+                assert_eq!(r.chaincode_commitments.as_ref(), Some(&commitments));
+                assert_eq!(
+                    r.share_metadata(threshold, participants, "g".into())
+                        .wallet_chaincode,
+                    Some(*chaincode)
                 );
-                SharePackage::new(metadata, &r.key_package, &r.public_key_package).unwrap()
-            })
-            .collect()
+            }
+            let other = software_dkg_results(threshold, participants, WalletChaincode::Random);
+            assert_ne!(other[0].wallet_chaincode.as_ref(), Some(&chaincode));
+        }
+    }
+
+    #[test]
+    fn a_legacy_dkg_group_carries_no_chaincode() {
+        for r in software_dkg_results(2, 3, WalletChaincode::Legacy) {
+            assert!(r.wallet_chaincode.is_none());
+            assert!(r.chaincode_commitments.is_none());
+            assert_eq!(r.share_metadata(2, 3, "g".into()).wallet_chaincode, None);
+        }
+    }
+
+    /// The combined chaincode and the commitment pin their exact bytes, since
+    /// every participant must compute the same.
+    #[test]
+    fn chaincode_hashes_match_their_reference() {
+        let parts: BTreeMap<u16, Contribution> = [
+            (1, Zeroizing::new([0x11; 32])),
+            (2, Zeroizing::new([0x22; 32])),
+        ]
+        .into();
+        let mut preimage = b"keep-frost-dkg-chaincode-v1".to_vec();
+        preimage.extend([9u8; 32]);
+        preimage.extend([0, 2, 0, 1]);
+        preimage.extend([0x11; 32]);
+        preimage.extend([0, 2]);
+        preimage.extend([0x22; 32]);
+        assert_eq!(
+            combined_chaincode(&[9; 32], &parts).as_slice(),
+            Sha256::digest(&preimage).as_slice()
+        );
+
+        let mut preimage = b"keep-frost-dkg-chaincode-commit-v1".to_vec();
+        preimage.extend([0, 2]);
+        preimage.extend([0x22; 32]);
+        assert_eq!(
+            chaincode_commitment(2, &[0x22; 32]).as_slice(),
+            Sha256::digest(&preimage).as_slice()
+        );
+    }
+
+    /// Participants that disagree on the wallet chaincode refuse each other in
+    /// both directions, so one cannot move the others to the public chain.
+    #[test]
+    fn participants_that_disagree_on_the_chaincode_refuse_each_other() {
+        let mut random = SoftwareDkgSession::init(2, 2, 1).unwrap();
+        let mut legacy = SoftwareDkgSession::init(2, 2, 2)
+            .unwrap()
+            .with_wallet_chaincode(WalletChaincode::Legacy);
+        let from_random = random.round1().unwrap();
+        let from_legacy = legacy.round1().unwrap();
+        assert_frost_reason(
+            random.round1_peer(&from_legacy).unwrap_err(),
+            "participant 2 started this DKG with the legacy wallet chaincode",
+        );
+        assert_frost_reason(
+            legacy.round1_peer(&from_random).unwrap_err(),
+            "this device started the DKG with the legacy wallet chaincode",
+        );
+        assert!(random.round2().is_err());
+        assert!(legacy.round2().is_err());
+    }
+
+    /// A round-1 package from before the wallet chaincode still parses, so the
+    /// refusal can name the version instead of ignoring the peer.
+    #[test]
+    fn a_version_1_round1_package_is_refused_by_version() {
+        let mut a = SoftwareDkgSession::init(2, 2, 1).unwrap();
+        let _ = a.round1().unwrap();
+        let old: SoftwareRound1Wire = serde_json::from_str(
+            r#"{"software_dkg_version":1,"sender_index":2,"package_hex":"00"}"#,
+        )
+        .unwrap();
+        assert_frost_reason(
+            a.round1_peer(&old).unwrap_err(),
+            "participant 2 runs DKG version 1",
+        );
+    }
+
+    /// A revealed part must open the sender's own commitment. A refused share
+    /// leaves the slot free for the honest one.
+    #[test]
+    fn a_chaincode_part_that_does_not_open_its_commitment_is_refused() {
+        let (mut a, _b, a2, b2) = advanced_2of2();
+        let honest = &b2[0].1;
+
+        let mut changed = honest.clone();
+        changed.chaincode_part_hex = Some(hex::encode([7u8; 32]));
+        assert_frost_reason(
+            a.receive_share(&changed).unwrap_err(),
+            "does not open its round 1 commitment",
+        );
+
+        let mut copied = honest.clone();
+        copied.chaincode_part_hex = a2[0].1.chaincode_part_hex.clone();
+        assert_frost_reason(
+            a.receive_share(&copied).unwrap_err(),
+            "does not open its round 1 commitment",
+        );
+
+        let mut missing = honest.clone();
+        missing.chaincode_part_hex = None;
+        assert_frost_reason(
+            a.receive_share(&missing).unwrap_err(),
+            "in one round but not the other",
+        );
+
+        let mut short = honest.clone();
+        short.chaincode_part_hex = Some("aa".into());
+        assert_frost_reason(
+            a.receive_share(&short).unwrap_err(),
+            "decode chaincode part",
+        );
+
+        assert!(a.receive_share(honest).unwrap());
+        assert!(a.finalize().is_ok());
+    }
+
+    #[test]
+    fn a_malformed_chaincode_commitment_is_refused_and_can_be_resent() {
+        let mut a = SoftwareDkgSession::init(2, 2, 1).unwrap();
+        let mut b = SoftwareDkgSession::init(2, 2, 2).unwrap();
+        let _ = a.round1().unwrap();
+        let honest = b.round1().unwrap();
+        let mut bad = honest.clone();
+        bad.chaincode_commitment_hex = Some("zz".into());
+        assert_frost_reason(
+            a.round1_peer(&bad).unwrap_err(),
+            "decode chaincode commitment",
+        );
+        assert!(a.round1_peer(&honest).unwrap());
+    }
+
+    #[test]
+    fn round2_debug_hides_the_share_and_the_chaincode_part() {
+        let (_a, _b, a2, _b2) = advanced_2of2();
+        let wire = &a2[0].1;
+        let shown = format!("{wire:?}");
+        assert!(!shown.contains(&wire.package_hex));
+        assert!(!shown.contains(wire.chaincode_part_hex.as_ref().unwrap()));
     }
 
     /// A version-tag mismatch on a peer's round1 package MUST refuse rather

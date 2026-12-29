@@ -584,6 +584,7 @@ fn dispatch_frost_network(
             name,
             relay,
             hardware,
+            legacy_chaincode,
             path: dkg_path,
         } => {
             let relay = relay.as_deref().unwrap_or(default_relay);
@@ -604,6 +605,7 @@ fn dispatch_frost_network(
                 &participant_subkey,
                 relay,
                 hardware.as_deref(),
+                wallet_chaincode(legacy_chaincode),
                 vault_path,
             )
         }

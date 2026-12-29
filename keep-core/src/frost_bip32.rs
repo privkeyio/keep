@@ -17,12 +17,10 @@
 //!
 //! Design choices captured for the review of #487:
 //!
-//! - **Chaincode is deterministic from the group pubkey**, `sha256(DOMAIN ||
-//!   group_pubkey_x_only)`. No storage bump, no protocol change, and the same
-//!   chaincode falls out on every share by construction (it depends only on
-//!   the public group key, which every share already carries). BIP-32
-//!   chaincodes are not secret; they are part of the xpub. Using a
-//!   deterministic derivation makes them shareable without a separate wire.
+//! - **The chaincode is an input.** New groups draw a random one and store it
+//!   with every share. Groups created before that, or with
+//!   `--legacy-chaincode`, use [`legacy_chaincode`], which depends only on the
+//!   group pubkey, so anyone who knows that key can derive the whole wallet.
 //! - **BIP-32 unhardened public derivation only**: hardened derivation needs
 //!   the private key. FROST groups do not have one to hand around, so
 //!   hardened derivation is architecturally out of scope for HD receive/
@@ -535,7 +533,7 @@ pub fn derive_path_composite(
 }
 
 /// Walk a full BIP-32 path (all unhardened) starting from the group key and
-/// its deterministic chaincode, returning the terminal derivation. Convenience
+/// the wallet's `chaincode`, returning the terminal derivation. Convenience
 /// wrapper: the descriptor path `m/0/*` at index N is `derive_path(&[0, N])`.
 ///
 /// The group key is lifted to its +even point once; every intermediate node's

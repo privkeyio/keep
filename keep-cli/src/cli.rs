@@ -1415,6 +1415,11 @@ pub(crate) enum FrostNetworkCommands {
         hardware: Option<String>,
         #[arg(
             long,
+            help = "Derive the wallet from the group's public key instead of a random chaincode the participants agree on. Every participant must pass it, or the DKG aborts. Anyone who knows the group's Nostr public key can see every address and transaction of this wallet. Needed only for a group that will include a keep-esp32 hardware signer until its firmware stores a chaincode."
+        )]
+        legacy_chaincode: bool,
+        #[arg(
+            long,
             help = "Vault path override for software DKG. Defaults to the global \
                     --path / configured vault; the finalized share is stored here \
                     encrypted under the vault key."

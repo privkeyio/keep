@@ -2367,7 +2367,7 @@ async fn test_list_coexists_with_running_daemon() {
 /// `dkg` with its own group name and the coordinator's group id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_software_dkg_ceremony_creates_one_group() {
-    let Some(announcements) = run_software_dkg_ceremony(true).await else {
+    let Some(announcements) = run_software_dkg_ceremony(true, true).await else {
         return;
     };
     assert_eq!(announcements, 1, "--publish must announce the roster");
@@ -2378,7 +2378,7 @@ async fn test_software_dkg_ceremony_creates_one_group() {
 /// as printed, so nothing on the relay says who holds the key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_software_dkg_ceremony_runs_on_an_unpublished_roster() {
-    let Some(announcements) = run_software_dkg_ceremony(false).await else {
+    let Some(announcements) = run_software_dkg_ceremony(false, false).await else {
         return;
     };
     assert_eq!(announcements, 0, "the roster reached the relay unasked");
@@ -2441,9 +2441,10 @@ fn shell_quote(s: &str) -> String {
 
 /// Runs a 2-of-3 ceremony over a mock relay, the roster published or handed
 /// over in the command `group-create` prints. Asserts all three participants
-/// derive one group key and returns how many group announcements the relay
+/// derive one group key and one wallet, on the group's own chaincode unless
+/// `legacy_chaincode`, and returns how many group announcements the relay
 /// holds afterwards, or `None` when the binary is not built.
-async fn run_software_dkg_ceremony(publish: bool) -> Option<usize> {
+async fn run_software_dkg_ceremony(publish: bool, legacy_chaincode: bool) -> Option<usize> {
     use nostr_sdk::{Client, Filter, Keys, Kind};
 
     let Some(bin) = keep_binary() else {
@@ -2571,6 +2572,9 @@ async fn run_software_dkg_ceremony(publish: bool) -> Option<usize> {
                     cmd
                 }
             };
+            if legacy_chaincode {
+                cmd.arg("--legacy-chaincode");
+            }
             cmd.env("KEEP_PASSWORD", TEST_PASSWORD)
                 .env("KEEP_YES", "1")
                 .stdin(Stdio::null())
@@ -2602,6 +2606,37 @@ async fn run_software_dkg_ceremony(publish: bool) -> Option<usize> {
     }
     assert_eq!(group_keys[0], group_keys[1]);
     assert_eq!(group_keys[1], group_keys[2]);
+
+    let group: [u8; 32] = hex::decode(&group_keys[0]).unwrap().try_into().unwrap();
+    let npub = keep_core::keys::bytes_to_npub(&group);
+    let wallets: Vec<(String, [u8; 32])> = vaults
+        .iter()
+        .map(|vault| {
+            assert_success(
+                &KeepCmd::new(&bin)
+                    .path(vault)
+                    .args(["wallet", "descriptor", "--group", &npub])
+                    .args(["--network", "regtest"])
+                    .run(),
+            );
+            let mut keep = keep_core::Keep::open(vault).unwrap();
+            keep.unlock(TEST_PASSWORD).unwrap();
+            let descriptor = keep.get_wallet_descriptor(&group).unwrap().unwrap();
+            let chaincode = keep_core::frost_bip32::bip86_wallet_chaincode(
+                &group,
+                &descriptor.external_descriptor,
+                "regtest",
+            )
+            .unwrap();
+            (descriptor.external_descriptor.clone(), chaincode)
+        })
+        .collect();
+    assert_eq!(wallets[0], wallets[1]);
+    assert_eq!(wallets[1], wallets[2]);
+    assert_eq!(
+        wallets[0].1 == keep_core::frost_bip32::legacy_chaincode(&group),
+        legacy_chaincode
+    );
 
     let client = Client::new(Keys::generate());
     client.add_relay(&relay).await.unwrap();
