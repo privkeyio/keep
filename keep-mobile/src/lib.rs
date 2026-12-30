@@ -5137,7 +5137,8 @@ impl KeepMobile {
                         && b.internal_descriptor == d.internal_descriptor
                 })
             });
-            keep_core::frost_bip32::check_share_on_versions_chain(group, &stored, *chaincode)?;
+            keep_core::frost_bip32::check_share_on_versions_chain(group, &stored, *chaincode)
+                .map_err(|e| wallet_chain_mismatch(group, &e))?;
         }
 
         // The proxy and kill switch govern every account on the device, so a
@@ -5333,6 +5334,13 @@ fn backup_key_shares_its_group(
 ) -> Result<bool, KeepMobileError> {
     Ok(bitcoin::secp256k1::SecretKey::from_slice(secret).is_ok()
         && backup_key_group(decrypted, secret)?.is_none())
+}
+
+fn wallet_chain_mismatch(group: &[u8; 32], cause: &keep_core::error::KeepError) -> KeepMobileError {
+    tracing::warn!("wallet chain mismatch: {cause}");
+    KeepMobileError::WalletChainMismatch {
+        group_pubkey: hex::encode(group),
+    }
 }
 
 /// Refuse a backup holding a key whose secret is not 32 bytes of hex, or a
@@ -8894,11 +8902,12 @@ impl KeepMobile {
         group: &[u8; 32],
         chaincode: Option<[u8; 32]>,
     ) -> Result<(), KeepMobileError> {
-        Ok(keep_core::frost_bip32::check_share_on_versions_chain(
+        keep_core::frost_bip32::check_share_on_versions_chain(
             group,
             &self.stored_wallet_versions(group)?,
             chaincode,
-        )?)
+        )
+        .map_err(|e| wallet_chain_mismatch(group, &e))
     }
 
     /// The wallet chain a split of `group` stays on: the stored share's,
@@ -8916,13 +8925,15 @@ impl KeepMobile {
                     group,
                     &self.stored_wallet_versions(group)?,
                     own,
-                )?;
+                )
+                .map_err(|e| wallet_chain_mismatch(group, &e))?;
                 Ok(Some(own))
             }
-            None => Ok(keep_core::frost_bip32::versions_wallet_chaincode(
+            None => keep_core::frost_bip32::versions_wallet_chaincode(
                 group,
                 &self.stored_wallet_versions(group)?,
-            )?),
+            )
+            .map_err(|e| wallet_chain_mismatch(group, &e)),
         }
     }
 
@@ -11351,6 +11362,14 @@ mod import_teardown_tests {
             .collect()
     }
 
+    fn assert_wallet_chain_mismatch(e: &KeepMobileError, group: &[u8; 32]) {
+        assert!(
+            matches!(e, KeepMobileError::WalletChainMismatch { group_pubkey }
+                if *group_pubkey == hex::encode(group)),
+            "{e:?}"
+        );
+    }
+
     fn dealt(secret: &[u8; 32], chaincode: keep_core::frost::WalletChaincode) -> Vec<SharePackage> {
         TrustedDealer::new(CoreThresholdConfig::new(2, 3).unwrap())
             .with_wallet_chaincode(chaincode)
@@ -11381,11 +11400,7 @@ mod import_teardown_tests {
         else {
             panic!("a share off its stored wallet's chain must be refused")
         };
-        assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
-        assert!(
-            format!("{e:?}").contains("keep wallet delete --group"),
-            "{e:?}"
-        );
+        assert_wallet_chain_mismatch(&e, &group);
         assert!(matches!(
             storage.load_share_by_key(hex::encode(group)),
             Err(KeepMobileError::StorageNotFound)
@@ -11396,6 +11411,72 @@ mod import_teardown_tests {
         mobile
             .import_share(export, SPLIT_PASSPHRASE.into(), "s".into())
             .unwrap();
+    }
+
+    // A stored version whose change half is on another chain is a mismatch for
+    // an import and a split. A stored version that cannot be read is a storage
+    // error for both, never a mismatch, which would put the blame on the wallet.
+    #[test]
+    fn an_unreadable_stored_wallet_is_not_a_wallet_chain_mismatch() {
+        let secret = [0x33u8; 32];
+        let shares = dealt(&secret, keep_core::frost::WalletChaincode::Random);
+        let group = *shares[0].group_pubkey();
+        let own = shares[0].metadata.wallet_chaincode.unwrap();
+        let export = ShareExport::from_share(&shares[0], SPLIT_PASSPHRASE)
+            .unwrap()
+            .to_text()
+            .unwrap();
+        let with_change_on = |chaincode: &[u8; 32]| {
+            let receive = bip86_on(&group, chaincode, 1).external_descriptor;
+            let (receive, _checksum) = receive.split_once('#').unwrap();
+            let mut version = bip86_on(&group, &own, 1);
+            version.internal_descriptor =
+                keep_core::descriptor::rewrite_trailing_zero_to_one(receive);
+            version
+        };
+
+        let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+        let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+        persistence::persist_descriptor(&storage, &with_change_on(&own)).unwrap();
+        mobile
+            .import_share(export.clone(), SPLIT_PASSPHRASE.into(), "s".into())
+            .unwrap();
+
+        for unreadable in [false, true] {
+            let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
+            let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
+            persistence::persist_descriptor(&storage, &with_change_on(&[0x42u8; 32])).unwrap();
+            if unreadable {
+                storage
+                    .store_share_by_key(
+                        format!("{DESCRIPTOR_HISTORY_KEY_PREFIX}{}", hex::encode(group)),
+                        b"not json".to_vec(),
+                        persistence::storage_metadata("descriptor_history"),
+                    )
+                    .unwrap();
+            }
+            let Err(import) =
+                mobile.import_share(export.clone(), SPLIT_PASSPHRASE.into(), "s".into())
+            else {
+                panic!("the import must be refused")
+            };
+            let Err(split) = mobile.frost_split(
+                hex::encode(secret),
+                2,
+                3,
+                "split".into(),
+                SPLIT_PASSPHRASE.into(),
+            ) else {
+                panic!("the split must be refused")
+            };
+            for e in [import, split] {
+                if unreadable {
+                    assert!(matches!(e, KeepMobileError::StorageError { .. }), "{e:?}");
+                } else {
+                    assert_wallet_chain_mismatch(&e, &group);
+                }
+            }
+        }
     }
 
     // A split of a key whose group this device holds a share or a BIP-86
@@ -11447,10 +11528,7 @@ mod import_teardown_tests {
         ) else {
             panic!("versions on two chains must be refused")
         };
-        assert!(
-            format!("{e:?}").contains("different wallet chains"),
-            "{e:?}"
-        );
+        assert_wallet_chain_mismatch(&e, &group);
 
         let storage: Arc<dyn SecureStorage> = Arc::new(MemStorage::default());
         let mobile = KeepMobile::new(Arc::clone(&storage)).unwrap();
@@ -11467,7 +11545,7 @@ mod import_teardown_tests {
         ) else {
             panic!("a stored version off the stored share's chain must be refused")
         };
-        assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
+        assert_wallet_chain_mismatch(&e, &group);
         persistence::persist_descriptor(&storage, &bip86_on(&group, &legacy, 2)).unwrap();
         let Err(e) = mobile.frost_split(
             secret_hex.clone(),
@@ -11478,7 +11556,7 @@ mod import_teardown_tests {
         ) else {
             panic!("a version on a third chain must be refused with a share stored")
         };
-        assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
+        assert_wallet_chain_mismatch(&e, &group);
 
         let migrating = dealt(&secret, keep_core::frost::WalletChaincode::Random);
         let own = migrating[0].metadata.wallet_chaincode.unwrap();
@@ -11551,7 +11629,7 @@ mod import_teardown_tests {
         let Err(e) = mobile.restore_backup(backup.clone(), SPLIT_PASSPHRASE.into()) else {
             panic!("a restored share off the stored wallet's chain must be refused")
         };
-        assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
+        assert_wallet_chain_mismatch(&e, &group);
         assert!(matches!(
             storage.load_share_by_key(hex::encode(group)),
             Err(KeepMobileError::StorageNotFound)
@@ -11571,7 +11649,7 @@ mod import_teardown_tests {
         let Err(e) = mobile.do_import_nsec(&hex::encode(secret), "key".into(), None) else {
             panic!("a key off the stored wallet's chain must be refused")
         };
-        assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
+        assert_wallet_chain_mismatch(&e, &key_group);
         assert!(matches!(
             storage.load_share_by_key(hex::encode(key_group)),
             Err(KeepMobileError::StorageNotFound)
@@ -11738,7 +11816,7 @@ mod import_teardown_tests {
         let Err(e) = mobile.restore_backup(backup, SPLIT_PASSPHRASE.into()) else {
             panic!("a stored version the backup does not hold stays held to the share's chain")
         };
-        assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
+        assert_wallet_chain_mismatch(&e, &group);
     }
 
     // A restore of a wallet version stored here as the same version keeps
@@ -11969,7 +12047,7 @@ mod import_teardown_tests {
         ) else {
             panic!("a legacy share must not join a group with a version on its own chain")
         };
-        assert!(format!("{e:?}").contains("different wallet chain"), "{e:?}");
+        assert_wallet_chain_mismatch(&e, &group);
         mobile
             .import_share(
                 export(&own_shares[0]),

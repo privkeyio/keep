@@ -110,6 +110,24 @@ pub enum KeepMobileError {
     #[error("Another share of this group is already stored")]
     GroupShareAlreadyStored,
 
+    /// The BIP-86 wallet versions stored here for `group_pubkey` (hex) do not
+    /// fit the wallet chain of the share or key being stored, or of the share
+    /// already held when splitting, or do not fit together. Nothing was
+    /// written, and trying again fails the same way.
+    ///
+    /// This does not say which side is wrong. A forged or outdated share or
+    /// backup is refused the same way as a good one beside a bad stored wallet,
+    /// so an app must not offer deleting the wallet as the default fix. A share
+    /// or backup on the stored wallet's chain needs no delete, unless the
+    /// stored versions do not fit together.
+    /// `wallet_descriptor_delete` removes every stored version while
+    /// `wallet_descriptor_export` returns only the latest, and a deleted version
+    /// can be the only record of a chain holding funds. After a delete,
+    /// `frost_split` with no share of the group stored here draws a new random
+    /// chain, which does not find funds on the old one.
+    #[error("The wallet stored for this group and this share or key are not on one wallet chain")]
+    WalletChainMismatch { group_pubkey: String },
+
     /// A DKG participant's device runs a version of Keep that cannot run a DKG
     /// with this one. Every device needs updating before starting again.
     #[error("Participant {participant} runs another version of Keep; update every device")]
