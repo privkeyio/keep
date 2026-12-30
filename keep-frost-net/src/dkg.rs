@@ -121,9 +121,9 @@ pub fn parse_pubkey(s: &str) -> Result<PublicKey> {
 
 /// Decide one peer's transcript confirmation against our own during the DKG
 /// equivocation check. `Ok(true)` when it matches and is a newly-counted peer,
-/// `Ok(false)` when that peer was already counted, and `Err` when the peer
-/// reports a DIFFERENT transcript, which means the relay handed inconsistent
-/// round1 packages and the DKG must abort rather than persist a split keyset.
+/// `Ok(false)` when that peer was already counted, and
+/// [`DkgFailure::TranscriptMismatch`] when the peer reports a DIFFERENT
+/// transcript, on which the DKG must abort rather than persist a split keyset.
 /// Extracted so the equivocation decision is unit-testable without relay I/O.
 ///
 /// The confirmed value is the §5 [`dkg_transcript`] hash, not just the group
@@ -137,10 +137,9 @@ pub fn accept_group_key_confirmation(
     already_confirmed: &mut HashSet<u16>,
 ) -> Result<bool> {
     if theirs.trim() != ours {
-        return Err(KeepError::FrostErr(FrostError::dkg(format!(
-            "participant {sender_index} derived a different DKG transcript than ours; aborting DKG \
-             (the relay may have equivocated round1 packages)"
-        ))));
+        return Err(dkg_failed(DkgFailure::TranscriptMismatch {
+            participant: sender_index,
+        }));
     }
     Ok(already_confirmed.insert(sender_index))
 }
@@ -1545,9 +1544,7 @@ pub async fn run_software_dkg(
                 sender_idx,
                 &ev.content,
                 &mut confirmed_indices,
-            )
-            .map_err(aborted)?
-            {
+            )? {
                 peer_confirmations.insert(sender_idx, ev.clone());
                 progress.phase(DkgPhase::Confirming {
                     confirmed: confirmed_indices.len() as u16,
@@ -2206,7 +2203,10 @@ mod tests {
         let ours = "aabb";
         let mut seen = HashSet::new();
         // A peer that derived a different transcript is an equivocation: abort.
-        assert!(accept_group_key_confirmation(ours, 2, "ccdd", &mut seen).is_err());
+        assert_eq!(
+            failure(accept_group_key_confirmation(ours, 2, "ccdd", &mut seen)),
+            DkgFailure::TranscriptMismatch { participant: 2 }
+        );
         // The divergent peer is not counted as confirmed.
         assert!(seen.is_empty());
     }
@@ -3379,7 +3379,7 @@ mod tests {
         }
     }
 
-    fn failure(result: Result<DkgOutcome>) -> DkgFailure {
+    fn failure<T>(result: Result<T>) -> DkgFailure {
         match result {
             Err(KeepError::FrostErr(FrostError::DkgFailed { failure, .. })) => failure,
             Err(other) => panic!("expected a DkgFailure, got {other:?}"),
@@ -3568,13 +3568,8 @@ mod tests {
             run_party(&bus, &keys[1], &roster_b, "g", 2, to),
         );
         // Neither side may believe it finalized a live group the other joined.
-        for r in [r1, r2] {
-            match failure(r) {
-                DkgFailure::AbortedAfterConfirming { reason } => {
-                    assert!(reason.contains("different DKG transcript"), "{reason}")
-                }
-                other => panic!("expected a transcript abort, got {other:?}"),
-            }
+        for (r, participant) in [(r1, 2), (r2, 1)] {
+            assert_eq!(failure(r), DkgFailure::TranscriptMismatch { participant });
         }
     }
 

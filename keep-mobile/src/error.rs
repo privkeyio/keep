@@ -178,6 +178,16 @@ pub enum KeepMobileError {
     )]
     DkgAbortedAfterConfirming { msg: String },
 
+    /// The confirmation from `participant` does not match the DKG transcript
+    /// this device derived. This device stored nothing, but other devices may
+    /// have stored the group. A relay or any participant can cause this, so
+    /// `participant` is not necessarily the one at fault.
+    #[error(
+        "The confirmation from participant {participant} does not match this device's group setup{}",
+        others_may_hold_group(true)
+    )]
+    DkgTranscriptMismatch { participant: u16 },
+
     /// No relay of a DKG could be reached. The run did not start, so it can be
     /// retried with the same roster.
     #[error("No relay could be reached")]
@@ -362,6 +372,11 @@ impl From<keep_core::error::KeepError> for KeepMobileError {
                         msg: reason.clone(),
                     }
                 }
+                DkgFailure::TranscriptMismatch { participant } => {
+                    return KeepMobileError::DkgTranscriptMismatch {
+                        participant: *participant,
+                    }
+                }
                 _ => {}
             }
         }
@@ -421,6 +436,12 @@ mod tests {
             mobile(DkgFailure::AbortedAfterConfirming { reason: "why".into() }),
             KeepMobileError::DkgAbortedAfterConfirming { msg } if msg == "why"
         ));
+        let mismatch = mobile(DkgFailure::TranscriptMismatch { participant: 3 });
+        assert!(matches!(
+            mismatch,
+            KeepMobileError::DkgTranscriptMismatch { participant: 3 }
+        ));
+        assert!(mismatch.to_string().contains("may have saved the group"));
         for flag in [false, true] {
             let e = KeepMobileError::DkgCanceled {
                 others_may_have_finished: flag,
