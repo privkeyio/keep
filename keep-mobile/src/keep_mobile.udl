@@ -210,6 +210,7 @@ dictionary WalletDescriptorVersions {
     sequence<WalletDescriptorVersionInfo> versions;
     string? legacy_chain_id_hex;
     string? share_chain_id_hex;
+    boolean share_chain_unknown;
     boolean chains_unavailable;
 };
 
