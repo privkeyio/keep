@@ -327,6 +327,20 @@ pub enum DkgFailure {
         /// What went wrong.
         reason: String,
     },
+    /// A participant's confirmation does not match the transcript this device
+    /// derived. A relay or a participant sent different packages to different
+    /// devices, the participant confirmed falsely, or the confirmation is a copy
+    /// from an earlier run. Nothing here tells which.
+    #[error(
+        "the confirmation from participant {participant} does not match this device's DKG \
+         transcript, which does not show who is at fault{}",
+        others_may_have_finished_note(true)
+    )]
+    TranscriptMismatch {
+        /// The index of the participant whose confirmation differs. It is not
+        /// necessarily the one at fault.
+        participant: u16,
+    },
 }
 
 fn timeout_cause(
@@ -382,6 +396,12 @@ mod dkg_failure_tests {
             "Timeout: waiting for x; no relay accepted everything this device sent"
         );
         assert!(text(&[2], &[], false, true).contains("may have finished"));
+    }
+
+    #[test]
+    fn a_transcript_mismatch_warns_that_others_may_have_finished() {
+        let text = DkgFailure::TranscriptMismatch { participant: 2 }.to_string();
+        assert!(text.contains("participant 2") && text.contains("may have finished"));
     }
 }
 
