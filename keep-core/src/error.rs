@@ -305,7 +305,8 @@ pub enum DkgFailure {
         waiting_for: &'static str,
         /// The participants nothing was accepted from.
         missing: Vec<u16>,
-        /// Why a package was refused, by the missing participant that sent it.
+        /// Why a package or confirmation was refused, by the missing participant
+        /// that sent it.
         refused: BTreeMap<u16, String>,
         /// No relay ever accepted something this device had to send in the
         /// round, so other participants may be waiting for it.
@@ -329,7 +330,7 @@ pub enum DkgFailure {
     },
     /// A participant's confirmation does not match the transcript this device
     /// derived. A relay or a participant sent different packages to different
-    /// devices, the participant confirmed falsely, or the confirmation is a copy
+    /// devices, the participant confirmed falsely, or its messages are copies
     /// from an earlier run. Nothing here tells which.
     #[error(
         "the confirmation from participant {participant} does not match this device's DKG \
