@@ -267,7 +267,8 @@ commitments in the transcript is agreeing on the chaincode, and the transcript,
 which is public, reveals nothing about it. A run with `--legacy-chaincode` sends
 no commitment. Participants that disagree on that choice, or on the wire version,
 end the run with the reason. A package signed before the run started never ends
-it, since anyone can republish one.
+it, since anyone can republish one. For the same reason, a confirmation of another
+transcript does not end it if it was signed before its sender's round-1 package.
 
 **Optional private channel (`session_secret`'s only surviving job, if kept).**
 The CLI uses the plaintext group name as the `d` tag (enumerable). Mobile may

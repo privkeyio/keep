@@ -1134,6 +1134,7 @@ pub async fn run_software_dkg(
         .custom_tag(SingleLetterTag::lowercase(Alphabet::D), group.to_string());
 
     let mut participant_pubkeys: HashMap<u16, PublicKey> = HashMap::new();
+    let mut round1_signed_at: HashMap<u16, Timestamp> = HashMap::new();
     let mut round1_done = 0u32;
     let mut seen_round1: HashSet<EventId> = HashSet::new();
     // A round ends only once a relay has accepted our own event too, or a
@@ -1256,6 +1257,7 @@ pub async fn run_software_dkg(
             match session.round1_peer(&wire) {
                 Ok(_) => {
                     participant_pubkeys.insert(wire.sender_index, ev.pubkey);
+                    round1_signed_at.insert(wire.sender_index, ev.created_at);
                     refused.remove(&wire.sender_index);
                     round1_pkgs.insert(wire.sender_index, peer_pkg);
                     round1_done += 1;
@@ -1462,6 +1464,7 @@ pub async fn run_software_dkg(
     // so the finalized certificate is transferable to a peer that times out.
     let mut peer_confirmations: BTreeMap<u16, Event> = BTreeMap::new();
     let mut seen_confirm: HashSet<EventId> = HashSet::new();
+    let mut refused: BTreeMap<u16, String> = BTreeMap::new();
     let mut confirm_sent = false;
     // A peer can finish once it holds our confirmation, and one a relay did not
     // acknowledge may still have reached it.
@@ -1511,7 +1514,7 @@ pub async fn run_software_dkg(
             return Err(dkg_failed(DkgFailure::TimedOut {
                 waiting_for: "peer group-key confirmations (possible relay equivocation)",
                 missing: missing(&|idx| confirmed_indices.contains(idx)),
-                refused: BTreeMap::new(),
+                refused,
                 send_incomplete: !confirm_sent,
                 others_may_have_finished: true,
             }));
@@ -1539,12 +1542,41 @@ pub async fn run_software_dkg(
             if !roster.authenticates(sender_idx, &ev.pubkey, "group-key confirmation") {
                 continue;
             }
-            if accept_group_key_confirmation(
+            let newly_confirmed = match accept_group_key_confirmation(
                 &our_transcript_hex,
                 sender_idx,
                 &ev.content,
                 &mut confirmed_indices,
-            )? {
+            ) {
+                Ok(newly_confirmed) => newly_confirmed,
+                // A participant confirms only after its round 1, so one signed
+                // before that is from an earlier run and anyone can republish
+                // it. Both dates are from that participant's clock, so it does
+                // not have to agree with ours.
+                Err(_)
+                    if round1_signed_at
+                        .get(&sender_idx)
+                        .is_some_and(|round1| ev.created_at < *round1) =>
+                {
+                    tracing::warn!(
+                        index = sender_idx,
+                        "Ignoring a DKG confirmation signed before that participant's round 1"
+                    );
+                    if !confirmed_indices.contains(&sender_idx) {
+                        refused.insert(
+                            sender_idx,
+                            format!(
+                                "a confirmation from participant {sender_idx} that does not match \
+                                 was signed before its round 1 package"
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if newly_confirmed {
+                refused.remove(&sender_idx);
                 peer_confirmations.insert(sender_idx, ev.clone());
                 progress.phase(DkgPhase::Confirming {
                     confirmed: confirmed_indices.len() as u16,
@@ -3570,6 +3602,182 @@ mod tests {
         // Neither side may believe it finalized a live group the other joined.
         for (r, participant) in [(r1, 2), (r2, 1)] {
             assert_eq!(failure(r), DkgFailure::TranscriptMismatch { participant });
+        }
+    }
+
+    /// Anyone can republish a confirmation recorded in an earlier run of the
+    /// same roster. It does not end a later run, and is named only when that
+    /// participant's own never arrives. One signed since its round 1 does.
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_confirmation_does_not_end_a_run() {
+        let keys = mesh_keys(2);
+        let roster = mesh_roster(&keys, 2, [0x23; 32]);
+        let confirmation = |created_at| {
+            [
+                ("d", "g"),
+                ("dkg_mode", DKG_MODE_SOFTWARE_V1),
+                ("sender_index", "2"),
+            ]
+            .into_iter()
+            .fold(
+                EventBuilder::new(Kind::Custom(DKG_KIND_CONFIRM), "00".repeat(32)),
+                |b, (name, value)| {
+                    b.tag(Tag::custom(TagKind::custom(name), vec![value.to_string()]))
+                },
+            )
+            .custom_created_at(created_at)
+            .sign_with_keys(&keys[1])
+            .unwrap()
+        };
+        let old = confirmation(Timestamp::now() - Duration::from_secs(30));
+        let current = confirmation(Timestamp::now() + Duration::from_secs(30));
+        let to = Duration::from_secs(300);
+
+        let bus = MeshBus::default();
+        bus.preload(old.clone());
+        let (r1, r2) = tokio::join!(
+            run_party(&bus, &keys[0], &roster, "g", 1, to),
+            run_party(&bus, &keys[1], &roster, "g", 2, to),
+        );
+        assert_eq!(
+            r1.unwrap().result.group_pubkey,
+            r2.unwrap().result.group_pubkey
+        );
+
+        // The participant's clock is an hour ahead, so a confirmation from its
+        // earlier run can carry a date after this run started.
+        let bus = MeshBus::default();
+        bus.preload(current.clone());
+        let ahead = ClockAhead {
+            inner: MeshTransport { bus: bus.clone() },
+            keys: keys[1].clone(),
+        };
+        let mut session = SoftwareDkgSession::init(2, 2, 2).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (r1, r2) = tokio::join!(
+            run_party(&bus, &keys[0], &roster, "g", 1, to),
+            run_software_dkg(
+                &mut session,
+                &ahead,
+                &keys[1],
+                &roster,
+                "g",
+                2,
+                to,
+                &cancel,
+                &NoopProgress,
+            ),
+        );
+        r1.unwrap();
+        r2.unwrap();
+
+        let bus = MeshBus::default();
+        bus.preload(old.clone());
+        let silent = SilentIn {
+            inner: MeshTransport { bus: bus.clone() },
+            kind: Kind::Custom(DKG_KIND_CONFIRM),
+        };
+        let mut session = SoftwareDkgSession::init(2, 2, 2).unwrap();
+        let cancel = AtomicBool::new(false);
+        let to = Duration::from_secs(5);
+        let (r1, _) = tokio::join!(
+            run_party(&bus, &keys[0], &roster, "g", 1, to),
+            run_software_dkg(
+                &mut session,
+                &silent,
+                &keys[1],
+                &roster,
+                "g",
+                2,
+                to,
+                &cancel,
+                &NoopProgress,
+            ),
+        );
+        match failure(r1) {
+            DkgFailure::TimedOut {
+                missing,
+                refused,
+                others_may_have_finished: true,
+                ..
+            } => {
+                assert_eq!(missing, vec![2]);
+                assert!(refused.into_keys().eq([2]));
+            }
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+
+        let bus = MeshBus::default();
+        bus.preload(current);
+        let (r1, _) = tokio::join!(
+            run_party(&bus, &keys[0], &roster, "g", 1, to),
+            run_party(&bus, &keys[1], &roster, "g", 2, to),
+        );
+        assert_eq!(
+            failure(r1),
+            DkgFailure::TranscriptMismatch { participant: 2 }
+        );
+
+        // Participant 2 confirms after the replay and 3 never does, so only 3
+        // is named.
+        let keys = mesh_keys(3);
+        let roster = mesh_roster(&keys, 2, [0x24; 32]);
+        let bus = MeshBus::default();
+        bus.preload(old);
+        let silent = SilentIn {
+            inner: MeshTransport { bus: bus.clone() },
+            kind: Kind::Custom(DKG_KIND_CONFIRM),
+        };
+        let mut session = SoftwareDkgSession::init(2, 3, 3).unwrap();
+        let to = Duration::from_secs(5);
+        let (r1, _, _) = tokio::join!(
+            run_party(&bus, &keys[0], &roster, "g", 1, to),
+            run_party(&bus, &keys[1], &roster, "g", 2, to),
+            run_software_dkg(
+                &mut session,
+                &silent,
+                &keys[2],
+                &roster,
+                "g",
+                3,
+                to,
+                &cancel,
+                &NoopProgress,
+            ),
+        );
+        match failure(r1) {
+            DkgFailure::TimedOut {
+                missing, refused, ..
+            } => {
+                assert_eq!(missing, vec![3]);
+                assert!(refused.is_empty(), "{refused:?}");
+            }
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+    }
+
+    /// Dates everything it sends an hour ahead.
+    struct ClockAhead {
+        inner: MeshTransport,
+        keys: Keys,
+    }
+
+    impl DkgTransport for ClockAhead {
+        fn send_event<'a>(&'a self, event: &'a Event) -> DkgBoxFuture<'a, Result<()>> {
+            let dated = EventBuilder::new(event.kind, &event.content)
+                .tags(event.tags.clone())
+                .custom_created_at(event.created_at + Duration::from_secs(3600))
+                .sign_with_keys(&self.keys)
+                .unwrap();
+            Box::pin(async move { self.inner.send_event(&dated).await })
+        }
+
+        fn fetch_events(
+            &self,
+            filter: Filter,
+            timeout: Duration,
+        ) -> DkgBoxFuture<'_, Result<Vec<Event>>> {
+            self.inner.fetch_events(filter, timeout)
         }
     }
 

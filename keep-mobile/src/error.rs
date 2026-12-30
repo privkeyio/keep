@@ -139,10 +139,11 @@ pub enum KeepMobileError {
     DkgLegacyChaincode { participant: u16 },
 
     /// A DKG round did not complete in time. `missing` lists the participants
-    /// nothing was accepted from, and `refused` those of them a package was
-    /// refused from: an invalid one, one from another version of Keep, or a copy
-    /// from an earlier run. With `send_incomplete`, no relay accepted something
-    /// this device had to send, so the others may be waiting for it.
+    /// nothing was accepted from, and `refused` those of them a package or
+    /// confirmation was refused from: an invalid one, one from another version
+    /// of Keep, or a copy from an earlier run. With `send_incomplete`, no relay
+    /// accepted something this device had to send, so the others may be waiting
+    /// for it.
     /// With `others_may_have_finished`, other devices may have stored the group
     /// although this one holds no share of it. Otherwise no device stored
     /// anything.
