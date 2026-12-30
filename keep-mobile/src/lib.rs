@@ -2505,6 +2505,12 @@ impl KeepMobile {
                     .into(),
             });
         }
+        // With no marker, a secret is what a cleanup or discard failed to delete,
+        // or a stash cut short before its marker. Recovery needs the marker, so
+        // neither can be recovered.
+        if let Err(e) = persistence::delete_if_present(&self.storage, DKG_PENDING_SECRET_KEY) {
+            tracing::warn!("failed to sweep a leftover pending DKG secret: {e}");
+        }
 
         // Load this device's pending subkey (from `frost_dkg_begin`) and rebuild
         // its keypair. Clone (don't consume) here so a preflight failure below
@@ -7702,7 +7708,7 @@ impl KeepMobile {
         // vault unlock. Write the auth-gated secret first, then the
         // non-sensitive marker: the marker is what gates recovery, so a
         // half-write that leaves a secret without a marker is the safe
-        // failure (invisible, overwritten by the next run) rather than a
+        // failure (invisible, swept by the next run) rather than a
         // marker pointing at a secret that never landed. Best-effort — if
         // the stash write fails the import below still gets its chance.
         let secret = persistence::PendingDkgSecret {
@@ -15720,6 +15726,7 @@ mod dkg_pending_share_tests {
         active: StdMutex<Option<String>>,
         fail_shares: AtomicBool,
         fail_all: AtomicBool,
+        fail_delete_of: StdMutex<Option<&'static str>>,
     }
 
     impl SecureStorage for FailingShareStorage {
@@ -15773,6 +15780,11 @@ mod dkg_pending_share_tests {
             }
         }
         fn delete_share_by_key(&self, key: String) -> Result<(), KeepMobileError> {
+            if *self.fail_delete_of.lock().unwrap() == Some(key.as_str()) {
+                return Err(KeepMobileError::StorageError {
+                    msg: "simulated failed delete".into(),
+                });
+            }
             self.data.lock().unwrap().remove(&key);
             Ok(())
         }
@@ -15985,6 +15997,40 @@ mod dkg_pending_share_tests {
             mobile.get_active_share().is_some(),
             "the recovered share must be stored and active"
         );
+    }
+
+    // Clearing the stash can fail at either record. A stash still reported as
+    // pending must be recoverable, and a retry must clear what is left.
+    #[test]
+    fn a_failed_stash_cleanup_never_leaves_a_marker_without_its_secret() {
+        for failing in [DKG_PENDING_MARKER_KEY, DKG_PENDING_SECRET_KEY] {
+            let storage = Arc::new(FailingShareStorage::default());
+            let mobile = KeepMobile::new(storage.clone() as Arc<dyn SecureStorage>).unwrap();
+            let result = DkgResult {
+                group_pubkey: "deadbeef".into(),
+                share_export: share_export("pass", "share"),
+            };
+
+            *storage.fail_delete_of.lock().unwrap() = Some(failing);
+            mobile
+                .store_finished_dkg(result, &Zeroizing::new("pass".into()), "share".into())
+                .expect("the share is stored even if the stash is not cleared");
+            assert!(mobile.discard_pending_dkg_share().is_err(), "{failing}");
+            let pending = mobile.pending_dkg_share().unwrap().is_some();
+            assert_eq!(pending, failing == DKG_PENDING_MARKER_KEY);
+
+            *storage.fail_delete_of.lock().unwrap() = None;
+            if pending {
+                mobile
+                    .recover_dkg_share(None)
+                    .expect("a pending stash still has its secret");
+            } else {
+                mobile.discard_pending_dkg_share().unwrap();
+            }
+            let data = storage.data.lock().unwrap();
+            assert!(!data.contains_key(DKG_PENDING_MARKER_KEY), "{failing}");
+            assert!(!data.contains_key(DKG_PENDING_SECRET_KEY), "{failing}");
+        }
     }
 
     // `frost_cancel_dkg` must target a run by id: a stale id for a run that has
@@ -16499,6 +16545,62 @@ mod dkg_pending_share_tests {
 
         // The prior stash is untouched and still recoverable.
         assert!(mobile.pending_dkg_share().unwrap().is_some());
+    }
+
+    // A secret left without its marker is swept before a run. One that is still
+    // pending, or whose marker cannot be read, is not.
+    #[test]
+    fn a_run_sweeps_only_a_secret_that_nothing_points_at() {
+        struct NoopProgress;
+        impl dkg::DkgProgressCallback for NoopProgress {
+            fn on_progress(&self, _: DkgProgressUpdate) {}
+        }
+        for marker in ["missing", "valid", "corrupt"] {
+            let storage = Arc::new(FailingShareStorage::default());
+            let mobile = KeepMobile::new(storage.clone() as Arc<dyn SecureStorage>).unwrap();
+            stash_passphrase_protected(
+                &(storage.clone() as Arc<dyn SecureStorage>),
+                &share_export("pass", "prior"),
+                "prior",
+                "abc123",
+            );
+            if marker == "missing" {
+                *storage.fail_delete_of.lock().unwrap() = Some(DKG_PENDING_SECRET_KEY);
+                assert!(mobile.discard_pending_dkg_share().is_err());
+                *storage.fail_delete_of.lock().unwrap() = None;
+            }
+            if marker == "corrupt" {
+                *storage
+                    .data
+                    .lock()
+                    .unwrap()
+                    .get_mut(DKG_PENDING_MARKER_KEY)
+                    .unwrap() = b"not valid json".to_vec();
+            }
+            let config = DkgConfig {
+                group_name: "new-group".into(),
+                threshold: 2,
+                participants: 3,
+                our_index: 1,
+                relays: Vec::new(),
+                roster: Vec::new(),
+            };
+            mobile
+                .frost_run_dkg(
+                    config,
+                    "new-share".into(),
+                    "pass".into(),
+                    30,
+                    Arc::new(NoopProgress),
+                )
+                .expect_err("the run must not start");
+            let kept = storage
+                .data
+                .lock()
+                .unwrap()
+                .contains_key(DKG_PENDING_SECRET_KEY);
+            assert_eq!(kept, marker != "missing", "{marker}");
+        }
     }
 
     // A corrupt stash must surface as an error, not be masked as "nothing

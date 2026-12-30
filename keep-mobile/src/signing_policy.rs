@@ -642,7 +642,7 @@ struct UsageWindow {
 /// Persistence backend for the per-package velocity counters and cooling-off
 /// state, so they survive a keep restart (a reboot, OS-kill, or upgrade). A
 /// simple string key/value store; the Android side backs it with the encrypted
-/// `nip55_auto_signing` prefs.
+/// `nip55_rate_limiter` prefs.
 #[uniffi::export(with_foreign)]
 pub trait SigningRateLimiterStorage: Send + Sync {
     /// Read `key`. `Absent` and `Unavailable` must not be conflated: a counter

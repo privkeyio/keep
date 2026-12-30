@@ -230,7 +230,8 @@ fn permission_expired(
 /// kind); `generic` is the kind-agnostic row. A non-sensitive kind falls back
 /// to the generic grant; a sensitive kind never does (it must be granted
 /// per-kind). `None` means "no standing decision -- prompt the user". An `Allow`
-/// is not final: the `Manual` sign policy still prompts. Mirrors
+/// is not final: the `Manual` sign policy still prompts, except for
+/// `GetPublicKey`. Mirrors
 /// `PermissionStore.getPermissionDecision`.
 #[uniffi::export]
 pub fn nip55_resolve_decision(
