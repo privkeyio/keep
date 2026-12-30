@@ -2058,7 +2058,7 @@ impl KfpNode {
         // Cheap size cap BEFORE the expensive unwrap. Our transport pubkey is
         // deterministically derivable from the public group data, so anyone with the
         // group npub can address `kind:1059` floods at us; each would otherwise force
-        // a full ECDH + NIP-44 decrypt + two Schnorr verifies in `extract_rumor` on
+        // up to two ECDH + NIP-44 decrypts and a Schnorr verify in `extract_rumor` on
         // the serial notification loop. A real beacon wraps a tiny rumor, so it is far
         // under this bound; an oversized payload is rejected here for the cost of a
         // length check. (Full unauthenticated-flood rate limiting is tracked
@@ -2068,8 +2068,8 @@ impl KfpNode {
             return Ok(());
         }
         // Unwrap with our keys (the wrap is addressed to us). `extract_rumor`
-        // decrypts the gift wrap + seal and verifies both signatures, returning the
-        // seal author (`sender`) and the inner rumor.
+        // decrypts the gift wrap + seal and verifies the seal's signature, returning
+        // the seal author (`sender`) and the inner rumor.
         let unwrapped = match nostr_sdk::nips::nip59::extract_rumor(&self.keys, event).await {
             Ok(u) => u,
             Err(_) => return Ok(()),
@@ -3108,6 +3108,12 @@ impl KfpNode {
             debug!(from = %event.pubkey, "Rejecting message from a sender that has not announced");
             return Err(FrostNetError::UntrustedPeer(event.pubkey.to_string()));
         }
+
+        // The relay pool skips this check for any event claiming an id it has
+        // already verified, so a relay can alter an event it delivered before.
+        event
+            .verify()
+            .map_err(|e| FrostNetError::Nostr(format!("relay event refused: {e}")))?;
 
         let msg = match KfpEventBuilder::decrypt_message(&self.keys, event) {
             Ok(m) => m,
@@ -4246,6 +4252,32 @@ mod tests {
             node.peers.read().get_peer(2).map(|p| p.pubkey),
             Some(peer_keys.public_key())
         );
+    }
+
+    #[tokio::test]
+    async fn an_event_altered_after_signing_is_refused() {
+        let (node, others) = member_test_node(false).await;
+        let (secret, verifying) = share_secrets(&others[0]);
+        let mut event = KfpEventBuilder::announcement(
+            &Keys::generate(),
+            &node.group_pubkey,
+            2,
+            &secret,
+            &verifying,
+            None,
+            Timestamp::now().as_secs(),
+            None,
+            &[],
+            Vec::new(),
+        )
+        .unwrap();
+        event.created_at = event.created_at + Duration::from_secs(1);
+        let result = node.handle_event(&event).await;
+        assert!(
+            matches!(&result, Err(FrostNetError::Nostr(_))),
+            "expected an altered event to be refused, got {result:?}"
+        );
+        assert!(node.peers.read().get_peer(2).is_none());
     }
 
     #[tokio::test]

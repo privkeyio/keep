@@ -359,6 +359,13 @@ fn capture_policy_from_announces(
         if event.content.len() > keep_frost_net::MAX_MESSAGE_SIZE {
             continue;
         }
+        // The proof-of-share below does not cover the TPM evidence, only the
+        // event signature does, and the relay pool skips that check for any event
+        // claiming an id it has already verified.
+        if event.verify().is_err() {
+            out.warn("ignoring an announce that does not match its signature");
+            continue;
+        }
         let payload = match keep_frost_net::KfpMessage::from_json(&event.content) {
             Ok(keep_frost_net::KfpMessage::Announce(p)) => p,
             _ => continue,
@@ -1035,6 +1042,37 @@ mod tests {
                 .expect("a valid announce after an oversized event must still be captured");
         assert_eq!(config.peer.len(), 1);
         assert_eq!(config.peer[0].index, 2);
+    }
+
+    // The evidence is outside the proof-of-share, and its nonce holds only public
+    // values, so a relay can attest them with a TPM of its own.
+    #[test]
+    fn capture_ignores_evidence_swapped_into_a_signed_announce() {
+        let group = [7u8; 32];
+        let announce = |pcrs: Vec<String>| {
+            attested_event(
+                &group,
+                2,
+                1_700_000_000,
+                pcrs,
+                signed_share(&group, 2, 1_700_000_000),
+            )
+        };
+        let mut other_pcrs = default_pcrs();
+        other_pcrs[0] = "ee".repeat(32);
+
+        let other = announce(other_pcrs);
+        let mut swapped = announce(default_pcrs());
+        swapped.content = other.content.clone();
+
+        let out = Output::new();
+        assert!(
+            capture_policy_from_announces(&out, &group, &[other], &Default::default()).is_ok(),
+            "the evidence is valid apart from who signed the announce"
+        );
+        assert!(
+            capture_policy_from_announces(&out, &group, &[swapped], &Default::default()).is_err()
+        );
     }
 
     #[test]

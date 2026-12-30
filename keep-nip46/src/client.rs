@@ -684,6 +684,15 @@ impl Nip46Client {
                 continue;
             }
 
+            // The relay pool skips this check for any event claiming an id it
+            // has already verified. Both sides share one encryption key, so
+            // without it a relay could return this client's own request as the
+            // signer's response.
+            if event.verify().is_err() {
+                warn!("NIP-46 response does not match its signature, ignoring");
+                continue;
+            }
+
             let plaintext = match nip44::decrypt(
                 self.client_keys.secret_key(),
                 &event.pubkey,
@@ -730,6 +739,56 @@ fn append_json_string(buf: &mut Zeroizing<String>, value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Both sides of a NIP-46 session encrypt with the same key, so a client's
+    // own request decrypts as if the signer had sent it, and it carries the id
+    // the client is waiting for.
+    #[tokio::test]
+    async fn a_request_returned_as_the_signers_response_is_ignored() {
+        let client_keys = Keys::generate();
+        let signer_keys = Keys::generate();
+        let client = Nip46Client {
+            signer_pubkey: signer_keys.public_key(),
+            relays: Vec::new(),
+            secret: None,
+            client_keys: client_keys.clone(),
+            client: Client::default(),
+        };
+        let seal = |from: &Keys, to: &Keys, body: &str| {
+            let content = nip44::encrypt(
+                from.secret_key(),
+                &to.public_key(),
+                body,
+                nip44::Version::V2,
+            )
+            .unwrap();
+            EventBuilder::new(Kind::NostrConnect, content)
+                .sign_with_keys(from)
+                .unwrap()
+        };
+        let mut reflected = seal(
+            &client_keys,
+            &signer_keys,
+            r#"{"id":"1","method":"register_wallet","params":[]}"#,
+        );
+        reflected.pubkey = signer_keys.public_key();
+        let genuine = seal(&signer_keys, &client_keys, r#"{"id":"1","result":"ok"}"#);
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        for event in [reflected, genuine] {
+            tx.send(RelayPoolNotification::Event {
+                relay_url: RelayUrl::parse("wss://relay.example.com").unwrap(),
+                subscription_id: SubscriptionId::generate(),
+                event: Box::new(event),
+            })
+            .unwrap();
+        }
+        let response = client
+            .wait_for_response("1", &mut rx, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(response.result.as_deref(), Some("ok"));
+    }
 
     #[test]
     fn validate_register_wallet_args_accepts_multipath() {
