@@ -261,16 +261,22 @@ pub struct WalletDescriptorVersions {
     pub versions: Vec<WalletDescriptorVersionInfo>,
     /// Hex id of the legacy wallet chain, set when the co-signer signs on it
     /// because no stored version is a BIP-86 wallet, including when the group
-    /// has no stored version.
+    /// has no stored version. Not set with `share_chain_unknown`, since the
+    /// share may carry its own chain instead.
     pub legacy_chain_id_hex: Option<String>,
-    /// Hex id of the wallet chain stored with the running co-signer's own
-    /// share, which it also signs on, when that chain is not already a
-    /// version's or the legacy one. Taken from the chains the node resolves
-    /// at call time: `None` when no node is running, when it runs for another
-    /// group, when its share carries no chain, or when it resolves no chain
-    /// (as when the chains are unavailable). Query again after the node
-    /// starts or stops.
+    /// Hex id of the wallet chain stored with the group's share, which the
+    /// co-signer also signs on, when that chain is not already a version's or
+    /// the legacy one. Taken from the running co-signer of the group,
+    /// otherwise from the stored share. `None` when the share carries no
+    /// chain, when it could not be read (see `share_chain_unknown`), or when
+    /// the chains are unavailable. Query again after the node starts or stops.
     pub share_chain_id_hex: Option<String>,
+    /// True when no co-signer runs for the group and the share stored for it
+    /// could not be read, so its own chain is not known. Unless
+    /// `chains_unavailable` is also set, the versions' chains are still named.
+    /// A locked share and a damaged one look the same here, so this says
+    /// nothing about whether this device can sign.
+    pub share_chain_unknown: bool,
     /// True when the stored versions leave the wallet chains unknown: some
     /// name a network that does not parse and none of the rest is a BIP-86
     /// wallet. The co-signer then refuses every derived signing request for
