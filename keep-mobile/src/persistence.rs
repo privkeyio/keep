@@ -1917,15 +1917,21 @@ pub(crate) fn delete_pending_dkg_stash(
     marker_key: &str,
     secret_key: &str,
 ) -> Result<(), KeepMobileError> {
-    // Delete the secret first: the marker is what gates "is anything pending?",
-    // so an orphaned secret (marker gone, secret left) is the safe failure — it
-    // is invisible and overwritten by the next run — whereas an orphaned marker
-    // would refuse new runs while pointing at a secret that is already gone.
-    match storage.delete_share_by_key(secret_key.into()) {
-        Ok(()) | Err(KeepMobileError::StorageNotFound) => {}
-        Err(e) => return Err(e),
-    }
-    match storage.delete_share_by_key(marker_key.into()) {
+    // Delete the marker first: it is what gates "is anything pending?". If that
+    // fails, the stash is still whole and recovery finishes it. The other way
+    // round would leave a marker that refuses new runs while pointing at a
+    // secret that is already gone, or keep a discard from ever unblocking them
+    // when the secret's storage cannot be opened. A secret left alone is never
+    // read, and `frost_run_dkg` sweeps it.
+    delete_if_present(storage, marker_key)?;
+    delete_if_present(storage, secret_key)
+}
+
+pub(crate) fn delete_if_present(
+    storage: &Arc<dyn SecureStorage>,
+    key: &str,
+) -> Result<(), KeepMobileError> {
+    match storage.delete_share_by_key(key.into()) {
         Ok(()) | Err(KeepMobileError::StorageNotFound) => Ok(()),
         Err(e) => Err(e),
     }
