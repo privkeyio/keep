@@ -137,7 +137,7 @@ jobs:
       # otherwise a compile break or test regression in the enclave signer/policy code
       # would not be caught by CI.
       - if: matrix.os == 'ubuntu-latest'
-        run: cargo test --manifest-path keep-enclave/enclave/Cargo.toml
+        run: cargo test --locked --manifest-path keep-enclave/enclave/Cargo.toml
       # The MCP agent surface is behind the non-default `mcp` feature, so the
       # workspace test run above never compiles it; run its tests explicitly.
       - run: cargo test -p keep-agent --features mcp --lib

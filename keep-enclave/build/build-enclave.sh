@@ -37,7 +37,8 @@ fi
 
 echo "Verifying binary checksums..."
 cd "$BUILD_DIR"
-if ! sha256sum -c checksums.sha256 --ignore-missing 2>/dev/null; then
+# checksums.sha256 lists the paths inside the image, so check the same names here.
+if ! sed 's#  /.*/#  #' checksums.sha256 | sha256sum -c -; then
     echo "Error: Binary checksum verification failed"
     echo "Expected checksums from checksums.sha256:"
     grep -v "^#" checksums.sha256
