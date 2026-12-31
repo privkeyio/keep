@@ -2,7 +2,7 @@
 
 Reproducible builds allow anyone to verify that a binary was built from a specific source commit.
 
-The Linux x86_64 release binaries (`keep`, `keep-desktop` and `keep-web`) are built this way. The macOS and Windows binaries are built natively on their own runners and are not reproducible.
+The Linux x86_64 release binaries (`keep`, `keep-desktop` and `keep-web`) are built this way. The macOS and Windows binaries are built on GitHub's macOS and Windows runners and are not reproducible.
 
 ## Requirements
 
