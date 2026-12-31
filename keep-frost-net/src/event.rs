@@ -639,8 +639,8 @@ impl KfpEventBuilder {
 }
 
 /// Verify a duress beacon UNWRAPPED from a NIP-59 gift wrap (via
-/// [`nostr_sdk::nips::nip59::extract_rumor`], which already decrypts and verifies
-/// the gift-wrap + seal signatures). `sender` is the seal author; `rumor` the
+/// [`nostr_sdk::nips::nip59::extract_rumor`], which already decrypts both
+/// layers and verifies the seal's signature). `sender` is the seal author; `rumor` the
 /// inner payload event. Checks the seal author is the pinned beacon pubkey, the
 /// rumor is a `DuressBeacon` for `group_pubkey`, and it is fresh. Replay dedup is
 /// the caller's job; this only bounds the window.

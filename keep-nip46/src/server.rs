@@ -205,14 +205,28 @@ const REQUEST_CLOCK_SKEW_SECS: u64 = 30;
 /// this soon after it.
 const REQUEST_FUTURE_SKEW_SECS: u64 = 120;
 
-/// Whether a request is dated before a bunker that started serving at `since`
-/// began, or too far ahead of `now`.
-fn is_out_of_window(event: &Event, since: Timestamp, now: Timestamp) -> bool {
-    event.created_at < since || is_too_far_ahead(event, now)
+/// What to do with a request, given that serving started at `since`.
+#[derive(Debug, PartialEq)]
+enum Admission {
+    Serve,
+    TooFarAhead,
+    BeforeStart,
+    BadSignature,
 }
 
-fn is_too_far_ahead(event: &Event, now: Timestamp) -> bool {
-    event.created_at > now + std::time::Duration::from_secs(REQUEST_FUTURE_SKEW_SECS)
+/// The relay pool skips the signature check for any event claiming an id it has
+/// already verified, so without the one here a relay could put a new date on an
+/// old request.
+fn admit(event: &Event, since: Timestamp, now: Timestamp) -> Admission {
+    if event.created_at > now + std::time::Duration::from_secs(REQUEST_FUTURE_SKEW_SECS) {
+        Admission::TooFarAhead
+    } else if event.created_at < since {
+        Admission::BeforeStart
+    } else if event.verify().is_err() {
+        Admission::BadSignature
+    } else {
+        Admission::Serve
+    }
 }
 
 fn relay_options(proxy: Option<SocketAddr>) -> nostr_sdk::RelayOptions {
@@ -728,24 +742,28 @@ impl Server {
         let mut scheduler = crate::scheduler::AppScheduler::new(serve);
 
         let ended = drive_notifications(self.client.notifications(), |notification| {
-            if let RelayPoolNotification::Event { event, .. } = notification {
-                // `since` is checked here as well as in the filter: the pool
-                // does not hold a relay to it.
-                let now = Timestamp::now();
-                if event.kind == Kind::NostrConnect && is_out_of_window(&event, since, now) {
-                    let app_id = &event.pubkey.to_hex()[..8];
-                    if is_too_far_ahead(&event, now) {
-                        // Most likely a client whose clock is set ahead,
-                        // which otherwise just sees every request hang.
-                        warn!(app_id, "ignoring a NIP-46 request dated too far ahead");
-                    } else {
-                        debug!(
-                            app_id,
-                            "ignoring a NIP-46 request from before this bunker started"
-                        );
-                    }
-                } else if event.kind == Kind::NostrConnect {
-                    scheduler.dispatch(*event);
+            let RelayPoolNotification::Event { event, .. } = notification else {
+                return std::future::ready(());
+            };
+            if event.kind != Kind::NostrConnect {
+                return std::future::ready(());
+            }
+            // `since` is checked here as well as in the filter: the pool does
+            // not hold a relay to it.
+            let app_id = &event.pubkey.to_hex()[..8];
+            match admit(&event, since, Timestamp::now()) {
+                Admission::Serve => scheduler.dispatch(*event),
+                // Most likely a client whose clock is set ahead, which
+                // otherwise just sees every request hang.
+                Admission::TooFarAhead => {
+                    warn!(app_id, "ignoring a NIP-46 request dated too far ahead");
+                }
+                Admission::BeforeStart => debug!(
+                    app_id,
+                    "ignoring a NIP-46 request from before this bunker started"
+                ),
+                Admission::BadSignature => {
+                    warn!("ignoring a NIP-46 request that does not match its signature");
                 }
             }
             std::future::ready(())
@@ -1530,10 +1548,23 @@ mod tests {
                 .unwrap()
         };
         let skew = REQUEST_FUTURE_SKEW_SECS;
-        assert!(!is_out_of_window(&at(1_800_000_000), since, now));
-        assert!(is_out_of_window(&at(1_799_999_999), since, now));
-        assert!(!is_out_of_window(&at(1_800_001_000 + skew), since, now));
-        assert!(is_out_of_window(&at(1_800_001_001 + skew), since, now));
+        assert_eq!(admit(&at(1_800_000_000), since, now), Admission::Serve);
+        assert_eq!(
+            admit(&at(1_799_999_999), since, now),
+            Admission::BeforeStart
+        );
+        assert_eq!(
+            admit(&at(1_800_001_000 + skew), since, now),
+            Admission::Serve
+        );
+        assert_eq!(
+            admit(&at(1_800_001_001 + skew), since, now),
+            Admission::TooFarAhead
+        );
+
+        let mut redated = at(1_799_999_999);
+        redated.created_at = since;
+        assert_eq!(admit(&redated, since, now), Admission::BadSignature);
     }
     use super::*;
 

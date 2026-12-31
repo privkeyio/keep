@@ -370,11 +370,9 @@ pub async fn fetch_group_roster(client: &Client, group_id_hex: &str) -> Result<D
 /// an unparseable pubkey, or a group_id hash mismatch. Pure and network-free
 /// so it is unit-testable.
 ///
-/// The roster is only as trustworthy as the event's authorship: this relies
-/// on nostr-sdk verifying the event signature (default in nostr-sdk) so that
-/// `ev.pubkey` is the authenticated author. Every intake site downstream
-/// gates on that pubkey, so if signature verification were ever disabled on
-/// the client the whole authentication scheme would collapse.
+/// The hash binding is what protects the roster: neither the event's author nor
+/// its signature is checked, since anyone may republish the roster a group id
+/// commits to and nobody can publish a different one under it.
 pub fn parse_roster_from_event(ev: &Event, group_id_hex: &str) -> Result<DkgRoster> {
     let mut threshold: Option<u8> = None;
     let mut participants: Option<u8> = None;
@@ -680,6 +678,12 @@ impl ClientTransport {
         }
         let used: usize = seen.iter().map(event_size).sum();
         if used.saturating_add(event_size(&event)) > MAX_BUFFERED_BYTES {
+            return;
+        }
+        // The relay pool skips this check for any event claiming an id it has
+        // already verified, so a relay can alter an event it delivered before.
+        if event.verify().is_err() {
+            tracing::warn!("Ignoring a DKG event that does not match its signature");
             return;
         }
         seen.push(event);
@@ -1806,6 +1810,24 @@ mod tests {
         // Exact repeats collapse.
         t.buffer(&filter, good);
         assert_eq!(t.matching(&filter).len(), 1, "duplicate id was buffered");
+    }
+
+    /// An altered copy of an event is dropped, and does not take the place of
+    /// the genuine one that has the same id.
+    #[test]
+    fn buffer_rejects_an_event_altered_after_signing() {
+        let t = ClientTransport::new(Client::new(make_identity_keys(9)));
+        let filter = Filter::new()
+            .kind(Kind::Custom(DKG_KIND_ROUND1))
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::D), "chan");
+        let genuine = ev_of_kind(DKG_KIND_ROUND1, 1, "chan");
+        let mut altered = genuine.clone();
+        altered.pubkey = make_identity_keys(2).public_key();
+
+        t.buffer(&filter, altered);
+        assert!(t.matching(&filter).is_empty());
+        t.buffer(&filter, genuine.clone());
+        assert_eq!(t.matching(&filter), vec![genuine]);
     }
 
     /// Moving to the next round drops the previous round's events. Without this
@@ -3882,30 +3904,19 @@ mod tests {
     }
 
     /// `count` distinct events of `kind` on channel `group` from one off-roster
-    /// key. Only the ids differ: the coordinator counts distinct ids before any
-    /// other check, so the flood needs no valid signatures.
+    /// key, each validly signed, since the client transport drops any that is not.
     fn flood(kind: u16, group: &str, count: usize) -> Vec<Event> {
-        let template = EventBuilder::new(Kind::Custom(kind), "junk")
-            .tag(Tag::custom(TagKind::custom("d"), vec![group.to_string()]))
-            .tag(Tag::custom(
-                TagKind::custom("dkg_mode"),
-                vec![DKG_MODE_SOFTWARE_V1.to_string()],
-            ))
-            .sign_with_keys(&make_identity_keys(0x77))
-            .unwrap();
-        (0..count as u64)
+        let keys = make_identity_keys(0x77);
+        (0..count)
             .map(|i| {
-                let mut id = [0u8; 32];
-                id[..8].copy_from_slice(&i.to_be_bytes());
-                Event::new(
-                    EventId::from_byte_array(id),
-                    template.pubkey,
-                    template.created_at,
-                    template.kind,
-                    template.tags.iter().cloned(),
-                    template.content.clone(),
-                    template.sig,
-                )
+                EventBuilder::new(Kind::Custom(kind), format!("junk {i}"))
+                    .tag(Tag::custom(TagKind::custom("d"), vec![group.to_string()]))
+                    .tag(Tag::custom(
+                        TagKind::custom("dkg_mode"),
+                        vec![DKG_MODE_SOFTWARE_V1.to_string()],
+                    ))
+                    .sign_with_keys(&keys)
+                    .unwrap()
             })
             .collect()
     }

@@ -136,7 +136,7 @@ impl PendingSession {
 
         let result = tokio::time::timeout(timeout, async {
             while let Some(event) = stream.next().await {
-                if event.kind != Kind::NostrConnect || event.pubkey != self.signer_pubkey {
+                if !is_from_signer(&event, &self.signer_pubkey) {
                     continue;
                 }
                 let Ok(decrypted) = nip44::decrypt(
@@ -507,7 +507,7 @@ impl AgentClient {
 
         let result = tokio::time::timeout(Duration::from_secs(30), async {
             while let Some(event) = stream.next().await {
-                if event.kind != Kind::NostrConnect || event.pubkey != self.signer_pubkey {
+                if !is_from_signer(&event, &self.signer_pubkey) {
                     continue;
                 }
                 let Ok(decrypted) = nip44::decrypt(
@@ -664,6 +664,13 @@ async fn add_proxied_relays(
     added
 }
 
+/// Whether an event is the signer's own answer. Both sides share one encryption
+/// key, so without the signature check a relay could return this client's own
+/// request under the signer's key.
+fn is_from_signer(event: &Event, signer: &PublicKey) -> bool {
+    event.kind == Kind::NostrConnect && event.pubkey == *signer && event.verify().is_ok()
+}
+
 fn generate_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -671,6 +678,24 @@ fn generate_uuid() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_event_the_signer_signed_is_its_answer() {
+        let client = Keys::generate();
+        let signer = Keys::generate();
+        let sign = |kind: Kind, keys: &Keys| EventBuilder::new(kind, "").sign_with_keys(keys);
+        let signer_key = signer.public_key();
+
+        let genuine = sign(Kind::NostrConnect, &signer).unwrap();
+        assert!(is_from_signer(&genuine, &signer_key));
+        let other_kind = sign(Kind::TextNote, &signer).unwrap();
+        assert!(!is_from_signer(&other_kind, &signer_key));
+
+        let mut own_request = sign(Kind::NostrConnect, &client).unwrap();
+        assert!(!is_from_signer(&own_request, &signer_key));
+        own_request.pubkey = signer_key;
+        assert!(!is_from_signer(&own_request, &signer_key));
+    }
 
     #[test]
     fn test_uuid_generation() {
