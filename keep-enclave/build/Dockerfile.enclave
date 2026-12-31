@@ -1,4 +1,4 @@
-FROM rust:1.84-slim AS builder
+FROM rust:1.89.0-slim-bookworm@sha256:d7fc7de78bb8c1469933aeecbf801314d30d7d6e9f0578bba4cfa285bfa37fe6 AS builder
 
 RUN apt-get update && apt-get install -y \
     pkg-config \
@@ -13,7 +13,7 @@ COPY keep-enclave /build/keep-enclave
 COPY Cargo.toml Cargo.lock /build/
 
 WORKDIR /build/keep-enclave/enclave
-RUN cargo build --release
+RUN cargo build --release --locked
 
 FROM public.ecr.aws/amazonlinux/amazonlinux:2023-minimal AS runtime
 
@@ -25,7 +25,7 @@ RUN dnf install -y \
 
 WORKDIR /app
 
-COPY --from=builder /build/keep-enclave/enclave/target/release/keep-enclave-bin /app/keep-enclave
+COPY --from=builder /build/keep-enclave/enclave/target/release/keep-enclave /app/keep-enclave
 COPY keep-enclave/build/entrypoint.sh /app/entrypoint.sh
 
 # AWS Nitro SDK binaries - see keep-enclave/build/README.md for provenance
