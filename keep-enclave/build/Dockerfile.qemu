@@ -9,7 +9,7 @@ COPY keep-enclave /build/keep-enclave
 COPY Cargo.toml Cargo.lock /build/
 
 WORKDIR /build/keep-enclave/enclave
-RUN cargo build --release --features tracing
+RUN cargo build --release --locked --features tracing
 
 FROM debian:trixie-slim AS runtime
 
