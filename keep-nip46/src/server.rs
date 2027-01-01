@@ -725,11 +725,11 @@ impl Server {
             let callbacks = callbacks.clone();
             let served = Arc::clone(&served);
             Box::pin(async move {
-                let connected = handler.is_connected(&event.pubkey).await;
+                let connected = handler.live_apps().await;
                 let seen = served
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .record(&event, connected);
+                    .record(&event, &connected);
                 let app_id = &event.pubkey.to_hex()[..8];
                 match seen {
                     Seen::New => {}

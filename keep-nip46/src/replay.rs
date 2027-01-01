@@ -13,15 +13,19 @@
 // and all other keys share one: a flood from strangers can hold up new connects
 // but not an app already being served.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use nostr_sdk::prelude::{Event, EventId, PublicKey, Timestamp};
 
+use crate::permissions::PermissionManager;
+
 const MAX_PER_APP: usize = 2_000;
 const MAX_STRANGERS: usize = 10_000;
-// More than can be connected at once, since apps come and go.
+// More than can be connected at once, since apps come and go, so there is always
+// a disconnected one to forget.
 const MAX_APPS: usize = 256;
+const _: () = assert!(MAX_APPS > PermissionManager::MAX_CONNECTED_APPS);
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Seen {
@@ -105,13 +109,13 @@ impl ServedRequests {
     }
 
     // Records `event`, whose signature the caller has checked, and says
-    // whether it may be served.
-    pub(crate) fn record(&mut self, event: &Event, connected: bool) -> Seen {
+    // whether it may be served. `connected` is every connected app.
+    pub(crate) fn record(&mut self, event: &Event, connected: &HashSet<PublicKey>) -> Seen {
         let app = event.pubkey;
         if let Some(window) = self.apps.get_mut(&app) {
             return window.record(event);
         }
-        if !connected {
+        if !connected.contains(&app) {
             return self.strangers.record(event);
         }
         // Starts at the strangers' cutoff, as requests from before it may have
@@ -127,19 +131,20 @@ impl ServedRequests {
         let seen = window.record(event);
         // Only now, so that the cutoff it raises does not fall on this app.
         if self.apps.len() >= self.max_apps {
-            self.forget_idlest_app();
+            self.forget_an_app(connected);
         }
         self.apps.insert(app, window);
         seen
     }
 
-    fn forget_idlest_app(&mut self) {
+    // The idlest disconnected app, or the idlest of all if none is.
+    fn forget_an_app(&mut self, connected: &HashSet<PublicKey>) {
         let idlest = self
             .apps
             .iter()
-            .map(|(app, window)| (window.end(), *app))
+            .map(|(app, window)| (connected.contains(app), window.end(), *app))
             .min();
-        if let Some((end, app)) = idlest {
+        if let Some((_, end, app)) = idlest {
             self.apps.remove(&app);
             self.strangers.since = self.strangers.since.max(end);
         }
@@ -160,6 +165,13 @@ mod tests {
             .unwrap()
     }
 
+    fn record(served: &mut ServedRequests, event: &Event, connected: bool) -> Seen {
+        served.record(
+            event,
+            &connected.then_some(event.pubkey).into_iter().collect(),
+        )
+    }
+
     fn requests(per_app: usize, strangers: usize, apps: usize) -> ServedRequests {
         ServedRequests::with_limits(Timestamp::from_secs(START), per_app, strangers, apps)
     }
@@ -172,25 +184,31 @@ mod tests {
             let first = at(&keys, 10, "first");
             // Another request from the same second is not a repeat.
             let second = at(&keys, 10, "second");
-            assert_eq!(served.record(&first, connected), Seen::New);
-            assert_eq!(served.record(&first, connected), Seen::Repeat);
-            assert_eq!(served.record(&second, connected), Seen::New);
-            assert_eq!(served.record(&second, connected), Seen::Repeat);
+            assert_eq!(record(&mut served, &first, connected), Seen::New);
+            assert_eq!(record(&mut served, &first, connected), Seen::Repeat);
+            assert_eq!(record(&mut served, &second, connected), Seen::New);
+            assert_eq!(record(&mut served, &second, connected), Seen::Repeat);
 
             for secs in 20..25 {
-                assert_eq!(served.record(&at(&keys, secs, ""), connected), Seen::New);
-                assert_eq!(served.record(&first, connected), Seen::Forgotten);
-                assert_eq!(served.record(&second, connected), Seen::Forgotten);
+                assert_eq!(
+                    record(&mut served, &at(&keys, secs, ""), connected),
+                    Seen::New
+                );
+                assert_eq!(record(&mut served, &first, connected), Seen::Forgotten);
+                assert_eq!(record(&mut served, &second, connected), Seen::Forgotten);
             }
 
             // Older than all that is remembered, so forgotten again at once.
             let mut served = requests(2, 2, 2);
             for secs in [20, 21] {
-                assert_eq!(served.record(&at(&keys, secs, ""), connected), Seen::New);
+                assert_eq!(
+                    record(&mut served, &at(&keys, secs, ""), connected),
+                    Seen::New
+                );
             }
             let late = at(&keys, 15, "late");
-            assert_eq!(served.record(&late, connected), Seen::New);
-            assert_eq!(served.record(&late, connected), Seen::Forgotten);
+            assert_eq!(record(&mut served, &late, connected), Seen::New);
+            assert_eq!(record(&mut served, &late, connected), Seen::Forgotten);
         }
     }
 
@@ -199,18 +217,18 @@ mod tests {
         let app = Keys::generate();
         let other_app = Keys::generate();
         let mut served = requests(2, 2, 2);
-        assert_eq!(served.record(&at(&app, 0, ""), true), Seen::New);
+        assert_eq!(record(&mut served, &at(&app, 0, ""), true), Seen::New);
 
         for n in 0..10 {
             let stranger = Keys::generate();
-            served.record(&at(&stranger, 120, ""), false);
-            served.record(&at(&other_app, 120, &n.to_string()), true);
+            record(&mut served, &at(&stranger, 120, ""), false);
+            record(&mut served, &at(&other_app, 120, &n.to_string()), true);
         }
         assert_eq!(
-            served.record(&at(&Keys::generate(), 1, ""), false),
+            record(&mut served, &at(&Keys::generate(), 1, ""), false),
             Seen::Forgotten
         );
-        assert_eq!(served.record(&at(&app, 1, ""), true), Seen::New);
+        assert_eq!(record(&mut served, &at(&app, 1, ""), true), Seen::New);
     }
 
     #[test]
@@ -219,21 +237,21 @@ mod tests {
         let connect = at(&app, 10, "connect");
 
         let mut served = requests(2, 2, 2);
-        assert_eq!(served.record(&connect, false), Seen::New);
-        assert_eq!(served.record(&connect, true), Seen::Repeat);
-        assert_eq!(served.record(&at(&app, 11, ""), true), Seen::New);
+        assert_eq!(record(&mut served, &connect, false), Seen::New);
+        assert_eq!(record(&mut served, &connect, true), Seen::Repeat);
+        assert_eq!(record(&mut served, &at(&app, 11, ""), true), Seen::New);
         for secs in 20..23 {
-            served.record(&at(&Keys::generate(), secs, ""), false);
+            record(&mut served, &at(&Keys::generate(), secs, ""), false);
         }
-        assert_eq!(served.record(&connect, true), Seen::Repeat);
+        assert_eq!(record(&mut served, &connect, true), Seen::Repeat);
 
         // Also when strangers pushed it out before the app's next request.
         let mut served = requests(2, 2, 2);
-        assert_eq!(served.record(&connect, false), Seen::New);
+        assert_eq!(record(&mut served, &connect, false), Seen::New);
         for secs in 20..23 {
-            served.record(&at(&Keys::generate(), secs, ""), false);
+            record(&mut served, &at(&Keys::generate(), secs, ""), false);
         }
-        assert_eq!(served.record(&connect, true), Seen::Forgotten);
+        assert_eq!(record(&mut served, &connect, true), Seen::Forgotten);
     }
 
     #[test]
@@ -242,7 +260,7 @@ mod tests {
         let mut served = requests(2, 2, 2);
         for (keys, secs) in apps.iter().zip([10, 20, 30]) {
             for secs in [secs, secs + 1] {
-                assert_eq!(served.record(&at(keys, secs, ""), true), Seen::New);
+                assert_eq!(record(&mut served, &at(keys, secs, ""), true), Seen::New);
             }
         }
         assert_eq!(served.apps.len(), 2);
@@ -250,7 +268,7 @@ mod tests {
         for connected in [false, true] {
             for secs in [10, 11] {
                 let replay = at(&apps[0], secs, "");
-                assert_eq!(served.record(&replay, connected), Seen::Forgotten);
+                assert_eq!(record(&mut served, &replay, connected), Seen::Forgotten);
             }
         }
     }
@@ -260,10 +278,25 @@ mod tests {
         let app = Keys::generate();
         let mut served = requests(2, 2, 2);
         for _ in 0..2 {
-            served.record(&at(&Keys::generate(), 120, ""), true);
+            record(&mut served, &at(&Keys::generate(), 120, ""), true);
         }
-        assert_eq!(served.record(&at(&app, 1, ""), true), Seen::New);
-        assert_eq!(served.record(&at(&app, 2, ""), true), Seen::New);
+        assert_eq!(record(&mut served, &at(&app, 1, ""), true), Seen::New);
+        assert_eq!(record(&mut served, &at(&app, 2, ""), true), Seen::New);
+    }
+
+    #[test]
+    fn a_connected_app_is_not_dropped_to_make_room() {
+        let (idle, revoked, new) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let mut served = requests(2, 2, 2);
+        assert_eq!(record(&mut served, &at(&idle, 1, ""), true), Seen::New);
+        assert_eq!(record(&mut served, &at(&revoked, 2, ""), true), Seen::New);
+        let connected = HashSet::from([idle.public_key(), new.public_key()]);
+        assert_eq!(served.record(&at(&new, 3, ""), &connected), Seen::New);
+        for n in 0..5 {
+            let flood = at(&Keys::generate(), 120, &n.to_string());
+            served.record(&flood, &connected);
+        }
+        assert_eq!(served.record(&at(&idle, 4, ""), &connected), Seen::New);
     }
 
     // Revoking an app leaves its requests remembered.
@@ -272,7 +305,7 @@ mod tests {
         let app = Keys::generate();
         let mut served = requests(2, 2, 2);
         let request = at(&app, 10, "");
-        assert_eq!(served.record(&request, true), Seen::New);
-        assert_eq!(served.record(&request, false), Seen::Repeat);
+        assert_eq!(record(&mut served, &request, true), Seen::New);
+        assert_eq!(record(&mut served, &request, false), Seen::Repeat);
     }
 }

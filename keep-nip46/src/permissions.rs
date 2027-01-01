@@ -361,6 +361,10 @@ impl PermissionManager {
         }
     }
 
+    pub(crate) fn live_apps(&self) -> HashSet<PublicKey> {
+        self.live().map(|app| app.pubkey).collect()
+    }
+
     fn live(&self) -> impl Iterator<Item = &AppPermission> {
         self.apps
             .values()
