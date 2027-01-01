@@ -673,6 +673,10 @@ impl SignerHandler {
         }
     }
 
+    pub(crate) async fn live_apps(&self) -> HashSet<PublicKey> {
+        self.permissions.lock().await.live_apps()
+    }
+
     /// Why a connect from `app_pubkey` would not be admitted now, if it would
     /// not, without changing anything.
     async fn admission_refused(&self, app_pubkey: &PublicKey) -> Option<&'static str> {
