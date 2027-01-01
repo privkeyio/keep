@@ -28,23 +28,27 @@ fi
 
 if grep -q "^0\{64\}" "$BUILD_DIR/checksums.sha256"; then
     echo "Error: checksums.sha256 contains placeholder values"
-    echo "Update with real checksums:"
-    echo "  cd $BUILD_DIR"
-    echo "  sha256sum kmstool_enclave_cli libnsm.so"
-    echo "Then update checksums.sha256 with the output hashes"
+    echo "Regenerate it with the commands in $BUILD_DIR/README.md"
     exit 1
 fi
 
 echo "Verifying binary checksums..."
 cd "$BUILD_DIR"
 # checksums.sha256 lists the paths inside the image, so check the same names here.
-if ! sed 's#  /.*/#  #' checksums.sha256 | sha256sum -c -; then
+if ! sed 's#  /.*/#  #' checksums.sha256 | sha256sum --strict -c -; then
     echo "Error: Binary checksum verification failed"
     echo "Expected checksums from checksums.sha256:"
     grep -v "^#" checksums.sha256
     echo ""
     echo "Actual checksums:"
     sha256sum kmstool_enclave_cli libnsm.so
+    exit 1
+fi
+# The check above passes over a file that is not listed.
+LISTED=$(sed 's#  /.*/#  #' checksums.sha256 | LC_ALL=C sha256sum -c -)
+if [ "$LISTED" != "$(printf '%s: OK\n' kmstool_enclave_cli libnsm.so)" ]; then
+    echo "Error: checksums.sha256 must list kmstool_enclave_cli and libnsm.so, in that order"
+    echo "Regenerate it with the commands in $BUILD_DIR/README.md"
     exit 1
 fi
 echo "Checksums verified ✓"
