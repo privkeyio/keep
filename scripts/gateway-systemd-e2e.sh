@@ -317,15 +317,17 @@ EVENT=$(session) || fail "bridge session after restart: $(cat "$WORK/bridge.log"
 pass "restarted unattended from the credential; the admin uid set in a drop-in manages it"
 
 # Misconfigured: the gateway refuses to start, says why in its own journal,
-# and never logs the password.
-INVOCATION=
+# and never logs the password. The journal is read by unit: by invocation ID,
+# lines that were there have gone unfound.
+CURSOR=
 refuses_to_start() {
     local why=$1 want=$2 log=
     systemctl daemon-reload
+    CURSOR=$(journalctl -n 0 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')
+    [[ -n $CURSOR ]] || fail "no journal cursor"
     if systemctl restart "$UNIT" 2>/dev/null; then fail "started with $why"; fi
-    INVOCATION=$(systemctl show -p InvocationID --value "$UNIT")
     for _ in $(seq 50); do
-        log=$(journalctl _SYSTEMD_INVOCATION_ID="$INVOCATION" --no-pager -o cat)
+        log=$(journalctl -u "$UNIT" --after-cursor="$CURSOR" --no-pager -o cat)
         grep -qF "$want" <<<"$log" && break
         sleep 0.1
     done
@@ -343,7 +345,6 @@ systemctl reset-failed "$UNIT" 2>/dev/null || true
 rm "$DROPIN/password.conf"
 mv "$CRED" "$WORK/root/saved.cred"
 seal "not-the-password"
-CURSOR=$(journalctl -n 0 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')
 refuses_to_start "the wrong password" "Decryption failed - wrong password"
 # It tries again, five starts in all, then gives up rather than loop.
 for _ in $(seq 600); do
