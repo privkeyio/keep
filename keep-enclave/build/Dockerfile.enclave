@@ -34,7 +34,12 @@ COPY keep-enclave/build/libnsm.so /usr/lib64/libnsm.so
 COPY keep-enclave/build/checksums.sha256 /tmp/checksums.sha256
 
 RUN chmod +x /app/keep-enclave /app/entrypoint.sh /app/kmstool_enclave_cli && \
-    cd / && sha256sum -c /tmp/checksums.sha256 && rm /tmp/checksums.sha256
+    sha256sum --strict -c /tmp/checksums.sha256
+
+# The check above passes over a file that is not listed.
+RUN [ "$(LC_ALL=C sha256sum -c /tmp/checksums.sha256)" = "$(printf '%s: OK\n' /app/kmstool_enclave_cli /usr/lib64/libnsm.so)" ] || \
+    { echo "checksums.sha256 must list kmstool_enclave_cli and libnsm.so, in that order" >&2; exit 1; }; \
+    rm /tmp/checksums.sha256
 
 ENV RUST_LOG=info
 ENV LD_LIBRARY_PATH=/usr/lib64
