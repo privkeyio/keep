@@ -19,6 +19,7 @@ use crate::frost_signer::{FrostSigner, NetworkFrostSigner};
 use crate::handler::SignerHandler;
 use crate::permissions::{Permission, PermissionDuration, PermissionManager};
 use crate::rate_limit::RateLimitConfig;
+use crate::replay::{Seen, ServedRequests};
 use crate::types::{
     ConnectAuthorization, LogEvent, Nip46Request, Nip46Response, PartialEvent, ServerCallbacks,
 };
@@ -713,6 +714,7 @@ impl Server {
         let callbacks = self.callbacks.clone();
         let max_event_json_size = self.config.max_event_json_size;
         let since = self.serving_since;
+        let served = Arc::new(std::sync::Mutex::new(ServedRequests::new(since)));
 
         let serve: crate::scheduler::Serve = Arc::new(move |event: Event| {
             let handler = handler.clone();
@@ -721,7 +723,28 @@ impl Server {
             let own_relays = Arc::clone(&own_relays);
             let routes = Arc::clone(&routes);
             let callbacks = callbacks.clone();
+            let served = Arc::clone(&served);
             Box::pin(async move {
+                let connected = handler.is_connected(&event.pubkey).await;
+                let seen = served
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record(&event, connected);
+                let app_id = &event.pubkey.to_hex()[..8];
+                match seen {
+                    Seen::New => {}
+                    Seen::Repeat => {
+                        debug!(app_id, "ignoring a NIP-46 request already received");
+                        return;
+                    }
+                    Seen::Forgotten => {
+                        debug!(
+                            app_id,
+                            "ignoring a NIP-46 request too old to tell from a repeat"
+                        );
+                        return;
+                    }
+                }
                 let relays = response_relays(&own_relays, &routes, &event.pubkey);
                 if let Err(e) = Self::handle_nip46_event(
                     &handler,

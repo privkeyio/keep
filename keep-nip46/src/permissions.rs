@@ -446,7 +446,6 @@ impl PermissionManager {
             .unwrap_or(false)
     }
 
-    #[allow(dead_code)]
     pub fn is_connected(&self, pubkey: &PublicKey) -> bool {
         self.apps.contains_key(pubkey)
     }

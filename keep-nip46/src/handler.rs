@@ -673,6 +673,10 @@ impl SignerHandler {
         }
     }
 
+    pub(crate) async fn is_connected(&self, app_pubkey: &PublicKey) -> bool {
+        self.permissions.lock().await.is_connected(app_pubkey)
+    }
+
     /// Why a connect from `app_pubkey` would not be admitted now, if it would
     /// not, without changing anything.
     async fn admission_refused(&self, app_pubkey: &PublicKey) -> Option<&'static str> {
