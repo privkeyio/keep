@@ -110,13 +110,13 @@ npm run build:debug
 
 See [keep-enclave/build/README.md](keep-enclave/build/README.md) for full instructions.
 
-**Quick start with Enclaver:**
+**Quick start with Enclaver (without KMS, so keys are lost on restart):**
 ```bash
 docker build -f keep-enclave/build/Dockerfile.local -t keep-enclave:local .
 enclaver build -f keep-enclave/enclaver.yaml
 ```
 
-**Full production build (requires Nitro SDK):**
+**Full production build with KMS (requires Nitro SDK):**
 ```bash
 cd keep-enclave/build
 ./build-enclave.sh

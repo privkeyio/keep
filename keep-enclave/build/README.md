@@ -9,7 +9,9 @@ docker build -f keep-enclave/build/Dockerfile.local -t keep-enclave:local .
 docker run --rm keep-enclave:local  # Will fail on vsock, expected
 ```
 
-## Enclaver (Recommended)
+## Enclaver (without KMS)
+
+This image does not include `kmstool_enclave_cli`, so the enclave cannot use KMS. It can only use keys generated inside it, which are lost when it stops, and it cannot open sealed keys or update their policy. To keep keys across restarts, use the [full build](#full-build-with-kms).
 
 ```bash
 curl -sL https://github.com/edgebitio/enclaver/releases/latest/download/enclaver-linux-x86_64.tar.gz | tar xz

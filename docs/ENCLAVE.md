@@ -45,7 +45,7 @@ Keys live only in enclave memory. KMS decrypts only if PCRs match.
 
 | Method | Best for | Complexity |
 |--------|----------|------------|
-| **[Enclaver](#using-enclaver)** | Quick setup, simpler operations | Low |
+| **[Enclaver](#using-enclaver)** | Trying it out, keys are lost on restart | Low |
 | **[CDK (automated)](#automated-deployment-cdk)** | Production with full AWS integration | Medium |
 | **[Manual](#manual-deployment)** | Learning, debugging, custom setups | Higher |
 
@@ -53,7 +53,9 @@ Keys live only in enclave memory. KMS decrypts only if PCRs match.
 
 ## Using Enclaver
 
-[Enclaver](https://github.com/edgebitio/enclaver) simplifies enclave builds:
+[Enclaver](https://github.com/edgebitio/enclaver) simplifies enclave builds.
+
+This image does not include `kmstool_enclave_cli`, so the enclave cannot use KMS. It can only use keys generated inside it, which are lost when it stops, and it cannot open sealed keys or update their policy. To keep keys across restarts, use one of the other methods with [KMS setup](#kms-setup).
 
 ```bash
 curl -sL https://github.com/edgebitio/enclaver/releases/latest/download/enclaver-linux-x86_64.tar.gz | tar xz
@@ -73,8 +75,6 @@ scp -i ~/.ssh/keep-enclave.pem keep-enclave.tar.gz ec2-user@<IP>:~/
 docker load < keep-enclave.tar.gz
 enclaver run keep-enclave:enclave
 ```
-
-Still need [KMS setup](#kms-setup) for key persistence.
 
 ---
 
