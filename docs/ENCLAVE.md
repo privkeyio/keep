@@ -32,7 +32,7 @@ Deploy Keep on AWS Nitro Enclaves for hardware-isolated signing.
 └─────────────────────────────────────────────────────────┘
 ```
 
-Keys live only in enclave memory. KMS decrypts only if PCRs match.
+Keys live only in enclave memory. With the key policy from [KMS setup](#kms-setup), KMS decrypts only if PCRs match.
 
 ## Prerequisites
 
@@ -45,9 +45,11 @@ Keys live only in enclave memory. KMS decrypts only if PCRs match.
 
 | Method | Best for | Complexity |
 |--------|----------|------------|
-| **[Enclaver](#using-enclaver)** | Trying it out, keys are lost on restart | Low |
-| **[CDK (automated)](#automated-deployment-cdk)** | Production with full AWS integration | Medium |
+| **[Enclaver](#using-enclaver)** | Trying it out, no KMS | Low |
+| **[CDK (automated)](#automated-deployment-cdk)** | Full AWS integration | Medium |
 | **[Manual](#manual-deployment)** | Learning, debugging, custom setups | Higher |
+
+With every method, keys are currently lost when the enclave stops. See [KMS setup](#kms-setup).
 
 ---
 
@@ -55,7 +57,7 @@ Keys live only in enclave memory. KMS decrypts only if PCRs match.
 
 [Enclaver](https://github.com/edgebitio/enclaver) simplifies enclave builds.
 
-This image does not include `kmstool_enclave_cli`, so the enclave cannot use KMS. It can only use keys generated inside it, which are lost when it stops, and it cannot open sealed keys or update their policy. To have a key after a restart, use one of the other methods with [KMS setup](#kms-setup), keep a sealed copy of the key outside the enclave, and import it after each start.
+This image does not include `kmstool_enclave_cli`, so the enclave cannot use KMS. The other methods include the tool, but they cannot open sealed keys yet either. See [KMS setup](#kms-setup).
 
 ```bash
 curl -sL https://github.com/edgebitio/enclaver/releases/latest/download/enclaver-linux-x86_64.tar.gz | tar xz
@@ -99,7 +101,14 @@ pip install -r requirements.txt
 CDK_DEPLOY_ACCOUNT=<account> CDK_DEPLOY_REGION=us-east-1 cdk deploy -c image_tag=v1.0.0
 ```
 
-Provisions VPC, ASG, NLB, KMS. Update KMS policy with PCRs after build.
+Provisions VPC, ASG, NLB, KMS.
+
+Do not seal keys under the KMS key this stack creates:
+
+- The stack lets the instance role decrypt with it without attestation, so the host could open anything sealed under it. Adding PCR statements to its key policy does not take that permission away.
+- `cdk destroy` schedules it for deletion. Once it is deleted, nothing sealed under it can be opened.
+
+[KMS setup](#kms-setup) creates a separate key that requires attestation to decrypt. On a CDK deployment, take the instance role ARN from the `InstanceRoleArn` stack output and the PCRs from `nitro-cli describe-eif` on the instance.
 
 ## Manual Deployment
 
@@ -163,6 +172,8 @@ scp -i ~/.ssh/keep-enclave.pem keep-enclave/build/keep-enclave.eif ec2-user@<IP>
 
 ## KMS Setup
 
+**Sealed keys do not work yet.** No build can currently open one: the enclave passes AWS credentials to `kmstool_enclave_cli` as environment variables, but the tool only accepts them as command-line flags and exits without them. Changing a sealed key's policy fails for the same reason. The steps below prepare the KMS key and host, but do not make keys survive a restart.
+
 ```bash
 aws kms create-key --description "Keep Enclave" --tags TagKey=Project,TagValue=keep
 export KMS_KEY_ID=<key-id-from-output>
@@ -182,9 +193,23 @@ aws kms put-key-policy --key-id $KMS_KEY_ID --policy-name default \
   --policy file://keep-enclave/build/kms-policy.json
 ```
 
-Before each KMS call the enclave asks the host for AWS credentials on vsock port 8003. This repo does not include a host service that answers, and neither the CDK nor the manual deployment sets one up, so sealed keys cannot be opened until you run your own.
+Before each KMS call the enclave asks the host for AWS credentials on vsock port 8003. This repo does not include a host service that answers, and neither the CDK nor the manual deployment sets one up.
 
-KMS opens sealed keys only. A key made with `generate-key` exists only in enclave memory and is lost when the enclave stops, whichever build you use.
+The KMS call itself goes through a proxy on the host, on vsock port 8000. The CDK sets this up. The manual deployment does not, so start the proxy service that comes with `aws-nitro-enclaves-cli`, which forwards that port to KMS in the instance's region:
+
+```bash
+sudo systemctl enable --now nitro-enclaves-vsock-proxy.service
+```
+
+The proxy exits unless `/etc/nitro_enclaves/vsock-proxy.yaml` allows `kms.<REGION>.amazonaws.com` on port 443. Check that your region is in the installed file, and add it if not.
+
+KMS opens sealed keys only. A key made with `generate-key` exists only in enclave memory and is lost when the enclave stops, whichever build you use. It cannot be exported or sealed.
+
+No `keep` command seals a key or imports a sealed one. `keep enclave import-key` sends the key in plaintext, which the enclave refuses unless it is built with the test-only `allow-plaintext-import` feature. Sealing takes your own code: a `KmsProvider` that calls KMS, then `EnvelopeEncryption::encrypt_for_enclave` and `EnclaveClient::import_encrypted_key`. The only provider in this repo is `MockKmsProvider`, which is for tests and does not use KMS. Never seal a real key with it.
+
+The policy above lets the instance role call `kms:Encrypt` from the host, but allows `kms:GenerateDataKey` and `kms:Decrypt` only with attestation. If your sealing code gets `AccessDeniedException`, do not loosen those conditions: make the data key locally and wrap it with `kms:Encrypt`.
+
+Keep an independent offline backup of any key you seal. A sealed copy is not a backup: if the KMS key is deleted, it can never be opened.
 
 ## Run Enclave
 
@@ -203,10 +228,12 @@ Stop: `nitro-cli terminate-enclave --all`
 
 ## CLI Commands
 
+A key made with `generate-key` is lost for good when the enclave stops, so do not send funds to it.
+
 ```bash
 keep enclave verify --cid 16 --pcr0 <hex> --pcr1 <hex> --pcr2 <hex>   # Verify attestation against pcrs.json
-keep enclave generate-key --name mykey --cid 16                 # Generate key in enclave
-keep enclave import-key --name enclavekey --from-vault vaultkey --cid 16
+keep enclave generate-key --name mykey --cid 16                 # Generate key in enclave, lost when it stops
+keep enclave import-key --name enclavekey --from-vault vaultkey --cid 16   # Refused by normal builds
 keep enclave sign --key mykey --message <hex> --cid 16
 ```
 
@@ -248,25 +275,25 @@ qemu-system-x86_64 -M nitro-enclave,vsock=parent -kernel keep-enclave.eif -m 512
 | `Enclave boot failed` | Increase `--memory` |
 | `No enclave support` | Use Nitro-capable instance |
 | `Resource busy` | `nitro-cli terminate-enclave --all` |
-| `AccessDeniedException` | PCR mismatch: rebuild, update KMS policy |
+| `AccessDeniedException` | PCR mismatch: put the PCRs from your image build in the KMS policy, and check that the enclave is not in debug mode. Do not remove or loosen the PCR conditions, they are what stops the host from decrypting |
 | Vsock failed | Check `nitro-cli describe-enclaves`, verify CID |
 
-Debug mode KMS: set PCR0 to 96 zeros in policy.
+Debug mode KMS: set PCR0 to 96 zeros in policy, only on a separate test key that protects nothing real.
 
 ## Security Notes
 
 - PCRs change on rebuild; update KMS policy each time
 - Debug mode sets PCR0=0; bypasses attestation; never in prod
-- Keys lost on restart unless persisted via KMS envelope encryption
-- Host can't decrypt; KMS policy restricts to enclave with matching PCRs
+- Keys are lost on restart: `generate-key` keys always, and sealed keys cannot be opened yet (see [KMS setup](#kms-setup))
+- Host can't decrypt with the key from KMS setup, whose policy requires matching PCRs. It can with the key the CDK creates
 - No network in enclave; host proxies KMS
 
 ## Checklist
 
 - [ ] Runs without `--debug-mode`
 - [ ] Attestation passes
-- [ ] KMS works with real PCRs
+- [ ] KMS works with real PCRs (not possible yet, see [KMS setup](#kms-setup))
 - [ ] Signing works
 - [ ] Policy enforced
-- [ ] Keys survive restart
-- [ ] Wrong PCRs fail decrypt
+- [ ] Keys survive restart (not possible yet)
+- [ ] Wrong PCRs fail decrypt (not testable yet, every decrypt fails)

@@ -110,19 +110,21 @@ npm run build:debug
 
 See [keep-enclave/build/README.md](keep-enclave/build/README.md) for full instructions.
 
-**Quick start with Enclaver (without KMS, so keys are lost on restart):**
+**Quick start with Enclaver (without KMS):**
 ```bash
 docker build -f keep-enclave/build/Dockerfile.local -t keep-enclave:local .
 enclaver build -f keep-enclave/enclaver.yaml
 ```
 
-**Full production build with KMS (requires Nitro SDK):**
+**Full build with KMS (requires Nitro SDK):**
 ```bash
 cd keep-enclave/build
 ./build-enclave.sh
 ```
 
 Outputs `keep-enclave.eif` and `pcrs.json`.
+
+With either build, keys are currently lost when the enclave stops. See [KMS setup](docs/ENCLAVE.md#kms-setup).
 
 ---
 
