@@ -760,6 +760,11 @@ impl SignerHandler {
                     other => other,
                 })?;
             if !result.approved {
+                self.audit.lock().await.log(
+                    AuditEntry::new(AuditAction::UserRejected, app_pubkey)
+                        .with_success(false)
+                        .with_reason("connect"),
+                );
                 return Err(KeepError::UserRejected);
             }
             ConnectAuthorization::UserApproved
@@ -1228,10 +1233,11 @@ impl SignerHandler {
         if self.request_approval(request).await?.approved {
             self.require_permission(&app_pubkey, perm).await
         } else {
-            self.audit
-                .lock()
-                .await
-                .log(AuditEntry::new(AuditAction::UserRejected, app_pubkey).with_reason(method));
+            self.audit.lock().await.log(
+                AuditEntry::new(AuditAction::UserRejected, app_pubkey)
+                    .with_success(false)
+                    .with_reason(method),
+            );
             Err(KeepError::UserRejected)
         }
     }
@@ -3886,6 +3892,37 @@ mod tests {
             Err(KeepError::UserRejected)
         ));
         assert_eq!(prompts(&cb), before);
+    }
+
+    // A refused connect or cipher request is audited as a failure naming the
+    // app and what it asked for.
+    #[tokio::test]
+    async fn a_refused_request_is_audited_as_a_failure() {
+        // With no callbacks and no auto-approve, every prompt is refused.
+        let handler = SignerHandler::new(
+            setup_keyring(),
+            Arc::new(Mutex::new(PermissionManager::new())),
+            Arc::new(Mutex::new(AuditLog::new(100))),
+            None,
+        );
+        let app = Keys::generate().public_key();
+        for method in ["connect", "nip44_encrypt"] {
+            let refused = if method == "connect" {
+                ask(&handler, app).await.map(drop)
+            } else {
+                handler
+                    .require_approval(app, method, Permission::NIP44_ENCRYPT)
+                    .await
+                    .map(drop)
+            };
+            assert!(matches!(refused, Err(KeepError::UserRejected)), "{method}");
+            let audit = handler.audit.lock().await;
+            let entry = audit.recent(1).next().expect("the refusal is audited");
+            assert!(matches!(entry.action, AuditAction::UserRejected));
+            assert_eq!(entry.app_pubkey, app.to_hex());
+            assert_eq!(entry.reason.as_deref(), Some(method));
+            assert!(!entry.success, "{method}");
+        }
     }
 
     async fn last_reason(handler: &SignerHandler) -> Option<String> {

@@ -122,7 +122,7 @@ impl ServerCallbacks for WebCallbacks {
                 .is_some_and(|e| !e.load(Ordering::SeqCst))
         {
             let _ = self.events.send(Event::Log {
-                app: "frost".into(),
+                app: request.app_name,
                 action: "refused (co-signing disabled)".into(),
                 success: false,
                 detail: Some("enable co-signing to approve requests".into()),
@@ -133,7 +133,7 @@ impl ServerCallbacks for WebCallbacks {
         // guessable, so refuse the request the same way a disabled kill switch does.
         let Some(id) = random_approval_id() else {
             let _ = self.events.send(Event::Log {
-                app: "frost".into(),
+                app: request.app_name,
                 action: "refused (entropy unavailable)".into(),
                 success: false,
                 detail: Some("random number generator health check failed".into()),
@@ -1440,6 +1440,33 @@ mod tests {
         // Each decision is streamed for observability (co-signing, then refused).
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_refused_sign_request_names_the_app() {
+        let (events, mut rx) = broadcast::channel(4);
+        let callbacks = WebCallbacks {
+            events,
+            approvals: Arc::default(),
+            signing_enabled: Some(Arc::new(AtomicBool::new(false))),
+        };
+        let result = callbacks.request_approval(ApprovalRequest {
+            app_pubkey: nostr_sdk::Keys::generate().public_key(),
+            app_name: "Notes".into(),
+            method: "sign_event".into(),
+            event_kind: None,
+            event_content: None,
+            requested_permissions: None,
+            http_auth: None,
+        });
+        assert!(!result.approved);
+        match rx.try_recv().unwrap() {
+            Event::Log { app, success, .. } => {
+                assert_eq!(app, "Notes");
+                assert!(!success);
+            }
+            _ => panic!("expected a log event"),
+        }
     }
 
     #[test]
