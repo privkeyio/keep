@@ -74,9 +74,10 @@ widening `KEEP_WEB_LISTEN`. The vault lives in `/var/lib/keep-web`.
 
 The bearer token guarding the admin API is generated on install at
 `/etc/keep-web/auth-token`. This token gates share export, so treat it as key
-material. Left unset, the daemon would persist its own token inside the vault
-directory instead; the package pins it under `/etc/keep-web` so the credential
-is not swept up by filesystem backups and volume snapshots of the vault.
+material. Left unset, the daemon would keep its own token under
+`/var/lib/keep-web`, next to the vault. The package pins it under
+`/etc/keep-web` so the credential is not swept up by filesystem backups and
+volume snapshots of that directory.
 
 Only `/var/lib/keep-web` survives a purge. It holds the encrypted share and
 deleting it would be irrecoverable, so it is kept along with the `keep-web`
