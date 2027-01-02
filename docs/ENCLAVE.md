@@ -99,6 +99,7 @@ cd deploy/cdk
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 CDK_DEPLOY_ACCOUNT=<account> CDK_DEPLOY_REGION=us-east-1 cdk deploy -c image_tag=v1.0.0
+cd ../..
 ```
 
 Provisions VPC, ASG, NLB, KMS.
@@ -108,7 +109,7 @@ Do not seal keys under the KMS key this stack creates:
 - The stack lets the instance role decrypt with it without attestation, so the host could open anything sealed under it. Adding PCR statements to its key policy does not take that permission away.
 - `cdk destroy` schedules it for deletion. Once it is deleted, nothing sealed under it can be opened.
 
-[KMS setup](#kms-setup) creates a separate key that requires attestation to decrypt. On a CDK deployment, take the instance role ARN from the `InstanceRoleArn` stack output and the PCRs from `nitro-cli describe-eif` on the instance.
+[KMS setup](#kms-setup) creates a separate key that requires attestation to decrypt. On a CDK deployment, take the instance role ARN from the `InstanceRoleArn` stack output and compute the PCRs on a machine you trust, by building the EIF from the same image with the same `nitro-cli` version. Check that `nitro-cli describe-eif` on the instance shows the same values, but do not take them from the instance alone: a compromised host could report the PCRs of its own enclave.
 
 ## Manual Deployment
 
@@ -209,6 +210,12 @@ No `keep` command seals a key or imports a sealed one. `keep enclave import-key`
 
 The policy above lets the instance role call `kms:Encrypt` from the host, but allows `kms:GenerateDataKey` and `kms:Decrypt` only with attestation. If your sealing code gets `AccessDeniedException`, do not loosen those conditions: make the data key locally and wrap it with `kms:Encrypt`.
 
+When you seal a key:
+
+- Do it on a machine you trust, not on the enclave's host, since sealing handles the key in the clear. The policy above lets only the instance role call `kms:Encrypt`, so add a separate role for that machine with `kms:Encrypt` and nothing else.
+- Use no KMS encryption context. The enclave does not send one, so it could not decrypt the data key.
+- Pass the policy as a postcard-encoded `PolicyConfig` with at least one policy. `encrypt_for_enclave` does not check this, but the enclave refuses anything else.
+
 Keep an independent offline backup of any key you seal. A sealed copy is not a backup: if the KMS key is deleted, it can never be opened.
 
 ## Run Enclave
@@ -278,7 +285,7 @@ qemu-system-x86_64 -M nitro-enclave,vsock=parent -kernel keep-enclave.eif -m 512
 | `AccessDeniedException` | PCR mismatch: put the PCRs from your image build in the KMS policy, and check that the enclave is not in debug mode. Do not remove or loosen the PCR conditions, they are what stops the host from decrypting |
 | Vsock failed | Check `nitro-cli describe-enclaves`, verify CID |
 
-Debug mode KMS: set PCR0 to 96 zeros in policy, only on a separate test key that protects nothing real.
+Debug mode KMS: set PCR0, PCR1 and PCR2 to 96 zeros each in policy, only on a separate test key that protects nothing real.
 
 ## Security Notes
 
