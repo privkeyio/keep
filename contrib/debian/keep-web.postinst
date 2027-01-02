@@ -46,9 +46,9 @@ case "$1" in
         chown root:keep-web /etc/keep-web/keep-web.env
         chmod 0640 /etc/keep-web/keep-web.env
 
-        # Pin the admin API token. Left unset, the daemon mints a random one
-        # at every start and logs it. That token gates share export, and the
-        # journal is readable by the adm group and routinely shipped off-box.
+        # Pin the admin API token. Left unset, the daemon keeps one of its own
+        # under /var/lib/keep-web, next to the vault. That token gates share
+        # export, so it should not end up in backups of the vault.
         # Owned by the daemon at 0600 rather than root:keep-web at 0640: the
         # daemon warns about any secret it can read that is group accessible,
         # and ProtectSystem=strict keeps /etc read-only to it, so it cannot
