@@ -976,6 +976,10 @@ mod tests {
             times[0] <= chrono::Utc::now().timestamp(),
             "a cleared log must not carry the old chain's time forward: {times:?}"
         );
+        assert!(
+            log.verify_chain().unwrap(),
+            "a cleared log starts a new chain"
+        );
     }
 
     fn assert_lowercase_hex(s: &str) {
@@ -1316,6 +1320,31 @@ mod tests {
         assert!(
             times[1] < ceiling && times[2] < ceiling,
             "a future tail must not propagate on the production chain: {times:?}"
+        );
+    }
+
+    #[test]
+    fn clearing_the_signing_chain_starts_it_over() {
+        // Inside the drift window, as in the other chain's test, so the clamp
+        // would pull the entry up if the old timestamp were kept.
+        let storage = Arc::new(MockSigningStorage::new());
+        seed_signing_entry_at(&storage, chrono::Utc::now().timestamp() + 30);
+
+        let log = SigningAuditLog::new(storage.clone()).unwrap();
+        log.clear_entries("CLEAR_ALL_ENTRIES".into()).unwrap();
+        log_one_signing(&log);
+
+        let times = signing_timestamps(&storage);
+        assert_eq!(times.len(), 1, "the clear should have emptied storage");
+        assert!(
+            times[0] <= chrono::Utc::now().timestamp(),
+            "a cleared log must not carry the old chain's time forward: {times:?}"
+        );
+        let first: SigningAuditEntry =
+            serde_json::from_str(&storage.load_last_entry().unwrap().unwrap()).unwrap();
+        assert_eq!(
+            first.prev_hash, [0u8; 32],
+            "a cleared log starts a new chain"
         );
     }
 
