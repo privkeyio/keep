@@ -183,6 +183,7 @@ pub struct Server {
     own_relays: Arc<[RelayUrl]>,
     routes: ClientRoutes,
     joining: Arc<Mutex<()>>,
+    subscription: SharedSubscription,
     handler: Arc<SignerHandler>,
     running: bool,
     callbacks: Option<Arc<dyn ServerCallbacks>>,
@@ -390,6 +391,7 @@ impl Server {
                 .collect(),
             routes: ClientRoutes::default(),
             joining: Arc::new(Mutex::new(())),
+            subscription: SharedSubscription::default(),
             client,
             handler: Arc::new(handler),
             running: false,
@@ -689,10 +691,7 @@ impl Server {
             .pubkey(self.keys.public_key())
             .since(self.serving_since);
 
-        self.client
-            .subscribe(filter, None)
-            .await
-            .map_err(|e| NetworkError::subscribe(e.to_string()))?;
+        self.subscribe(filter).await?;
 
         self.running = true;
 
@@ -700,6 +699,19 @@ impl Server {
         let relay = &self.relay_url;
         debug!(pubkey, relay, "listening for NIP-46 requests");
 
+        Ok(())
+    }
+
+    async fn subscribe(&self, filter: Filter) -> Result<()> {
+        let id = SubscriptionId::generate();
+        // Before the pool is asked, so that a join sees it here or has its
+        // relay dialing or connected by the time the pool subscribes.
+        *self.subscription.write().unwrap_or_else(|e| e.into_inner()) =
+            Some((id.clone(), filter.clone()));
+        self.client
+            .subscribe_with_id(id, filter, None)
+            .await
+            .map_err(|e| NetworkError::subscribe(e.to_string()))?;
         Ok(())
     }
 
@@ -1097,6 +1109,45 @@ pub(crate) async fn dispatch_request(
 /// client's response is sent to them.
 type ClientRoutes = Arc<std::sync::RwLock<std::collections::HashMap<PublicKey, Vec<RelayUrl>>>>;
 
+/// The subscription a server's requests arrive on, set as it starts.
+type SharedSubscription = Arc<std::sync::RwLock<Option<(SubscriptionId, Filter)>>>;
+
+/// Connects to `url`, which the pool holds, and makes sure it carries
+/// `subscription`. A relay added just before the server subscribes misses it:
+/// the pool had none yet to pass on, and a relay not yet connecting refuses
+/// one.
+async fn connect_and_subscribe(
+    client: &Client,
+    url: &RelayUrl,
+    subscription: &SharedSubscription,
+    timeout: std::time::Duration,
+) -> std::result::Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    client
+        .try_connect_relay(url, timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+    let wanted = subscription
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some((id, filter)) = wanted else {
+        return Ok(());
+    };
+    // Waits while a change to the pool is queued.
+    let relay = tokio::time::timeout_at(deadline, client.relay(url))
+        .await
+        .map_err(|_| "timed out before subscribing".to_string())?
+        .map_err(|e| e.to_string())?;
+    if relay.subscription(&id).await.is_none() {
+        relay
+            .subscribe_with_id(id, filter, SubscribeOptions::default())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Sends `event` to each of `urls` the pool holds, all at once and without the
 /// pool's lock held while a relay is awaited, so a relay slow to answer holds
 /// up only the send that went to it. Returns how many relays accepted it.
@@ -1190,6 +1241,7 @@ pub struct ServerRelays {
     keys: Keys,
     routes: ClientRoutes,
     joining: Arc<Mutex<()>>,
+    subscription: SharedSubscription,
     tls_pinning: Option<keep_frost_net::TlsPinning>,
 }
 
@@ -1378,8 +1430,9 @@ impl ServerRelays {
         let mut attempts = tokio::task::JoinSet::new();
         for url in urls {
             let client = self.client.clone();
+            let subscription = Arc::clone(&self.subscription);
             attempts.spawn(async move {
-                let result = client.try_connect_relay(&url, timeout).await;
+                let result = connect_and_subscribe(&client, &url, &subscription, timeout).await;
                 (url, result)
             });
         }
@@ -1533,6 +1586,7 @@ impl Server {
             keys: self.keys.clone(),
             routes: Arc::clone(&self.routes),
             joining: Arc::clone(&self.joining),
+            subscription: Arc::clone(&self.subscription),
             tls_pinning: self.config.tls_pinning.clone(),
         }
     }
@@ -1700,6 +1754,90 @@ mod tests {
             .await;
         assert!(none.is_err());
         assert!(!relays.holds(&closed).await);
+    }
+
+    // A relay added just before the server subscribes, and not yet connecting
+    // when it does, still hears requests once it is joined.
+    #[tokio::test]
+    async fn a_relay_joined_while_the_server_subscribes_hears_requests() {
+        let own = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let own_url = own.url().await.to_string();
+        let theirs = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let their_url = theirs.url().await.to_string();
+        let mut keyring = Keyring::new();
+        let keypair = keep_core::keys::NostrKeypair::generate().unwrap();
+        keyring
+            .load_key(
+                *keypair.public_bytes(),
+                *keypair.secret_bytes(),
+                keep_core::keys::KeyType::Nostr,
+                "test".into(),
+            )
+            .unwrap();
+        let server = Server::new(
+            Arc::new(Mutex::new(keyring)),
+            std::slice::from_ref(&own_url),
+            None,
+        )
+        .await
+        .unwrap();
+        server.client.connect().await;
+        server
+            .client
+            .pool()
+            .add_relay(&their_url, relay_options(None))
+            .await
+            .unwrap();
+        server
+            .subscribe(
+                Filter::new()
+                    .kind(Kind::NostrConnect)
+                    .pubkey(server.pubkey()),
+            )
+            .await
+            .unwrap();
+        server
+            .relays()
+            .join(
+                std::slice::from_ref(&their_url),
+                None,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+
+        let mut heard = server.client.notifications();
+        let app = Client::new(Keys::generate());
+        app.add_relay(&their_url).await.unwrap();
+        app.connect().await;
+        let request = EventBuilder::new(Kind::NostrConnect, "")
+            .tag(Tag::public_key(server.pubkey()))
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        // NIP-46 events are not stored, so sent again in case the relay had
+        // not taken the subscription yet.
+        let arrived = async {
+            loop {
+                app.send_event(&request).await.unwrap();
+                let wait = tokio::time::sleep(std::time::Duration::from_millis(200));
+                tokio::pin!(wait);
+                loop {
+                    tokio::select! {
+                        _ = &mut wait => break,
+                        got = heard.recv() => {
+                            if let Ok(RelayPoolNotification::Event { event, .. }) = got {
+                                if event.id == request.id {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), arrived)
+            .await
+            .expect("the joined relay carries the server's subscription");
     }
 
     // A join that waits on another and then dials a relay that never
