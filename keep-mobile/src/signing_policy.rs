@@ -117,23 +117,13 @@ pub enum SignPolicyEvaluation {
     FallToUi,
 }
 
-#[derive(uniffi::Enum, Clone, Debug, PartialEq, Eq)]
-pub enum PolicyMode {
-    Manual,
-    Auto,
-}
-
-/// The sign-policy SELECTION the user chose, distinct from the 2-value
-/// evaluation [`PolicyMode`]. Ordinals match keep-android's `SignPolicy`
+/// The sign-policy selection the user chose. Ordinals match keep-android's `SignPolicy`
 /// (Manual=0, Basic=1, Auto=2), so migrating the client's stored value is a
 /// pure read-through.
 ///
 /// `Basic` and `Auto` get distinct runtime behavior via
 /// [`evaluate_sign_policy_selection`], where `Basic` is a strictly stricter auto
-/// tier than `Auto` (#716). The legacy [`policy_mode`] bridge still collapses both
-/// onto [`PolicyMode::Auto`] for callers on the 2-value [`evaluate_sign_policy`]
-/// path; those callers see the previous behavior until they migrate to the
-/// selection-aware evaluator.
+/// tier than `Auto` (#716).
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignPolicySelection {
     Manual,
@@ -165,16 +155,6 @@ impl SignPolicySelection {
             self
         } else {
             other
-        }
-    }
-
-    /// Map the selection onto the legacy 2-value evaluation mode. `Basic` and
-    /// `Auto` both map to `Auto` here; the selection-aware
-    /// [`evaluate_sign_policy_selection`] is what distinguishes them at runtime.
-    pub fn policy_mode(self) -> PolicyMode {
-        match self {
-            SignPolicySelection::Manual => PolicyMode::Manual,
-            SignPolicySelection::Basic | SignPolicySelection::Auto => PolicyMode::Auto,
         }
     }
 }
@@ -488,15 +468,6 @@ impl SignPolicyStore {
     pub fn effective_policy(&self, account: String, package: String) -> SignPolicySelection {
         self.app_override(account, package)
             .unwrap_or_else(|| self.global_policy())
-    }
-
-    /// Legacy bridge to the 2-value [`PolicyMode`], for callers still on the
-    /// 2-value [`evaluate_sign_policy`]. It collapses `Basic` onto
-    /// [`PolicyMode::Auto`], which silently re-disables the stricter `Basic` tier
-    /// -- do NOT route the decision path through it. Use [`Self::effective_policy`]
-    /// with [`evaluate_sign_policy_selection`] instead.
-    pub fn effective_policy_mode(&self, account: String, package: String) -> PolicyMode {
-        self.effective_policy(account, package).policy_mode()
     }
 }
 
@@ -1148,39 +1119,12 @@ fn evaluate_auto(
     }
 }
 
-/// Evaluate a request against the legacy 2-value [`PolicyMode`].
-///
-/// `current_hour` is the caller's LOCAL hour (0-23), NOT a UTC hour, and it must
-/// be the same hour the caller passes to [`assess_signing_risk`] for the prompt.
-/// The `UnusualTime` risk factor is time-of-day sensitive, so a divergent hour
-/// would gate the decision on a different score than the one shown to the user.
-#[uniffi::export]
-pub fn evaluate_sign_policy(
-    policy_mode: PolicyMode,
-    ctx: SigningRequestContext,
-    is_opted_in: bool,
-    rate_check: AutoSignDecision,
-    current_hour: u32,
-) -> SignPolicyEvaluation {
-    match policy_mode {
-        PolicyMode::Manual => SignPolicyEvaluation::FallToUi,
-        PolicyMode::Auto => evaluate_auto(
-            ctx,
-            is_opted_in,
-            rate_check,
-            RISK_ESCALATION_THRESHOLD,
-            current_hour,
-        ),
-    }
-}
-
 /// Evaluate a request against the user's 3-value [`SignPolicySelection`], giving
-/// `Basic` and `Auto` distinct runtime behavior (#716) instead of collapsing both
-/// onto [`PolicyMode::Auto`]:
+/// `Basic` and `Auto` distinct runtime behavior (#716):
 ///
 /// * `Manual` always falls to the UI.
-/// * `Auto` matches [`evaluate_sign_policy`] with [`PolicyMode::Auto`]: it
-///   auto-approves a non-sensitive `SignEvent` up to [`RISK_ESCALATION_THRESHOLD`].
+/// * `Auto` auto-approves a non-sensitive `SignEvent` up to
+///   [`RISK_ESCALATION_THRESHOLD`].
 /// * `Basic` is a strict subset of `Auto` -- it auto-approves only when the
 ///   assessed risk stays below [`BASIC_RISK_THRESHOLD`] (the `SigningAuthLevel::None`
 ///   ceiling), so any request the risk model rates as needing even a PIN falls to
@@ -1819,36 +1763,50 @@ mod tests {
     #[test]
     fn test_evaluate_sign_policy_manual() {
         let ctx = test_ctx(Nip55RequestType::SignEvent, None);
-        let result = evaluate_sign_policy(PolicyMode::Manual, ctx, false, allowed(0, 0), 12);
+        let result = evaluate_sign_policy_selection(
+            SignPolicySelection::Manual,
+            ctx,
+            false,
+            allowed(0, 0),
+            12,
+        );
         assert_eq!(result, SignPolicyEvaluation::FallToUi);
     }
 
     #[test]
     fn test_evaluate_sign_policy_auto_sensitive() {
         let ctx = test_ctx(Nip55RequestType::SignEvent, Some(4));
-        let result = evaluate_sign_policy(PolicyMode::Auto, ctx, true, allowed(1, 1), 12);
+        let result =
+            evaluate_sign_policy_selection(SignPolicySelection::Auto, ctx, true, allowed(1, 1), 12);
         assert_eq!(result, SignPolicyEvaluation::FallToUi);
     }
 
     #[test]
     fn test_evaluate_sign_policy_auto_approved() {
         let ctx = test_ctx(Nip55RequestType::SignEvent, Some(1));
-        let result = evaluate_sign_policy(PolicyMode::Auto, ctx, true, allowed(1, 1), 12);
+        let result =
+            evaluate_sign_policy_selection(SignPolicySelection::Auto, ctx, true, allowed(1, 1), 12);
         assert_eq!(result, SignPolicyEvaluation::AutoApprove);
     }
 
     #[test]
     fn test_evaluate_sign_policy_auto_not_opted_in() {
         let ctx = test_ctx(Nip55RequestType::SignEvent, Some(1));
-        let result = evaluate_sign_policy(PolicyMode::Auto, ctx, false, allowed(0, 0), 12);
+        let result = evaluate_sign_policy_selection(
+            SignPolicySelection::Auto,
+            ctx,
+            false,
+            allowed(0, 0),
+            12,
+        );
         assert_eq!(result, SignPolicyEvaluation::FallToUi);
     }
 
     #[test]
     fn test_evaluate_sign_policy_rate_limit_falls_to_ui() {
         let ctx = test_ctx(Nip55RequestType::SignEvent, Some(1));
-        let result = evaluate_sign_policy(
-            PolicyMode::Auto,
+        let result = evaluate_sign_policy_selection(
+            SignPolicySelection::Auto,
             ctx,
             true,
             AutoSignDecision::HourlyLimitExceeded,
@@ -1860,7 +1818,8 @@ mod tests {
     #[test]
     fn test_evaluate_sign_policy_encrypt_falls_to_ui() {
         let ctx = test_ctx(Nip55RequestType::Nip44Encrypt, None);
-        let result = evaluate_sign_policy(PolicyMode::Auto, ctx, true, allowed(1, 1), 12);
+        let result =
+            evaluate_sign_policy_selection(SignPolicySelection::Auto, ctx, true, allowed(1, 1), 12);
         assert_eq!(result, SignPolicyEvaluation::FallToUi);
     }
 
@@ -2094,17 +2053,6 @@ mod tests {
     }
 
     #[test]
-    fn sign_policy_selection_maps_to_policy_mode() {
-        assert_eq!(
-            SignPolicySelection::Manual.policy_mode(),
-            PolicyMode::Manual
-        );
-        // Basic and Auto both map to Auto today (behavior-neutral hoist).
-        assert_eq!(SignPolicySelection::Basic.policy_mode(), PolicyMode::Auto);
-        assert_eq!(SignPolicySelection::Auto.policy_mode(), PolicyMode::Auto);
-    }
-
-    #[test]
     fn sign_policy_selection_ordinal_round_trip_and_defaults() {
         for p in [
             SignPolicySelection::Manual,
@@ -2213,8 +2161,8 @@ mod tests {
             .app_override(ACCOUNT.into(), "com.app".into())
             .is_none());
         assert_eq!(
-            store.effective_policy_mode(ACCOUNT.into(), "com.app".into()),
-            PolicyMode::Manual
+            store.effective_policy(ACCOUNT.into(), "com.app".into()),
+            SignPolicySelection::Manual
         );
         // Override wins over global.
         store.set_app_override(
@@ -2227,8 +2175,8 @@ mod tests {
             Some(SignPolicySelection::Auto)
         );
         assert_eq!(
-            store.effective_policy_mode(ACCOUNT.into(), "com.app".into()),
-            PolicyMode::Auto
+            store.effective_policy(ACCOUNT.into(), "com.app".into()),
+            SignPolicySelection::Auto
         );
         // A different app still follows global.
         assert_eq!(
