@@ -12,7 +12,7 @@
 | Code Safety | Pure Rust. Most crates `#![forbid(unsafe_code)]`, and the few that need a scoped exception `#![deny(unsafe_code)]` |
 | Unlock Rate Limiting | Each attempt is counted before its password is tried. After 5 failures the next waits 1 second, doubling with each further failure to at most 256 seconds |
 | Threshold Sigs | FROST with BIP-340 Schnorr |
-| Hardware Isolation | AWS Nitro Enclaves with attestation-based KMS |
+| Hardware Isolation | AWS Nitro Enclaves with attestation. KMS-sealed keys [do not work yet](./ENCLAVE.md#kms-setup) |
 
 ## Randomness
 

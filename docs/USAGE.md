@@ -1198,10 +1198,10 @@ keep enclave status
 # Verify attestation against the PCRs from your build's pcrs.json
 keep enclave verify --pcr0 <hex> --pcr1 <hex> --pcr2 <hex>
 
-# Generate key in enclave
+# Generate key in enclave (lost when the enclave stops, do not fund it)
 keep enclave generate-key --name agent
 
-# Import from vault to enclave
+# Import from vault to enclave (plaintext, refused by normal enclave builds)
 keep enclave import-key --name agent --from-vault mykey
 
 # Sign message
