@@ -55,7 +55,7 @@ Keys live only in enclave memory. KMS decrypts only if PCRs match.
 
 [Enclaver](https://github.com/edgebitio/enclaver) simplifies enclave builds.
 
-This image does not include `kmstool_enclave_cli`, so the enclave cannot use KMS. It can only use keys generated inside it, which are lost when it stops, and it cannot open sealed keys or update their policy. To keep keys across restarts, use one of the other methods with [KMS setup](#kms-setup).
+This image does not include `kmstool_enclave_cli`, so the enclave cannot use KMS. It can only use keys generated inside it, which are lost when it stops, and it cannot open sealed keys or update their policy. To have a key after a restart, use one of the other methods with [KMS setup](#kms-setup), keep a sealed copy of the key outside the enclave, and import it after each start.
 
 ```bash
 curl -sL https://github.com/edgebitio/enclaver/releases/latest/download/enclaver-linux-x86_64.tar.gz | tar xz
@@ -181,6 +181,10 @@ Edit `keep-enclave/build/kms-policy.json`, replace all placeholders:
 aws kms put-key-policy --key-id $KMS_KEY_ID --policy-name default \
   --policy file://keep-enclave/build/kms-policy.json
 ```
+
+Before each KMS call the enclave asks the host for AWS credentials on vsock port 8003. This repo does not include a host service that answers, and neither the CDK nor the manual deployment sets one up, so sealed keys cannot be opened until you run your own.
+
+KMS opens sealed keys only. A key made with `generate-key` exists only in enclave memory and is lost when the enclave stops, whichever build you use.
 
 ## Run Enclave
 
